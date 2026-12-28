@@ -269,8 +269,6 @@ func TestCollectTimesOutOnTheFirstSnapshot(t *testing.T) {
 }
 
 func TestCollectReconnectsAfterATimeout(t *testing.T) {
-	// The interval is longer than the timeout, so no tick is pending when the
-	// hung collection ends: two snapshots in one millisecond cannot be stored.
 	path, opened, _ := useHanging(t, 2)
 	out, err := run(t, "collect", "prod", "--interval", "30ms", "--duration", "500ms", "--timeout", "10ms")
 	if err != nil {
@@ -312,6 +310,106 @@ func TestCollectStopsWhenCanceledDuringAHungCollection(t *testing.T) {
 	}
 	if got := out.String(); strings.Contains(got, "timed out") || !strings.Contains(got, "stored 0 snapshot(s)") {
 		t.Errorf("output = %q", got)
+	}
+}
+
+// The snapshots span at least the duration, whatever the interval.
+func TestCollectTakesALastSnapshot(t *testing.T) {
+	path, _ := useCollector(t)
+	if _, err := run(t, "collect", "prod", "--interval", "1h", "--duration", "60ms"); err != nil {
+		t.Fatal(err)
+	}
+	list := listStored(t, path)
+	if len(list) != 2 {
+		t.Fatalf("stored %d snapshots, want the first and the last", len(list))
+	}
+	if span := list[1].CollectedAt.Sub(list[0].CollectedAt); span < 60*time.Millisecond {
+		t.Errorf("span = %v, want the duration", span)
+	}
+}
+
+func TestCollectEndsAStalledCollectionWithTheRun(t *testing.T) {
+	path, _, _ := useHanging(t, 2)
+	began := time.Now()
+	out, err := run(t, "collect", "prod", "--interval", "5ms", "--duration", "100ms", "--timeout", "1m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 30*time.Second {
+		t.Errorf("took %v", took)
+	}
+	if !strings.Contains(out, "warning: collection failed: collection cut off at the end of the run") {
+		t.Errorf("output = %q", out)
+	}
+	if n := len(listStored(t, path)); n != 2 {
+		t.Errorf("stored %d, want the first and the last", n)
+	}
+}
+
+func TestCollectBoundsTheLastSnapshot(t *testing.T) {
+	path, _, _ := useHanging(t, 2)
+	out, err := run(t, "collect", "prod", "--interval", "1h", "--duration", "20ms", "--timeout", "30ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "warning: collection failed: collection timed out after 30ms") {
+		t.Errorf("output = %q", out)
+	}
+	if n := len(listStored(t, path)); n != 1 {
+		t.Errorf("stored %d", n)
+	}
+}
+
+func TestCollectInterruptTakesNoLastSnapshot(t *testing.T) {
+	path, _ := useCollector(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	cmd := NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"collect", "prod", "--interval", "1h", "--duration", "1h"})
+	result := make(chan error, 1)
+	go func() { result <- cmd.ExecuteContext(ctx) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil && len(listStored(t, path)) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("nothing was stored")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("err = %v: %s", err, out.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("collect did not stop")
+	}
+	if n := len(listStored(t, path)); n != 1 || strings.Contains(out.String(), "warning") {
+		t.Errorf("stored %d, output = %q", n, out.String())
+	}
+}
+
+func TestCollectWarnsWithoutMetricKinds(t *testing.T) {
+	useCollector(t)
+	err := config.Save(os.Getenv(config.EnvPath), &config.Config{Targets: map[string]config.Target{
+		"prod": {Engine: "nokinds", Host: "db.example.com"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, "collect", "prod", "--duration", "10ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `warning: engine "nokinds" declares no metric kinds yet`) {
+		t.Errorf("output = %q", out)
 	}
 }
 

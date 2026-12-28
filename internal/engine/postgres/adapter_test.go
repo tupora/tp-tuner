@@ -174,6 +174,27 @@ func TestServerIdentity(t *testing.T) {
 	}
 }
 
+// A connection whose server stopped reading must not keep Close waiting.
+func TestCloseIsBounded(t *testing.T) {
+	old := closeTimeout
+	closeTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { closeTimeout = old })
+	a := &Adapter{close: func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	result := make(chan error, 1)
+	go func() { result <- a.Close() }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Close = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
+	}
+}
+
 func TestEndpoint(t *testing.T) {
 	for want, got := range map[string]string{
 		"db.example.com:5432":      endpoint("DB.Example.com.", 5432),

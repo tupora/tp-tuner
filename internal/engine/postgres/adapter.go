@@ -134,12 +134,17 @@ func connString(p engine.Params) string {
 	return strings.Join(parts, " ")
 }
 
+// closeTimeout bounds saying goodbye to a server that no longer reads.
+var closeTimeout = 2 * time.Second
+
 // Close closes the connection.
 func (a *Adapter) Close() error {
 	if a.close == nil {
 		return nil
 	}
-	return a.close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	return a.close(ctx)
 }
 
 // Apply is not supported yet.

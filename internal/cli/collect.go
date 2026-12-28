@@ -52,6 +52,10 @@ func newCollectCmd() *cobra.Command {
 			if c.store, err = store.Open(path); err != nil {
 				return err
 			}
+			if len(engine.MetricKinds(c.target.Engine)) == 0 {
+				c.warn("engine %q declares no metric kinds yet: the snapshots are stored, "+
+					"but recommend --source %s cannot use them", c.target.Engine, sourceSnapshots)
+			}
 			defer func() { _ = c.store.Close() }()
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -87,29 +91,45 @@ type collection struct {
 	stored  int
 }
 
-// run collects until the duration has passed or ctx is canceled. Only a
-// failure of the first snapshot is returned.
+// run stores one snapshot at once, then one per interval, and a last one when
+// the duration has passed since the first: the snapshots then span at least the
+// duration. Canceling ctx stops it without a last snapshot. Only a failure of
+// the first snapshot is returned.
 func (c *collection) run(ctx context.Context) error {
 	defer c.disconnect()
-	end := time.NewTimer(c.duration)
-	defer end.Stop()
+	if err := c.snapshot(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	// Collections during the run end with it, so that a stalled one cannot
+	// delay the last snapshot.
+	running, cancel := context.WithTimeout(ctx, c.duration)
+	defer cancel()
 	tick := time.NewTicker(c.interval)
 	defer tick.Stop()
-	for {
-		if err := c.snapshot(ctx); err != nil && ctx.Err() == nil {
-			if c.stored == 0 {
-				return err
-			}
-			c.warn("collection failed: %v", err)
-			c.disconnect() // reconnect on the next tick
-		}
+	for running.Err() == nil {
 		select {
-		case <-ctx.Done():
-			return nil
-		case <-end.C:
-			return nil
+		case <-running.Done():
 		case <-tick.C:
+			if running.Err() == nil {
+				c.attempt(ctx, running)
+			}
 		}
+	}
+	if ctx.Err() == nil {
+		c.attempt(ctx, ctx) // the last one, bounded by the timeout only
+	}
+	return nil
+}
+
+// attempt takes a snapshot within limit and reports a failure, unless the run
+// was interrupted through ctx.
+func (c *collection) attempt(ctx, limit context.Context) {
+	if err := c.snapshot(limit); err != nil && ctx.Err() == nil {
+		c.warn("collection failed: %v", err)
+		c.disconnect() // reconnect next time
 	}
 }
 
@@ -118,10 +138,14 @@ func (c *collection) read(ctx context.Context) (engine.Snapshot, error) {
 	limited, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	snap, err := c.connectAndCollect(limited)
-	// An interrupt cancels ctx and is not a timeout. The cause is dropped
+	// An interrupt cancels ctx and is neither case. The cause is dropped
 	// because it can name the server.
-	if err != nil && ctx.Err() == nil && errors.Is(limited.Err(), context.DeadlineExceeded) {
-		return engine.Snapshot{}, fmt.Errorf("collection timed out after %s", c.timeout)
+	switch {
+	case err == nil:
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		err = errors.New("collection cut off at the end of the run")
+	case ctx.Err() == nil && errors.Is(limited.Err(), context.DeadlineExceeded):
+		err = fmt.Errorf("collection timed out after %s", c.timeout)
 	}
 	return snap, err
 }

@@ -5,15 +5,23 @@ package mysql
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
 
+// groupChannels are the replication channels group replication creates on
+// every member.
+var groupChannels = []string{"group_replication_applier", "group_replication_recovery"}
+
 const (
 	uptimeSQL = `SHOW GLOBAL STATUS LIKE 'Uptime'`
 
-	replicationSQL = `SELECT 1 AS ok FROM performance_schema.replication_connection_configuration LIMIT 1`
+	replicationSQL = `SELECT 1 AS ok FROM performance_schema.replication_connection_configuration
+WHERE CHANNEL_NAME NOT IN ('group_replication_applier', 'group_replication_recovery') LIMIT 1`
+	memberRoleSQL = `SELECT MEMBER_ROLE AS role FROM performance_schema.replication_group_members
+WHERE MEMBER_ID = @@server_uuid`
 	// SHOW REPLICA STATUS exists from 8.0.22; 8.4 removed SHOW SLAVE STATUS.
 	replicaStatusSQL = `SHOW REPLICA STATUS`
 	slaveStatusSQL   = `SHOW SLAVE STATUS`
@@ -67,7 +75,11 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
 	}
-	if row, err := a.one(ctx, replicasSQL); err == nil {
+	// The threads table is empty without performance_schema, and Replicas has
+	// no value for unknown, so say so beside the zero.
+	perfSchema := strings.EqualFold(vars["performance_schema"], "ON")
+	row, countErr := a.one(ctx, replicasSQL)
+	if countErr == nil && perfSchema {
 		replicas, _ := number(row["replicas"])
 		res.Topology.Replicas = int(replicas)
 	}
@@ -75,9 +87,11 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if !probe(processProbeSQL) {
 		missing("PROCESS", "needed to read InnoDB metrics; GRANT PROCESS ON *.* TO the tuning user")
 	}
-	if !strings.EqualFold(vars["performance_schema"], "ON") {
+	if !perfSchema {
 		missing("performance_schema", "is OFF; set performance_schema=ON in my.cnf and restart "+
-			"to read statement and wait statistics")
+			"to read statement and wait statistics; until then the replica count is unknown")
+		// Collect on this adapter need not say it again.
+		a.performanceSchemaReported = true
 	} else {
 		if !probe(digestsProbeSQL, waitsProbeSQL) {
 			missing("SELECT on performance_schema", "needed to read statement and wait statistics; "+
@@ -88,12 +102,29 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		}
 	}
 
+	if perfSchema && countErr != nil {
+		unknown := "the replica count is unknown rather than zero"
+		i := slices.IndexFunc(res.MissingPrivileges, func(p engine.Privilege) bool {
+			return p.Name == "SELECT on performance_schema"
+		})
+		if i >= 0 {
+			res.MissingPrivileges[i].Detail += "; " + unknown
+		} else {
+			missing("replica count", "could not be read, so "+unknown+"; "+
+				"GRANT SELECT ON performance_schema.* TO the tuning user")
+		}
+	}
+
 	res.ManagedService = detectManaged(vars, a.host)
 	return res, ctx.Err()
 }
 
 // role reports whether the server is a primary or a replica. It returns false
 // when that could not be read.
+//
+// A replication channel other than group replication's own makes a replica.
+// Group replication has its channels on the primary too, so a group member
+// takes the role the group gives it.
 func (a *Adapter) role(ctx context.Context, v serverVersion) (string, bool) {
 	rows, err := a.q.Query(ctx, replicationSQL)
 	if err != nil {
@@ -102,6 +133,9 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) (string, bool) {
 			status = replicaStatusSQL
 		}
 		rows, err = a.q.Query(ctx, status)
+		rows = slices.DeleteFunc(slices.Clone(rows), func(r map[string]any) bool {
+			return slices.Contains(groupChannels, text(r["Channel_Name"]))
+		})
 	}
 	if err != nil {
 		return engine.RolePrimary, false
@@ -109,11 +143,18 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) (string, bool) {
 	if len(rows) > 0 {
 		return engine.RoleReplica, true
 	}
+	// Empty when this server is not in a group, and unreadable without SELECT
+	// on performance_schema, which Inspect reports.
+	members, err := a.q.Query(ctx, memberRoleSQL)
+	if err == nil && len(members) > 0 && text(members[0]["role"]) == "SECONDARY" {
+		return engine.RoleReplica, true
+	}
 	return engine.RolePrimary, true
 }
 
 // detectManaged recognizes managed services from their variables and host
-// names.
+// names. Azure sets no variable of its own, so it is recognised only by its
+// host name.
 func detectManaged(vars map[string]string, host string) string {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	hasPrefix := func(prefix string) bool {

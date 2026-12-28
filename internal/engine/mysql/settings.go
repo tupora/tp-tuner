@@ -8,9 +8,15 @@ import (
 	"slices"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
-const variablesSQL = `SHOW GLOBAL VARIABLES`
+const (
+	variablesSQL = `SHOW GLOBAL VARIABLES`
+
+	instancesSourceSQL = `SELECT VARIABLE_SOURCE AS source FROM performance_schema.variables_info
+WHERE VARIABLE_NAME = 'innodb_buffer_pool_instances'`
+)
 
 // byteVariables are reported in bytes. MySQL does not say so itself.
 var byteVariables = []string{
@@ -60,6 +66,10 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 			s.Unit = "B"
 		}
 		c.Settings[name] = s
+	}
+	// Without it the buffer pool sizing assumes the default.
+	if row, err := a.one(ctx, instancesSourceSQL); err == nil && text(row["source"]) != "" {
+		c.Settings[safety.MySQLInstancesSource] = engine.Setting{Value: text(row["source"])}
 	}
 	return c, nil
 }

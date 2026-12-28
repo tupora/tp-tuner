@@ -101,9 +101,13 @@ func differs(current, want float64) bool {
 	return math.Abs(want-current) > 0.1*math.Abs(current)
 }
 
-// statsWindow describes the period cumulative counters cover.
-func statsWindow(in rules.Input) string {
-	if w := in.Snapshot.Window; w > 0 && w < in.Snapshot.Uptime {
+// flushed are the status variables the rules read that FLUSH STATUS resets.
+// The other counters keep counting from server start, as seen on 8.0 and 8.4.
+var flushed = map[string]bool{"status.Max_used_connections": true}
+
+// statsWindow describes the period the named counter covers.
+func statsWindow(in rules.Input, name string) string {
+	if w := in.Snapshot.Window; flushed[name] && w > 0 && w < in.Snapshot.Uptime {
 		return "since statistics reset " + w.Round(time.Second).String() + " ago"
 	}
 	if in.Snapshot.Uptime <= 0 {
@@ -113,7 +117,7 @@ func statsWindow(in rules.Input) string {
 }
 
 func counter(in rules.Input, name string, value float64) recommend.Evidence {
-	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in)}
+	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in, name)}
 }
 
 // counters returns evidence for each of the named metrics that was read.

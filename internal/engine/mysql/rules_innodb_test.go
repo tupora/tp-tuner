@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,18 +25,20 @@ func fixture(t *testing.T) rules.Input {
 	}
 	settings := map[string]engine.Setting{}
 	for name, value := range map[string]string{
-		"innodb_buffer_pool_size":   "134217728",
-		"innodb_redo_log_capacity":  "104857600",
-		"innodb_log_file_size":      "50331648",
-		"innodb_log_files_in_group": "2",
-		"innodb_io_capacity":        "200",
-		"innodb_io_capacity_max":    "2000",
-		"max_connections":           "151",
-		"thread_cache_size":         "9",
-		"table_open_cache":          "4000",
-		"open_files_limit":          "1048576",
-		"tmp_table_size":            "16777216",
-		"max_heap_table_size":       "16777216",
+		"innodb_buffer_pool_size":         "134217728",
+		"innodb_redo_log_capacity":        "104857600",
+		"innodb_log_file_size":            "50331648",
+		"innodb_log_files_in_group":       "2",
+		"innodb_io_capacity":              "200",
+		"innodb_io_capacity_max":          "2000",
+		"max_connections":                 "151",
+		"thread_cache_size":               "9",
+		"table_open_cache":                "4000",
+		"open_files_limit":                "1048576",
+		"temptable_max_ram":               "1073741824",
+		"tmp_table_size":                  "16777216",
+		"internal_tmp_mem_storage_engine": "MEMORY",
+		"max_heap_table_size":             "16777216",
 	} {
 		settings[name] = engine.Setting{Value: value}
 	}
@@ -161,21 +164,21 @@ func storage(s string) func(*rules.Input) {
 func TestBufferPoolRule(t *testing.T) {
 	const knob = "innodb_buffer_pool_size"
 	checkRules(t, []ruleCase{
-		// 65% of 8 GB, rounded down to 128 MB.
-		{name: "too small with misses", knob: knob, want: "5248", conf: recommend.ConfidenceHigh},
-		{name: "without stats", knob: knob, want: "5248", conf: recommend.ConfidenceLow,
+		// 65% of 8 GB is 5248 MB, and 8.0 keeps multiples of 1 GB (8 chunks of 128 MB).
+		{name: "too small with misses", knob: knob, want: "5120", conf: recommend.ConfidenceHigh},
+		{name: "without stats", knob: knob, want: "5120", conf: recommend.ConfidenceLow,
 			edit: func(in *rules.Input) { in.Snapshot.Metrics = nil }},
-		{name: "good hit ratio", knob: knob, want: "5248", conf: recommend.ConfidenceMedium,
+		{name: "good hit ratio", knob: knob, want: "5120", conf: recommend.ConfidenceMedium,
 			edit: metrics(map[string]float64{"status.Innodb_buffer_pool_reads": 1})},
-		{name: "waits for free pages", knob: knob, want: "5248", conf: recommend.ConfidenceHigh,
+		{name: "waits for free pages", knob: knob, want: "5120", conf: recommend.ConfidenceHigh,
 			edit: metrics(map[string]float64{"status.Innodb_buffer_pool_reads": 1, "status.Innodb_buffer_pool_wait_free": 3})},
 		{name: "data already fits", knob: knob,
 			edit: metrics(map[string]float64{"status.Innodb_buffer_pool_pages_free": 4000})},
-		{name: "free pages but waits", knob: knob, want: "5248",
+		{name: "free pages but waits", knob: knob, want: "5120",
 			edit: metrics(map[string]float64{"status.Innodb_buffer_pool_pages_free": 4000, "status.Innodb_buffer_pool_wait_free": 1})},
 		{name: "in range", knob: knob, edit: settings(knob, "4294967296")},     // 4 GB
 		{name: "above target", knob: knob, edit: settings(knob, "6442450944")}, // 6 GB, 75%
-		{name: "too large", knob: knob, want: "5248", conf: recommend.ConfidenceMedium,
+		{name: "too large", knob: knob, want: "5120", conf: recommend.ConfidenceMedium,
 			edit: settings(knob, "7516192768")}, // 7 GB
 		{name: "without RAM", knob: knob, edit: func(in *rules.Input) { in.HostInfo.RAMBytes = 0 }},
 	})
@@ -193,6 +196,45 @@ func TestBufferPoolRule(t *testing.T) {
 	}
 	if len(got.Evidence) != len(want) || got.Evidence[1].Value != "0.95" {
 		t.Fatalf("evidence = %+v", got.Evidence)
+	}
+}
+
+func TestBufferPoolKeepsServerMultiple(t *testing.T) {
+	const knob = "innodb_buffer_pool_size"
+	small := func(edit ...func(*rules.Input)) func(*rules.Input) {
+		return func(in *rules.Input) {
+			in.HostInfo.RAMBytes = 2 << 30
+			for _, e := range edit {
+				e(in)
+			}
+		}
+	}
+	checkRules(t, []ruleCase{
+		// 65% of 2 GB is 1280 MB, which 8.0 would turn into 2048 MB.
+		{name: "8.0 increase", knob: knob, want: "1024", edit: small()},
+		{name: "8.0 reduction", knob: knob, want: "1024",
+			edit: small(settings(knob, "2147483648"), settings("innodb_buffer_pool_instances", "8"))},
+		{name: "8.4 with 4 CPUs", knob: knob, want: "1280", edit: small(version("8.4.3"))},
+		{name: "8.4 with 8 CPUs", knob: knob, want: "1280",
+			edit: small(version("8.4.3"), func(in *rules.Input) { in.HostInfo.CPUs = 8 })},
+		{name: "nothing valid above current", knob: knob,
+			edit: small(settings(knob, "1073741824"), settings("innodb_buffer_pool_instances", "8"))},
+	})
+	in := fixture(t)
+	small()(&in)
+	if got := run(t, in)[knob]; len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "rounded down from 1280 MB") {
+		t.Errorf("notes = %v", got.Notes)
+	}
+}
+
+// The catalog maximum must not turn a mild reduction into a drastic one.
+func TestBufferPoolOnHugeHost(t *testing.T) {
+	in := fixture(t)
+	in.HostInfo.RAMBytes = 2 << 40
+	set(&in, "innodb_buffer_pool_size", "1869169767219") // 85%
+	// 65% of 2 TB, in multiples of 1 GB.
+	if got := run(t, in)["innodb_buffer_pool_size"]; got.Recommended != "1362944" {
+		t.Fatalf("record = %+v", got)
 	}
 }
 
@@ -248,6 +290,42 @@ func TestRedoLogRule(t *testing.T) {
 	got = run(t, in)[fileSize]
 	if got.Current != "48" || !got.RequiresRestart || got.ApplyMethod != recommend.ApplyMyCnf || len(got.Notes) != 1 {
 		t.Errorf("record = %+v", got)
+	}
+}
+
+// The variables are there from 8.0.30 and need no INNODB_METRICS counters.
+func TestRedoLogCheckpointAge(t *testing.T) {
+	const capacity, fileSize = "innodb_redo_log_capacity", "innodb_log_file_size"
+	age := func(mb float64) func(*rules.Input) {
+		return metrics(map[string]float64{
+			"status.Innodb_redo_log_current_lsn":    1<<30 + mb*mib,
+			"status.Innodb_redo_log_checkpoint_lsn": 1 << 30,
+		})
+	}
+	checkRules(t, []ruleCase{
+		// The capacity is 100 MB.
+		{name: "above 60%", knob: capacity, want: "1024", conf: recommend.ConfidenceHigh, edit: age(70)},
+		{name: "below 60%", knob: capacity, want: "1024", conf: recommend.ConfidenceMedium, edit: age(50)},
+		{name: "against the capacity in use", knob: capacity, want: "1024", conf: recommend.ConfidenceMedium,
+			edit: func(in *rules.Input) {
+				age(70)(in)
+				setMetrics(in, map[string]float64{"status.Innodb_redo_log_capacity_resized": 512 * mib})
+			}},
+	})
+
+	in := fixture(t)
+	age(70)(&in)
+	got := run(t, in)[capacity]
+	last := got.Evidence[len(got.Evidence)-1]
+	if last.Metric != "redo_checkpoint_age" || last.Value != "73400320" || !strings.Contains(got.Reason, "above 60%") {
+		t.Errorf("record = %+v", got)
+	}
+
+	in.Version = "8.0.28"
+	for _, e := range run(t, in)[fileSize].Evidence {
+		if e.Metric == "redo_checkpoint_age" {
+			t.Errorf("8.0.28 has no LSN status variables, evidence = %+v", e)
+		}
 	}
 }
 

@@ -6,7 +6,7 @@
 # innodb_redo_log_capacity and innodb_log_file_size on the patch version.
 engine: mysql
 knobs:
-  - {name: innodb_buffer_pool_size, min_version: "8.0", unit: MB, reload: dynamic, min: 128, max: 1048576, risk: caution, apply_method: set-persist, memory: true}
+  - {name: innodb_buffer_pool_size, min_version: "8.0", unit: MB, reload: dynamic, min: 128, max: 16777216, risk: caution, apply_method: set-persist, memory: true}
   - {name: innodb_redo_log_capacity, min_version: "8.0", unit: MB, reload: dynamic, min: 8, max: 131072, risk: safe, apply_method: set-persist}
   - {name: innodb_log_file_size, min_version: "8.0", unit: MB, reload: restart, min: 4, max: 65536, risk: caution, apply_method: my-cnf}
   - {name: innodb_io_capacity, min_version: "8.0", reload: dynamic, min: 100, max: 100000, risk: safe, apply_method: set-persist}

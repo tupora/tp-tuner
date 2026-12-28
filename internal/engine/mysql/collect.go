@@ -91,6 +91,10 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 	}
 	snap.Uptime = seconds(snap.Metrics["status.Uptime"])
+	// FLUSH STATUS starts some counters again.
+	if since := seconds(snap.Metrics["status.Uptime_since_flush_status"]); since > 0 && since < snap.Uptime-time.Second {
+		snap.Window = since
+	}
 	snap.Collectors = append(snap.Collectors, "status")
 
 	perfSchema := true
@@ -98,7 +102,9 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		warn("performance_schema", err)
 	} else if text(row["Value"]) != "ON" {
 		perfSchema = false
-		snap.Warnings = append(snap.Warnings, performanceSchemaOff)
+		if !a.performanceSchemaReported {
+			snap.Warnings = append(snap.Warnings, performanceSchemaOff)
+		}
 	}
 
 	for _, c := range collectors {
@@ -111,7 +117,26 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 		snap.Collectors = append(snap.Collectors, c.name)
 	}
+	if w := a.openFilesWarning(ctx, snap.Metrics["status.Max_used_connections"]); w != "" {
+		snap.Warnings = append(snap.Warnings, w)
+	}
 	return snap, ctx.Err()
+}
+
+// openFilesWarning reports a nearly reached connection limit that cannot be
+// raised, because there is then no recommendation to carry the note.
+func (a *Adapter) openFilesWarning(ctx context.Context, used float64) string {
+	vars, err := a.variables(ctx)
+	if err != nil {
+		return ""
+	}
+	limit, okLimit := number(vars["max_connections"])
+	files, okFiles := number(vars["open_files_limit"])
+	if !okLimit || !okFiles || files <= 0 || used < nearlyFull*limit || limit < files-openFilesReserve {
+		return ""
+	}
+	return fmt.Sprintf("max_connections: no raise, open_files_limit %.0f allows at most %.0f connections; "+
+		"raise open_files_limit first", files, max(files-openFilesReserve, 0))
 }
 
 // collect reads one source into metrics.

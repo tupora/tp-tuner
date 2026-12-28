@@ -216,9 +216,10 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	})
 
 	t.Run("scaled back", func(t *testing.T) {
-		// 6144 MB budget - 151 * 1.875 MB = 5860.875 MB for the buffer pool.
+		// 6144 MB budget - 151 * 1.875 MB = 5860.875 MB for the buffer pool, rounded
+		// down to a multiple of the 128 MB chunk.
 		out, warnings := guardMemory(recs("6144", ""), mysqlContext(t))
-		if len(warnings) != 0 || len(out) != 1 || out[0].Recommended != "5860" ||
+		if len(warnings) != 0 || len(out) != 1 || out[0].Recommended != "5760" ||
 			!contains(out[0].Notes, "reduced to keep memory within 0.75 of RAM") {
 			t.Fatalf("out = %+v, warnings = %v", out, warnings)
 		}
@@ -268,4 +269,117 @@ func TestMySQLMemoryBudget(t *testing.T) {
 			t.Fatalf("out = %+v, warnings = %v", out, warnings)
 		}
 	})
+}
+
+func TestMySQLMemoryBudgetTemporaryTables(t *testing.T) {
+	contextWith := func(engine string) Context {
+		c := mysqlContext(t)
+		if engine != "" {
+			c.Current["internal_tmp_mem_storage_engine"] = Setting{Value: engine}
+		}
+		c.Current["temptable_max_ram"] = Setting{Value: "1073741824", Unit: "B"}
+		c.Current["tmp_table_size"] = Setting{Value: "16777216", Unit: "B"}
+		c.Current["max_heap_table_size"] = Setting{Value: "33554432", Unit: "B"}
+		return c
+	}
+	pool := func() []recommend.Recommendation {
+		return []recommend.Recommendation{rec("innodb_buffer_pool_size", "128", "6144", "MB")}
+	}
+	fitted := func(t *testing.T, c Context, recs []recommend.Recommendation, want string) {
+		t.Helper()
+		out, warnings := guardMemory(recs, c)
+		if len(warnings) != 0 || len(out) == 0 || out[0].Recommended != want {
+			t.Fatalf("out = %+v, warnings = %v", out, warnings)
+		}
+	}
+
+	// 6144 MB - 283.125 MB of session buffers - temptable_max_ram, once.
+	for _, engine := range []string{"TempTable", ""} {
+		fitted(t, contextWith(engine), pool(), "4736")
+	}
+
+	// 151 connections * 16 MB, the smaller of the two sizes.
+	fitted(t, contextWith("MEMORY"), pool(), "3328")
+
+	// Proposed sizes count: 151 * 32 MB.
+	recs := append(pool(), rec("tmp_table_size", "16", "32", "MB"))
+	fitted(t, contextWith("MEMORY"), recs, "1024")
+
+	// A value that cannot be read is zero and does not stop the check.
+	for engine, name := range map[string]string{"TempTable": "temptable_max_ram", "MEMORY": "tmp_table_size"} {
+		c := contextWith(engine)
+		delete(c.Current, name)
+		fitted(t, c, pool(), "5760")
+	}
+
+	for engine, want := range map[string]string{
+		"TempTable": "the temporary table memory (temptable_max_ram)",
+		"MEMORY":    "the temporary table memory (tmp_table_size, max_heap_table_size)",
+	} {
+		c := contextWith(engine)
+		c.RAMRatio = 0.05
+		if _, warnings := guardMemory(nil, c); !contains(warnings, want) {
+			t.Errorf("%s: warnings = %v", engine, warnings)
+		}
+	}
+}
+
+func TestMySQLPool(t *testing.T) {
+	const mib = 1 << 20
+	cases := []struct {
+		name, version, instances, source string
+		cpus                             int
+		want, floor, ceil                float64 // MB
+	}{
+		{name: "8.0 below 1 GB", version: "8.0.46", instances: "1", want: 1000, floor: 896, ceil: 1024},
+		// From 1 GB, 8.0 starts with 8 instances: 1 GB multiples.
+		{name: "8.0 grows past 1 GB", version: "8.0.46", instances: "1", want: 1280, floor: 1024, ceil: 2048},
+		{name: "8.0 with 8 instances shrinks", version: "8.0.46", instances: "8", want: 900, floor: 0, ceil: 1024},
+		{name: "8.0 configured instances", version: "8.0.46", instances: "3", source: "PERSISTED", want: 1280, floor: 1152, ceil: 1536},
+		// 8.4 takes a quarter of the CPUs, at most half the chunks.
+		{name: "8.4 with 8 CPUs", version: "8.4.13", instances: "1", source: "COMPILED", cpus: 8, want: 1152, floor: 1024, ceil: 1280},
+		{name: "8.4 with 4 CPUs", version: "8.4.13", instances: "1", cpus: 4, want: 1152, floor: 1152, ceil: 1152},
+		{name: "8.4 with unknown CPUs", version: "8.4.13", instances: "2", want: 1152, floor: 1024, ceil: 1280},
+	}
+	for _, c := range cases {
+		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: c.source,
+			"innodb_buffer_pool_chunk_size": "134217728"}
+		pool := MySQLPool{Version: c.version, CPUs: c.cpus, Setting: func(n string) string { return settings[n] }}
+		if floor, ceil := pool.Floor(c.want*mib)/mib, pool.Ceil(c.want*mib)/mib; floor != c.floor || ceil != c.ceil {
+			t.Errorf("%s: %v MB: floor %v ceil %v, want %v and %v", c.name, c.want, floor, ceil, c.floor, c.ceil)
+		}
+	}
+}
+
+// The 2x cap runs after the rule and can leave a size 8.0 would round up.
+func TestMySQLPoolSizeAfterCap(t *testing.T) {
+	contextWith := func(instances string) Context {
+		c := mysqlContext(t)
+		c.Version = "8.0.46"
+		c.Current["innodb_buffer_pool_instances"] = Setting{Value: instances}
+		return c
+	}
+	run := func(instances, current, proposed string) ([]recommend.Recommendation, []string) {
+		return Apply([]recommend.Recommendation{rec("innodb_buffer_pool_size", current, proposed, "MB")}, contextWith(instances))
+	}
+	// Capped to 1280, which would become 2048.
+	if out, _ := run("1", "640", "5120"); len(out) != 1 || out[0].Recommended != "1024" ||
+		!contains(out[0].Notes, "rounded to a size the server keeps") {
+		t.Errorf("increase: %+v", out)
+	}
+	// Capped to half of 6144, which is already a multiple.
+	if out, _ := run("8", "6144", "1024"); len(out) != 1 || out[0].Recommended != "3072" {
+		t.Errorf("reduction: %+v", out)
+	}
+	// Capped to half of 5120; rounding down would pass the cap, so round up.
+	if out, _ := run("8", "5120", "1024"); len(out) != 1 || out[0].Recommended != "3072" {
+		t.Errorf("reduction at the cap: %+v", out)
+	}
+	// Capped to 1152; no multiple of 1 GB lies between 576 and it.
+	if out, warnings := run("1", "576", "5120"); len(out) != 1 || out[0].Recommended != "1024" {
+		t.Errorf("increase: %+v %v", out, warnings)
+	}
+	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, "no size it keeps improves") {
+		t.Errorf("nothing valid: %+v %v", out, warnings)
+	}
 }

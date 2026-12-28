@@ -5,6 +5,7 @@ package mysql
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
@@ -158,4 +159,74 @@ func TestRuleKnobsAreInTheCatalog(t *testing.T) {
 	if len(emitted) != 0 {
 		t.Errorf("rules emit knobs that are not listed: %v", emitted)
 	}
+}
+
+func TestMaxConnectionsRefusedAloneDoesNotRaise(t *testing.T) {
+	checkRules(t, []ruleCase{{name: "old refusal, peak far below the limit", knob: "max_connections",
+		edit: metrics(map[string]float64{
+			"status.Max_used_connections": 100, "status.Connection_errors_max_connections": 4,
+		})}})
+}
+
+func TestMaxConnectionsNotLoweredOnShortWindow(t *testing.T) {
+	const knob = "max_connections"
+	large := func(uptime, window time.Duration) func(*rules.Input) {
+		return func(in *rules.Input) {
+			set(in, knob, "1000")
+			setMetrics(in, map[string]float64{"status.Max_used_connections": 100})
+			in.Snapshot.Uptime, in.Snapshot.Window = uptime, window
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "flushed a minute ago", knob: knob, edit: large(720*time.Hour, time.Minute)},
+		{name: "young server", knob: knob, edit: large(time.Hour, 0)},
+		{name: "flushed two days ago", knob: knob, want: "200", edit: large(720*time.Hour, 48*time.Hour)},
+	})
+	in := fixture(t)
+	large(720*time.Hour, 48*time.Hour)(&in)
+	windows := map[string]string{}
+	for _, e := range run(t, in)[knob].Evidence {
+		windows[e.Metric] = e.Window
+	}
+	// Only the peak is reset by FLUSH STATUS.
+	if windows["status.Max_used_connections"] != "since statistics reset 48h0m0s ago" ||
+		windows["status.Connection_errors_max_connections"] != "since server start 720h0m0s ago" {
+		t.Errorf("windows = %v", windows)
+	}
+}
+
+func TestMaxConnectionsOpenFilesLimit(t *testing.T) {
+	const knob = "max_connections"
+	checkRules(t, []ruleCase{
+		{name: "limits the raise", knob: knob, want: "180", edit: settings("open_files_limit", "990")},
+		{name: "blocks the raise", knob: knob, edit: settings("open_files_limit", "961")},
+	})
+	in := fixture(t)
+	set(&in, "open_files_limit", "990")
+	if got := run(t, in)[knob]; len(got.Notes) != 2 || !strings.Contains(got.Notes[1], "open_files_limit") {
+		t.Errorf("notes = %v", got.Notes)
+	}
+}
+
+func TestTmpTableRuleByEngine(t *testing.T) {
+	const tmp, heap = "tmp_table_size", "max_heap_table_size"
+	tempTable := func(edit ...func(*rules.Input)) func(*rules.Input) {
+		return func(in *rules.Input) {
+			set(in, "internal_tmp_mem_storage_engine", "TempTable")
+			for _, e := range edit {
+				e(in)
+			}
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "TempTable", knob: tmp, want: "32", edit: tempTable()},
+		{name: "TempTable ignores max_heap_table_size", knob: heap, edit: tempTable()},
+		{name: "TempTable with a small heap limit", knob: tmp, want: "128",
+			edit: tempTable(settings(tmp, "67108864"))},
+		{name: "within temptable_max_ram", knob: tmp, want: "24",
+			edit: tempTable(settings("temptable_max_ram", "25165824"))},
+		{name: "TempTable before 8.0.28", knob: tmp, edit: tempTable(version("8.0.27"))},
+		{name: "TempTable on 8.0.28", knob: tmp, want: "32", edit: tempTable(version("8.0.28"))},
+		{name: "MEMORY before 8.0.28", knob: heap, want: "32", edit: version("8.0.27")},
+	})
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 type rows = []map[string]any
@@ -48,6 +49,9 @@ func server(version string) *canned {
 			variable("innodb_buffer_pool_size", "134217728"),
 			variable("max_connections", "151"),
 			variable("performance_schema", "ON"),
+			variable("temptable_max_ram", "1073741824"),
+			variable("tmp_table_size", "16777216"),
+			variable("max_heap_table_size", "16777216"),
 		},
 		statusSQL: {
 			variable("Uptime", "259200"),
@@ -61,7 +65,9 @@ func server(version string) *canned {
 		waitsSQL:             {{"redo_log_io_count": "9"}},
 		sysSQL:               {{"memory_total_allocated": "1048576"}},
 		replicationSQL:       {},
+		memberRoleSQL:        {},
 		replicasSQL:          {{"replicas": int64(2)}},
+		instancesSourceSQL:   {{"source": "COMPILED"}},
 		processProbeSQL:      one,
 		digestsProbeSQL:      one,
 		waitsProbeSQL:        one,
@@ -129,6 +135,41 @@ func TestCollectWithoutPerformanceSchema(t *testing.T) {
 	}
 }
 
+func TestPerformanceSchemaOffIsReportedOnce(t *testing.T) {
+	off := func() *Adapter {
+		q := server("8.4.3")
+		q.results[performanceSchemaSQL] = rows{variable("performance_schema", "OFF")}
+		q.results[variablesSQL] = rows{variable("performance_schema", "OFF")}
+		return adapter(q)
+	}
+	ctx := context.Background()
+
+	// Collect alone warns, and Inspect after it still names what is missing.
+	a := off()
+	snap, err := a.Collect(ctx)
+	if err != nil || !slices.Equal(snap.Warnings, []string{performanceSchemaOff}) {
+		t.Fatalf("Collect = %v, %v", snap.Warnings, err)
+	}
+	res, err := a.Inspect(ctx)
+	if err != nil || !slices.Equal(privilegeNames(res), []string{"performance_schema"}) {
+		t.Fatalf("Inspect = %+v, %v", res, err)
+	}
+
+	// Inspect then Collect, as recommend does, says it once.
+	a = off()
+	res, err = a.Inspect(ctx)
+	if err != nil || !slices.Equal(privilegeNames(res), []string{"performance_schema"}) {
+		t.Fatalf("Inspect = %+v, %v", res, err)
+	}
+	snap, err = a.Collect(ctx)
+	if err != nil || len(snap.Warnings) != 0 {
+		t.Fatalf("Collect = %v, %v", snap.Warnings, err)
+	}
+	if want := []string{"status", "innodb_metrics"}; !slices.Equal(snap.Collectors, want) {
+		t.Errorf("collectors = %v, want %v", snap.Collectors, want)
+	}
+}
+
 func TestCollectFailures(t *testing.T) {
 	q := server("8.4.3")
 	q.errs[digestsSQL] = errors.New("permission denied\ndetail")
@@ -151,12 +192,86 @@ func TestCurrentConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]engine.Setting{
-		"innodb_buffer_pool_size": {Value: "134217728", Unit: "B"},
-		"max_connections":         {Value: "151"},
+		"innodb_buffer_pool_size":   {Value: "134217728", Unit: "B"},
+		"max_connections":           {Value: "151"},
+		"temptable_max_ram":         {Value: "1073741824", Unit: "B"},
+		"tmp_table_size":            {Value: "16777216", Unit: "B"},
+		"max_heap_table_size":       {Value: "16777216", Unit: "B"},
+		safety.MySQLInstancesSource: {Value: "COMPILED"},
 	} {
 		if c.Settings[name] != want {
 			t.Errorf("%s = %+v, want %+v", name, c.Settings[name], want)
 		}
+	}
+}
+
+func TestCurrentConfigWithoutInstancesSource(t *testing.T) {
+	q := server("8.0.36")
+	q.errs[instancesSourceSQL] = errors.New("command denied")
+	c, err := adapter(q).CurrentConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.Settings[safety.MySQLInstancesSource]; ok {
+		t.Errorf("source = %+v", got)
+	}
+}
+
+func TestCollectFlushStatusWindow(t *testing.T) {
+	for since, want := range map[string]time.Duration{"60": time.Minute, "259200": 0, "259199": 0} {
+		q := server("8.4.3")
+		q.results[statusSQL] = append(q.results[statusSQL], variable("Uptime_since_flush_status", since))
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil || snap.Window != want {
+			t.Errorf("since %s: window = %v, %v, want %v", since, snap.Window, err, want)
+		}
+	}
+}
+
+func TestCollectOpenFilesWarning(t *testing.T) {
+	for files, warns := range map[string]bool{"961": true, "5000": false} {
+		q := server("8.4.3")
+		q.results[statusSQL] = append(q.results[statusSQL], variable("Max_used_connections", "150"))
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("open_files_limit", files))
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Contains(strings.Join(snap.Warnings, "\n"), "max_connections: no raise, open_files_limit")
+		if got != warns {
+			t.Errorf("open_files_limit %s: warnings = %v", files, snap.Warnings)
+		}
+	}
+}
+
+func TestInspectReplicaCountUnknown(t *testing.T) {
+	detail := func(edit func(*canned)) (string, []string) {
+		q := server("8.4.3")
+		edit(q)
+		res, err := adapter(q).Inspect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all []string
+		for _, p := range res.MissingPrivileges {
+			all = append(all, p.Detail)
+		}
+		return strings.Join(all, "\n"), privilegeNames(res)
+	}
+	for name, edit := range map[string]func(*canned){
+		"performance_schema off": func(q *canned) { q.results[variablesSQL] = rows{variable("performance_schema", "OFF")} },
+		"query fails":            func(q *canned) { q.errs[replicasSQL] = errors.New("command denied") },
+	} {
+		if got, _ := detail(edit); !strings.Contains(got, "replica count") || !strings.Contains(got, "unknown") {
+			t.Errorf("%s: details = %q", name, got)
+		}
+	}
+	_, names := detail(func(q *canned) {
+		q.errs[replicasSQL] = errors.New("command denied")
+		q.errs[digestsProbeSQL] = errors.New("command denied")
+	})
+	if !slices.Equal(names, []string{"SELECT on performance_schema"}) {
+		t.Errorf("one line expected, got %v", names)
 	}
 }
 
@@ -260,6 +375,55 @@ func TestInspectRole(t *testing.T) {
 			}
 			if c.missing && got.MissingPrivileges[0].Name != "REPLICATION CLIENT" {
 				t.Errorf("missing = %+v", got.MissingPrivileges)
+			}
+		})
+	}
+}
+
+func TestInspectGroupReplication(t *testing.T) {
+	denied := errors.New("command denied")
+	member := func(role string) func(*canned) {
+		return func(q *canned) { q.results[memberRoleSQL] = rows{{"role": role}} }
+	}
+	// replicationSQL leaves out the group's own channels, so a member with no
+	// other channel gets no rows from it.
+	cases := []struct {
+		name string
+		edit func(*canned)
+		want string
+	}{
+		{name: "group primary", edit: member("PRIMARY"), want: "primary"},
+		{name: "group secondary", edit: member("SECONDARY"), want: "replica"},
+		{name: "group primary that also replicates", want: "replica",
+			edit: func(q *canned) {
+				member("PRIMARY")(q)
+				q.results[replicationSQL] = rows{{"ok": int64(1)}}
+			}},
+		{name: "not a member", edit: func(*canned) {}, want: "primary"},
+		{name: "members unreadable", want: "primary",
+			edit: func(q *canned) { q.errs[memberRoleSQL] = denied }},
+		{name: "status with group channels only", want: "primary",
+			edit: func(q *canned) {
+				q.errs[replicationSQL] = denied
+				q.errs[memberRoleSQL] = denied
+				q.results[replicaStatusSQL] = rows{
+					{"Channel_Name": "group_replication_applier"},
+					{"Channel_Name": "group_replication_recovery"},
+				}
+			}},
+		{name: "status with another channel", want: "replica",
+			edit: func(q *canned) {
+				q.errs[replicationSQL] = denied
+				q.results[replicaStatusSQL] = rows{{"Channel_Name": "group_replication_recovery"}, {"Channel_Name": ""}}
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			q := server("8.4.3")
+			c.edit(q)
+			got, err := adapter(q).Inspect(context.Background())
+			if err != nil || got.Topology.Role != c.want || len(got.MissingPrivileges) != 0 {
+				t.Fatalf("Inspect = %+v, %v", got, err)
 			}
 		})
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/hostinfo"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 func init() { register(innodbRules) }
@@ -28,7 +29,14 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	if !ok || ram <= 0 {
 		return nil
 	}
-	want := max(math.Floor(0.65*ram/128)*128, 128)
+	target := max(math.Floor(0.65*ram/128)*128, 128)
+	pool := safety.MySQLPool{Version: in.Version, CPUs: in.HostInfo.CPUs,
+		Setting: func(name string) string { return in.Config.Settings[name].Value }}
+	// The server rounds the size up, so round down to one it keeps.
+	want := pool.Floor(target*mib) / mib
+	if want < 128 {
+		return nil
+	}
 	tooSmall := current < 0.5*ram && want > current && differs(current, want)
 	tooLarge := current > 0.8*ram && want < current
 	if !tooSmall && !tooLarge {
@@ -50,6 +58,10 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		reason:     "innodb_buffer_pool_size should be about 65% of RAM on a dedicated server",
 		confidence: recommend.ConfidenceLow,
 		evidence:   []recommend.Evidence{ramFact(in)},
+	}
+	if want != target {
+		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+
+			"innodb_buffer_pool_chunk_size times innodb_buffer_pool_instances", target)}
 	}
 	ratio := 1.0
 	if okReads && requests > 0 {
@@ -121,6 +133,17 @@ func redoLogCapacity(in rules.Input) []recommend.Recommendation {
 		}
 		if !ok || want <= current || !differs(current, want) {
 			return nil
+		}
+		// The INNODB_METRICS counters above are disabled by default; these
+		// status variables are always on.
+		head, okHead := metric(in, "status.Innodb_redo_log_current_lsn")
+		tail, okTail := metric(in, "status.Innodb_redo_log_checkpoint_lsn")
+		if age := head - tail; okHead && okTail && age >= 0 {
+			p.evidence = append(p.evidence, counter(in, "redo_checkpoint_age", age))
+			if p.confidence != recommend.ConfidenceHigh && age > 0.6*current*mib {
+				p.confidence = recommend.ConfidenceHigh
+				p.reason += "; the checkpoint age is above 60% of the redo log capacity"
+			}
 		}
 		p.knob, p.current, p.want = "innodb_redo_log_capacity", current, want
 		return build(in, p)

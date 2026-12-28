@@ -4,6 +4,8 @@ package mysql
 
 import (
 	"math"
+	"strings"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
@@ -18,11 +20,22 @@ var connectionRules = []rule{
 	{"mysql.connections.tmp_tables", tmpTables},
 }
 
+const (
+	// nearlyFull is the share of max_connections at which it is raised.
+	nearlyFull = 0.85
+	// openFilesReserve is how far below open_files_limit the effective
+	// max_connections stays.
+	openFilesReserve = 810
+	// minLoweringWindow is the least history a reduction needs.
+	minLoweringWindow = 24 * time.Hour
+)
+
 // roundUp10 rounds up to a multiple of ten.
 func roundUp10(v float64) float64 { return math.Ceil(v/10) * 10 }
 
-// maxConnections raises the limit when it is nearly reached and lowers a large
-// limit that is barely used.
+// maxConnections raises the limit when the peak use nearly reaches it and
+// lowers a large limit that is barely used. Refused connections alone do not
+// raise it: the counter never goes down, so every run would raise again.
 func maxConnections(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "max_connections")
 	used, okUsed := metric(in, "status.Max_used_connections")
@@ -30,12 +43,17 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	refused, _ := metric(in, "status.Connection_errors_max_connections")
+	// The peak starts again at FLUSH STATUS.
+	window := in.Snapshot.Uptime
+	if w := in.Snapshot.Window; w > 0 && w < window {
+		window = w
+	}
 	p := proposal{
 		knob: "max_connections", current: current,
 		evidence: counters(in, "status.Max_used_connections", "status.Connection_errors_max_connections"),
 	}
 	switch {
-	case refused > 0 || used >= 0.85*current:
+	case used >= nearlyFull*current:
 		p.want = max(roundUp10(used*1.25), roundUp10(current*1.25))
 		p.reason = "the connection limit is nearly reached"
 		p.confidence = recommend.ConfidenceMedium
@@ -44,7 +62,14 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 			p.confidence = recommend.ConfidenceHigh
 		}
 		p.notes = []string{"a connection pooler can serve more clients without more server connections"}
-	case current > 500 && used*4 < current:
+		if files, ok := setting(in, "open_files_limit"); ok && files > 0 && p.want > files-openFilesReserve {
+			p.want = files - openFilesReserve
+			p.notes = append(p.notes, "limited by open_files_limit; raise it to allow more connections")
+			if p.want <= current {
+				return nil
+			}
+		}
+	case current > 500 && used*4 < current && window >= minLoweringWindow:
 		p.want = max(151, roundUp10(used*2))
 		p.reason = "far fewer connections are used than allowed, and each one may need its own buffers"
 		p.confidence = recommend.ConfidenceLow
@@ -118,20 +143,40 @@ func tableOpenCache(in rules.Input) []recommend.Recommendation {
 	})
 }
 
-// tmpTables grows the in-memory temporary table limit, which is the smaller of
-// tmp_table_size and max_heap_table_size, when tables spill to disk.
+// tmpTables grows the in-memory temporary table limit when tables spill to
+// disk. With the MEMORY engine that limit is the smaller of tmp_table_size and
+// max_heap_table_size. With the TempTable engine, the default, it is
+// tmp_table_size from 8.0.28, within temptable_max_ram for all tables; before
+// 8.0.28 no per-table setting applies.
 func tmpTables(in rules.Input) []recommend.Recommendation {
+	memoryEngine := strings.EqualFold(in.Config.Settings["internal_tmp_mem_storage_engine"].Value, "MEMORY")
+	if !memoryEngine && !parseVersion(in.Version).atLeast(8, 0, 28) {
+		return nil
+	}
 	tmp, okTmp := settingIn(in, "tmp_table_size", "MB")
 	heap, okHeap := settingIn(in, "max_heap_table_size", "MB")
 	disk, _ := metric(in, "status.Created_tmp_disk_tables")
 	total, _ := metric(in, "status.Created_tmp_tables")
-	if !okTmp || !okHeap || total < 100 || disk/total <= 0.1 {
+	if !okTmp || (memoryEngine && !okHeap) || total < 100 || disk/total <= 0.1 {
 		return nil
 	}
-	effective := min(tmp, heap)
+	effective := tmp
 	ceiling := 256.0
 	if ram := float64(in.HostInfo.RAMBytes) / mib; ram > 0 {
 		ceiling = min(1024, math.Floor(ram/64))
+	}
+	type limit struct {
+		name    string
+		current float64
+	}
+	limits := []limit{{"tmp_table_size", tmp}}
+	note := "temptable_max_ram bounds all in-memory temporary tables of the TempTable engine together"
+	if memoryEngine {
+		effective = min(tmp, heap)
+		limits = append(limits, limit{"max_heap_table_size", heap})
+		note = "the MEMORY engine uses the smaller of these two limits; temptable_max_ram does not apply to it"
+	} else if all, ok := settingIn(in, "temptable_max_ram", "MB"); ok {
+		ceiling = min(ceiling, all)
 	}
 	want := max(min(2*effective, ceiling), effective)
 
@@ -146,10 +191,7 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 		"statement_digests.sum_created_tmp_disk_tables")
 
 	var out []recommend.Recommendation
-	for _, knob := range []struct {
-		name    string
-		current float64
-	}{{"tmp_table_size", tmp}, {"max_heap_table_size", heap}} {
+	for _, knob := range limits {
 		if knob.current >= want {
 			continue
 		}
@@ -158,7 +200,7 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 			reason:     "temporary tables are being written to disk",
 			confidence: confidence,
 			evidence:   evidence,
-			notes:      []string{"with the TempTable engine, temptable_max_ram also bounds in-memory temporary tables"},
+			notes:      []string{note},
 		})...)
 	}
 	return out

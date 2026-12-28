@@ -90,6 +90,10 @@ type Adapter struct {
 	host  string
 	now   func() time.Time
 	close func() error
+
+	// performanceSchemaReported is set once Inspect has named
+	// performance_schema as missing.
+	performanceSchemaReported bool
 }
 
 var _ engine.Adapter = (*Adapter)(nil)

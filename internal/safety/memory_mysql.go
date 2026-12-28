@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
@@ -21,24 +22,40 @@ var mysqlSessionBuffers = []string{
 var mysqlScaled = []string{"innodb_buffer_pool_size", "max_connections"}
 
 // guardMemoryMySQL scales back increases until the MySQL memory budget fits:
-// innodb_buffer_pool_size + max_connections * the session buffers.
+// innodb_buffer_pool_size + max_connections * the session buffers + the memory
+// for temporary tables.
 func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
-	budgetKnobs := slices.Concat(mysqlScaled, mysqlSessionBuffers)
+	// The TempTable engine, the default, shares one cap. With the MEMORY
+	// engine every connection has its own.
+	memoryEngine := strings.EqualFold(c.Current["internal_tmp_mem_storage_engine"].Value, "MEMORY")
+	tempKnobs := []string{"temptable_max_ram"}
+	if memoryEngine {
+		tempKnobs = []string{"tmp_table_size", "max_heap_table_size"}
+	}
+	// The 2x cap can leave a buffer pool size the server would round up.
+	recs, warnings := guardMySQLPoolSize(recs, c)
+	required := slices.Concat(mysqlScaled, mysqlSessionBuffers)
+	budgetKnobs := slices.Concat(required, tempKnobs)
 	touched := slices.ContainsFunc(recs, func(r recommend.Recommendation) bool { return slices.Contains(budgetKnobs, r.Knob) })
 	if c.Host.RAMBytes <= 0 {
 		if touched {
-			return recs, []string{"memory budget not checked: host RAM is unknown"}
+			return recs, append(warnings, "memory budget not checked: host RAM is unknown")
 		}
-		return recs, nil
+		return recs, warnings
 	}
 
 	current := map[string]float64{}
-	for _, name := range budgetKnobs {
+	for _, name := range required {
 		v, ok := amount(c.Current[name].Value, c.Current[name].Unit)
 		if !ok {
-			return recs, []string{fmt.Sprintf("memory budget not checked: current value of %s is unknown", name)}
+			return recs, append(warnings, fmt.Sprintf("memory budget not checked: current value of %s is unknown", name))
 		}
 		current[name] = v
+	}
+	// A temporary table setting that cannot be read counts as zero, so that the
+	// rest of the budget is still checked.
+	for _, name := range tempKnobs {
+		current[name], _ = amount(c.Current[name].Value, c.Current[name].Unit)
 	}
 	proposed := maps.Clone(current)
 	for _, r := range recs {
@@ -51,10 +68,19 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 		for _, name := range mysqlSessionBuffers {
 			sum += proposed[name]
 		}
+		if memoryEngine {
+			// Each connection can hold an in-memory table of the smaller size.
+			sum += min(proposed["tmp_table_size"], proposed["max_heap_table_size"])
+		}
 		return sum
 	}
 	total := func() float64 {
-		return proposed["innodb_buffer_pool_size"] + proposed["max_connections"]*perConnection()
+		sum := proposed["innodb_buffer_pool_size"] + proposed["max_connections"]*perConnection()
+		if !memoryEngine {
+			// A cap on all TempTable tables together.
+			sum += proposed["temptable_max_ram"]
+		}
+		return sum
 	}
 
 	ratio := c.RAMRatio
@@ -62,7 +88,6 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 		ratio = DefaultRAMRatio
 	}
 	budget := ratio * float64(c.Host.RAMBytes)
-	var warnings []string
 	for _, name := range mysqlScaled {
 		excess := total() - budget
 		if excess <= 0 {
@@ -82,6 +107,9 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 			unit = float64(b)
 		}
 		fitted := math.Floor((proposed[name]-excess/weight)/unit) * unit
+		if name == poolKnob {
+			fitted = mysqlPool(c).Floor(fitted)
+		}
 		if fitted <= current[name] {
 			proposed[name] = current[name]
 			warnings = append(warnings, fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", name, ratio))
@@ -94,8 +122,9 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 	}
 	if total() > budget {
 		warnings = append(warnings, fmt.Sprintf(
-			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM); review max_connections and innodb_buffer_pool_size",
-			total()/(1<<20), budget/(1<<20), ratio))
+			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM); "+
+				"review max_connections and innodb_buffer_pool_size, and the temporary table memory (%s)",
+			total()/(1<<20), budget/(1<<20), ratio, strings.Join(tempKnobs, ", ")))
 	}
 	return recs, warnings
 }

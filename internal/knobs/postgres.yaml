@@ -1,0 +1,25 @@
+# PostgreSQL knob catalog. Bounds are in the knob's unit and are the range
+# tp-tuner is willing to recommend, not the server's hard limits.
+engine: postgres
+knobs:
+  - {name: shared_buffers, min_version: "13", unit: MB, reload: restart, min: 16, max: 65536, risk: caution, apply_method: alter-system, memory: true}
+  - {name: effective_cache_size, min_version: "13", unit: MB, reload: dynamic, min: 16, max: 4194304, risk: safe, apply_method: alter-system}
+  - {name: work_mem, min_version: "13", unit: kB, reload: dynamic, min: 64, max: 2097151, risk: caution, apply_method: alter-system, memory: true}
+  - {name: maintenance_work_mem, min_version: "13", unit: MB, reload: dynamic, min: 1, max: 2047, risk: safe, apply_method: alter-system, memory: true}
+  - {name: max_connections, min_version: "13", reload: restart, min: 10, max: 10000, risk: caution, apply_method: alter-system, memory: true}
+  - {name: max_wal_size, min_version: "13", unit: MB, reload: dynamic, min: 80, max: 262144, risk: safe, apply_method: alter-system}
+  - {name: checkpoint_completion_target, min_version: "13", reload: dynamic, min: 0.1, max: 0.9, risk: safe, apply_method: alter-system}
+  - {name: random_page_cost, min_version: "13", reload: dynamic, min: 1, max: 10, risk: safe, apply_method: alter-system}
+  - {name: effective_io_concurrency, min_version: "13", reload: dynamic, min: 0, max: 1000, risk: safe, apply_method: alter-system}
+  - {name: autovacuum_max_workers, min_version: "13", max_version: "17", reload: restart, min: 1, max: 32, risk: caution, apply_method: alter-system, memory: true}
+  - {name: autovacuum_max_workers, min_version: "18", reload: dynamic, min: 1, max: 32, risk: caution, apply_method: alter-system, memory: true}
+  - {name: autovacuum_vacuum_scale_factor, min_version: "13", reload: dynamic, min: 0.01, max: 0.5, risk: safe, apply_method: alter-system}
+  - {name: autovacuum_analyze_scale_factor, min_version: "13", reload: dynamic, min: 0.01, max: 0.5, risk: safe, apply_method: alter-system}
+  - {name: autovacuum_vacuum_cost_limit, min_version: "13", reload: dynamic, min: 1, max: 10000, risk: caution, apply_method: alter-system}
+  - {name: max_worker_processes, min_version: "13", reload: restart, min: 1, max: 1024, risk: caution, apply_method: alter-system}
+  - {name: max_parallel_workers, min_version: "13", reload: dynamic, min: 0, max: 1024, risk: safe, apply_method: alter-system}
+  - {name: max_parallel_workers_per_gather, min_version: "13", reload: dynamic, min: 0, max: 64, risk: caution, apply_method: alter-system}
+  - {name: max_parallel_maintenance_workers, min_version: "13", reload: dynamic, min: 0, max: 64, risk: safe, apply_method: alter-system}
+  - {name: fsync, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
+  - {name: synchronous_commit, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
+  - {name: full_page_writes, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -260,6 +261,11 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 	return ""
 }
 
+// The whole grid takes over a minute, so a plain run checks one case in
+// poolSample, drawn from a fixed seed. Set TP_TUNER_FULL_POOL_GRID=1 to check
+// them all.
+const poolSample = 20
+
 // Every size emitted is compared with the reference server, which knows the
 // configuration that the adapter cannot read back.
 func TestBufferPoolAgainstServerModel(t *testing.T) {
@@ -303,7 +309,13 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 
 	base := fixture(t)
 	var cases, emitted, named, failures int
+	full := os.Getenv("TP_TUNER_FULL_POOL_GRID") != ""
+	// Apart from the generator of the cases, so that both runs see the same ones.
+	sample := rand.New(rand.NewPCG(3, 4))
 	check := func(s poolServer, label string, ramMB int64, grown bool) {
+		if !full && sample.IntN(poolSample) != 0 {
+			return
+		}
 		cases++
 		recs, warnings := poolAdvice(base, s, ramMB, grown)
 		emitted += len(recs)

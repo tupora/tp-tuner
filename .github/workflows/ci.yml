@@ -42,4 +42,9 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go install github.com/google/go-licenses/v2@v2.0.1
-      - run: go-licenses check ./... --disallowed_types=forbidden,restricted --ignore github.com/tupora/tp-tuner
+      # MPL-2.0 and other file-level ("reciprocal") copyleft licenses are allowed
+      # on purpose, e.g. for go-sql-driver/mysql. GPL, AGPL and LGPL are blocked.
+      # Check every release target, since build tags change the dependency set.
+      - run: |
+          GOOS=linux go-licenses check ./... --disallowed_types=forbidden,restricted --ignore github.com/tupora/tp-tuner
+          GOOS=darwin go-licenses check ./... --disallowed_types=forbidden,restricted --ignore github.com/tupora/tp-tuner

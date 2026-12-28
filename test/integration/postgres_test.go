@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,12 +55,38 @@ func testRecommend(t *testing.T, image string) {
 	}
 	server := workload(ctx, t, dsn)
 
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	err = config.Save(path, &config.Config{Targets: map[string]config.Target{"it": {
+	out, err := runRecommend(ctx, t, config.Target{
 		Engine: "postgres", Host: server.Host, Port: int(server.Port),
 		User: "tuner", Database: "app", SSLMode: "disable", PasswordEnv: passwordEnv,
-	}}})
+	}, password)
 	if err != nil {
+		t.Fatal(err)
+	}
+	report := decodeReport(t, out)
+	t.Logf("%s: %d recommendations, warnings %v", report.Version, len(report.Recommendations), report.Warnings)
+
+	if major := strings.TrimPrefix(image, "postgres:"); !strings.HasPrefix(report.Version, major+".") {
+		t.Errorf("reported version %q, want major %s", report.Version, major)
+	}
+	// At least one recommendation must rest on what the server measured, not
+	// only on the host flags. cache_hit_ratio comes from pg_stat_database.
+	for _, r := range report.Recommendations {
+		for _, e := range r.Evidence {
+			if strings.HasPrefix(e.Metric, "pg_stat_") || e.Metric == "cache_hit_ratio" {
+				t.Logf("server statistic evidence: %s %s = %s (%s)", r.Knob, e.Metric, e.Value, e.Window)
+				return
+			}
+		}
+	}
+	t.Fatalf("no recommendation with server statistic evidence: %s", out)
+}
+
+// runRecommend writes a config holding one target and runs
+// "tp-tuner recommend" on it. It returns everything the command printed.
+func runRecommend(ctx context.Context, t *testing.T, target config.Target, password string) (string, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.Save(path, &config.Config{Targets: map[string]config.Target{"it": target}}); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(config.EnvPath, path)
@@ -70,20 +97,17 @@ func testRecommend(t *testing.T, image string) {
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 	cmd.SetArgs([]string{"recommend", "it", "--ram", "8GB", "--cpus", "4", "--storage", "ssd", "--format", "json"})
-	if err := cmd.ExecuteContext(ctx); err != nil {
-		t.Fatal(err)
-	}
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
+func decodeReport(t *testing.T, out string) recommend.Report {
+	t.Helper()
 	var report recommend.Report
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
-		t.Fatalf("decode %s: %v", out.String(), err)
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode %s: %v", out, err)
 	}
-	t.Logf("%s: %d recommendations, warnings %v", report.Version, len(report.Recommendations), report.Warnings)
-	for _, r := range report.Recommendations {
-		if len(r.Evidence) > 0 {
-			return
-		}
-	}
-	t.Fatalf("no recommendation with evidence: %s", out.String())
+	return report
 }
 
 // workload creates some reads, writes and a sort that spills to disk, and

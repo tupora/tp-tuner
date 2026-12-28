@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+// Package history turns a series of metric samples into the deltas the tuning
+// rules read. Every history source produces a Series and Analyze does the rest.
+package history
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+)
+
+// restartTolerance is how far the server start time computed from two samples
+// may differ without counting as a restart.
+const restartTolerance = 5 * time.Second
+
+// gapFactor is how many median intervals make an interval a gap.
+const gapFactor = 3
+
+// maxNamed is how many metric names a warning lists.
+const maxNamed = 5
+
+// minShare is the share of the best covered counter's time that another counter
+// must be seen for to stay in the view.
+const minShare = 0.9
+
+// ErrNeedTwoSamples is returned when there are too few samples for a delta.
+var ErrNeedTwoSamples = errors.New("at least two samples are needed")
+
+// Sample is the metrics of one server at one point in time.
+type Sample struct {
+	At      time.Time
+	Uptime  time.Duration // zero means unknown
+	Metrics map[string]float64
+	Server  engine.Identity // zero when the source cannot tell
+}
+
+// FilterServer keeps the samples of the connected server. It also says why the
+// others were left out, and how many of them there are in the requested range.
+func FilterServer(s Series, connected engine.Identity) (kept Series, excluded int, reasons []string) {
+	kept = Series{Kinds: s.Kinds}
+	seen := map[string]bool{}
+	for _, sample := range s.Samples {
+		if why := sample.Server.Mismatch(connected); why != "" {
+			excluded++
+			seen[why] = true
+			continue
+		}
+		kept.Samples = append(kept.Samples, sample)
+	}
+	for _, sample := range s.Before {
+		if sample.Server.Mismatch(connected) == "" {
+			kept.Before = append(kept.Before, sample)
+		}
+	}
+	return kept, excluded, slices.Sorted(maps.Keys(seen))
+}
+
+// Series is a set of samples of one server.
+type Series struct {
+	Kinds   map[string]engine.MetricKind
+	Samples []Sample // ascending by At
+	// Before holds samples taken before the requested range, ascending by At.
+	// LeadIn may use the newest one.
+	Before []Sample
+}
+
+// LeadIn adds the newest sample taken before from when it is no further from
+// it than one usual sampling interval. A range would otherwise lose up to an
+// interval of continuous data at its start.
+func (s Series) LeadIn(from time.Time) Series {
+	if n := len(s.Before); n > 0 && len(s.Samples) > 1 && from.Sub(s.Before[n-1].At) <= medianInterval(s.Samples) {
+		s.Samples = append([]Sample{s.Before[n-1]}, s.Samples...)
+	}
+	s.Before = nil
+	return s
+}
+
+// Source reads the samples of one server between two points in time.
+type Source interface {
+	Series(ctx context.Context, from, to time.Time) (Series, error)
+}
+
+// Interval is the change between two consecutive samples. Delta and Rate are
+// empty when the interval was dropped because of a restart or a reset.
+type Interval struct {
+	From, To time.Time
+	Delta    map[string]float64
+	Rate     map[string]float64 // per second
+	Restart  bool
+	Reset    bool
+	Gap      bool
+}
+
+// Analysis is the result of Analyze.
+type Analysis struct {
+	Start, End time.Time
+	Covered    time.Duration // total length of the intervals that were kept
+	Uptime     time.Duration // of the last sample
+	Intervals  []Interval
+	// Totals holds the sum of the kept deltas of each counter and the last
+	// value of each gauge.
+	Totals   map[string]float64
+	Rates    map[string]float64 // per second, counters only
+	Restarts int
+	Resets   int
+	Gaps     int
+	Warnings []string
+	// Coverage is the total length of the kept intervals each counter has a
+	// delta in.
+	Coverage map[string]time.Duration
+	// Partial names the counters View leaves out.
+	Partial []string
+	// MinCovered is the shortest coverage among the other counters, or Covered
+	// when there is no counter.
+	MinCovered time.Duration
+	Sampling   time.Duration // the usual (median) interval, zero with only one
+}
+
+// Analyze computes the deltas of a series.
+func Analyze(s Series) (Analysis, error) {
+	n := len(s.Samples)
+	if n < 2 {
+		return Analysis{}, fmt.Errorf("no delta is possible from %d sample(s): %w", n, ErrNeedTwoSamples)
+	}
+	first, last := s.Samples[0], s.Samples[n-1]
+	a := Analysis{
+		Start: first.At, End: last.At, Uptime: last.Uptime,
+		Totals: map[string]float64{}, Rates: map[string]float64{}, Coverage: map[string]time.Duration{},
+	}
+
+	undeclared, counters := map[string]bool{}, map[string]bool{}
+	for _, sample := range s.Samples {
+		for name, value := range sample.Metrics {
+			switch s.Kinds[name] {
+			case engine.MetricGauge:
+				a.Totals[name] = value
+			case engine.MetricCounter:
+				counters[name] = true
+			default:
+				undeclared[name] = true
+			}
+		}
+	}
+
+	median := medianInterval(s.Samples)
+	// A single interval does not say what the usual one is.
+	if n > 2 {
+		a.Sampling = median
+	}
+	spans := map[string]time.Duration{} // what each counter's rate divides by
+	skewed := 0
+	for i := 1; i < n; i++ {
+		prev, cur := s.Samples[i-1], s.Samples[i]
+		length := cur.At.Sub(prev.At)
+		iv := Interval{From: prev.At, To: cur.At, Gap: length > gapFactor*median}
+		if iv.Gap {
+			a.Gaps++
+		}
+		iv.Restart = restarted(prev, cur)
+		iv.Reset = !iv.Restart && wentDown(s.Kinds, prev, cur)
+
+		// An interval with a restart or a reset is dropped entirely.
+		// PostgreSQL keeps cumulative statistics across a clean restart while
+		// other engines zero them, and collectors sum over databases, so
+		// neither cur nor cur-prev is trustworthy. Dropping is the only choice
+		// that can never produce a negative or inflated rate.
+		switch {
+		case iv.Restart:
+			a.Restarts++
+		case iv.Reset:
+			a.Resets++
+		default:
+			short, long := measure(prev, cur)
+			if long-short > restartTolerance+long/1000 {
+				skewed++
+			}
+			short = max(short, 0)
+			a.Covered += short
+			iv.Delta, iv.Rate = map[string]float64{}, map[string]float64{}
+			for name, value := range cur.Metrics {
+				before, ok := prev.Metrics[name]
+				if !ok || s.Kinds[name] != engine.MetricCounter || long <= 0 {
+					continue
+				}
+				iv.Delta[name] = value - before
+				iv.Rate[name] = (value - before) / long.Seconds()
+				a.Totals[name] += value - before
+				a.Coverage[name] += short
+				spans[name] += long
+			}
+		}
+		a.Intervals = append(a.Intervals, iv)
+	}
+	for name, span := range spans {
+		a.Rates[name] = a.Totals[name] / span.Seconds()
+	}
+
+	if skipped := a.Restarts + a.Resets; skipped > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf(
+			"skipped %d of %d intervals: %d with a server restart, %d with a statistics reset",
+			skipped, n-1, a.Restarts, a.Resets))
+	}
+	if a.Gaps > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf(
+			"%d interval(s) are gaps longer than %d times the usual sampling interval", a.Gaps, gapFactor))
+	}
+	if skewed > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf(
+			"the clock and the server uptime disagree in %d interval(s): the shorter length was used", skewed))
+	}
+	a.partial(slices.Sorted(maps.Keys(counters)))
+	if n := len(undeclared); n > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf("ignored %d metric(s) of unknown kind: %s",
+			n, capped(slices.Sorted(maps.Keys(undeclared)))))
+	}
+	return a, nil
+}
+
+// View returns the analysis as a snapshot the rules can read. It leaves out
+// the partial counters and claims no more than every other one covers.
+func (a Analysis) View() engine.Snapshot {
+	metrics := maps.Clone(a.Totals)
+	for _, name := range a.Partial {
+		delete(metrics, name)
+	}
+	return engine.Snapshot{
+		Metrics:     metrics,
+		Warnings:    slices.Clone(a.Warnings),
+		CollectedAt: a.End,
+		Uptime:      a.Uptime,
+		Window:      a.MinCovered,
+		Covered:     a.MinCovered,
+		Sampling:    a.Sampling,
+	}
+}
+
+// partial finds the counters seen for too little of the time the best covered
+// one was, and the span that all the others cover at least. It warns about the
+// former: their deltas would pass for what happened in the whole span.
+func (a *Analysis) partial(counters []string) {
+	var best time.Duration
+	for _, name := range counters {
+		best = max(best, a.Coverage[name])
+	}
+	a.MinCovered = a.Covered
+	if len(counters) > 0 {
+		a.MinCovered = best
+	}
+	var named []string
+	for _, name := range counters {
+		covered := a.Coverage[name]
+		if float64(covered) >= minShare*float64(best) {
+			a.MinCovered = min(a.MinCovered, covered)
+			continue
+		}
+		a.Partial = append(a.Partial, name)
+		named = append(named, fmt.Sprintf("%s (%s)", name, covered.Round(time.Second)))
+	}
+	if n := len(a.Partial); n > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf("left out %d counter(s) seen for less than %.0f%% of the %s "+
+			"that the best covered one spans: %s", n, minShare*100, best.Round(time.Second), capped(named)))
+	}
+}
+
+// capped joins the names, listing no more than maxNamed of them.
+func capped(names []string) string {
+	if n := len(names); n > maxNamed {
+		names = append(names[:maxNamed:maxNamed], fmt.Sprintf("and %d more", n-maxNamed))
+	}
+	return strings.Join(names, ", ")
+}
+
+func medianInterval(samples []Sample) time.Duration {
+	lengths := make([]time.Duration, 0, len(samples)-1)
+	for i := 1; i < len(samples); i++ {
+		lengths = append(lengths, samples[i].At.Sub(samples[i-1].At))
+	}
+	slices.Sort(lengths)
+	mid := len(lengths) / 2
+	if len(lengths)%2 == 1 {
+		return lengths[mid]
+	}
+	return (lengths[mid-1] + lengths[mid]) / 2
+}
+
+// measure returns the shorter and the longer length of the interval between two
+// samples. The clock of the collecting machine can be stepped and the uptime of
+// one server process cannot, so where both tell the length, coverage takes the
+// shorter and rates the longer: neither is then inflated.
+func measure(prev, cur Sample) (short, long time.Duration) {
+	length := cur.At.Sub(prev.At)
+	if prev.Server.Instance == "" || prev.Server.Instance != cur.Server.Instance || prev.Uptime <= 0 || cur.Uptime <= 0 {
+		return length, length
+	}
+	up := cur.Uptime - prev.Uptime
+	return min(length, up), max(length, up)
+}
+
+// restarted reports whether the two samples saw different server processes.
+// Without both instances it compares the server start times they imply.
+func restarted(prev, cur Sample) bool {
+	if prev.Server.Instance != "" && cur.Server.Instance != "" {
+		return prev.Server.Instance != cur.Server.Instance
+	}
+	if prev.Uptime <= 0 || cur.Uptime <= 0 {
+		return false
+	}
+	moved := cur.At.Add(-cur.Uptime).Sub(prev.At.Add(-prev.Uptime))
+	return moved.Abs() > restartTolerance
+}
+
+// wentDown reports whether any counter is lower than in the previous sample.
+func wentDown(kinds map[string]engine.MetricKind, prev, cur Sample) bool {
+	for name, value := range cur.Metrics {
+		if before, ok := prev.Metrics[name]; ok && kinds[name] == engine.MetricCounter && value < before {
+			return true
+		}
+	}
+	return false
+}

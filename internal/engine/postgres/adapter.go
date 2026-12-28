@@ -45,10 +45,11 @@ func (q pgxQuerier) Query(ctx context.Context, sql string, args ...any) ([]map[s
 
 // Adapter reads one PostgreSQL server.
 type Adapter struct {
-	q     querier
-	host  string
-	now   func() time.Time
-	close func(context.Context) error
+	q        querier
+	host     string
+	endpoint string // host:port connected to
+	now      func() time.Time
+	close    func(context.Context) error
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -73,7 +74,11 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	if err != nil {
 		return nil, connectError(err)
 	}
-	return &Adapter{q: pgxQuerier{conn}, host: cfg.Host, now: time.Now, close: conn.Close}, nil
+	info := conn.PgConn().ConnectionInfo()
+	return &Adapter{
+		q: pgxQuerier{conn}, host: cfg.Host, endpoint: endpoint(info.Host, info.Port),
+		now: time.Now, close: conn.Close,
+	}, nil
 }
 
 // TargetHost returns the host the driver would connect to, taking PGHOST and
@@ -177,12 +182,17 @@ func connString(p engine.Params) string {
 	return strings.Join(parts, " ")
 }
 
+// closeTimeout bounds saying goodbye to a server that no longer reads.
+var closeTimeout = 2 * time.Second
+
 // Close closes the connection.
 func (a *Adapter) Close() error {
 	if a.close == nil {
 		return nil
 	}
-	return a.close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	return a.close(ctx)
 }
 
 // Apply is not supported yet.

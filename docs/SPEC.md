@@ -15,16 +15,17 @@
 | Command | Purpose |
 |---|---|
 | `tp-tuner inspect <target>` | Check connectivity, version, topology, managed-service detection and privileges |
-| `tp-tuner collect <target> [--interval 60s --duration 24h]` | Save metric snapshots to the local store |
+| `tp-tuner collect <target> [--interval 60s --duration 24h --retention 30d --timeout 30s]` | Save metric snapshots to the local store |
+| `tp-tuner snapshots <target> [--window 7d --format table|json]` | List the stored snapshots |
 | `tp-tuner recommend <target>` | Analyze and print recommendations |
 | `tp-tuner diff <target>` | Show current against recommended values |
 | `tp-tuner apply <target>` | Apply dynamic knobs and write config fragments for static ones; dry-run unless `--yes` |
 | `tp-tuner rollback <change-id>` | Restore the values recorded before an apply |
 | `tp-tuner knobs list --engine <e>` | Show the knob catalog |
 
-`recommend` flags: `--source live|snapshots|prometheus`, `--window 7d`, `--profile auto|oltp|olap|mixed`, `--format table|json|md`, `--ram`, `--cpus`, `--storage ssd|nvme|hdd`.
+`recommend` flags: `--source live|snapshots|prometheus`, `--window 7d`, `--profile auto|oltp|olap|mixed`, `--format table|json|md`, `--ram`, `--cpus`, `--storage ssd|nvme|hdd`. `--source` defaults to `live`; `--window` applies only to history sources and defaults to `7d`. Settings are read live with every source.
 
-Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environment variable or a file, never from flags.
+Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environment variable or a file, never from flags; a named variable that is unset or empty is an error.
 
 ## Evidence sources and knobs
 | Engine | Evidence read | Main knobs | Apply method |
@@ -36,10 +37,19 @@ Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environme
 | ClickHouse 23+ | `system.query_log`, `metric_log`, `asynchronous_metric_log`, `part_log`, `settings`, `server_settings`, `parts`, `merges` | Server and per-query memory limits, `max_threads`, `max_concurrent_queries`, background pools, mark and uncompressed caches, external sort/group-by thresholds, parts thresholds | `config.d`/`users.d` fragment; settings profile |
 
 ## Metrics history
-Engine counters are cumulative since restart, so history comes from three sources behind one interface:
-- Local snapshots: `collect` writes to SQLite, and analysis uses deltas between snapshots.
-- Prometheus: range queries against the standard exporters for each engine.
+Engine counters are cumulative since their last reset, so history comes from three sources behind one interface:
+- Local snapshots: `collect` writes to SQLite (`TP_TUNER_STORE`, default `~/.local/share/tp-tuner/snapshots.db`), and analysis uses deltas between snapshots.
+- Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (PostgreSQL so far).
 - Native logs: ClickHouse `*_log` tables are already time series.
+
+Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule.
+
+- Server identity: snapshots record the server identifier, the host and port, the role and the process start, and only those of the connected server are used. The identifier alone is not enough, because physical replicas and clones share it: the role must match, and either the host and port or the process start. Without an identifier on both sides the host and port and the role must match. After a failover behind the same address, history is kept if the identifier is shared and the interval across the change is skipped. Prometheus history is not checked; the selector must match one server.
+- Coverage: a counter seen for less than 90% of the time of the best covered one is left out and is unknown to the rules, not zero. The covered span is the shortest among the counters kept. When two snapshots name the same server process and both know its uptime, coverage counts the shorter of the clock and uptime differences and rates divide by the longer, with a warning when they disagree by more than 5 seconds plus 0.1% of the interval.
+- 24-hour boundary: `collect` measures `--duration` from its first stored snapshot and takes a last one at the end. Local snapshots may use the last sample before the window, and the Prometheus query grid spans at least the window. A span that misses 24 hours by at most one usual sampling interval (known from three samples or more), capped at 15 minutes, passes the guardrail; reports show the true span.
+- Timeouts: `--timeout` bounds each connect and collect. A collection still running when the duration ends is abandoned, and the last one is bounded by `--timeout`, so `collect` ends no later than the duration plus `--timeout` after its first snapshot, apart from the bounded waits to close a connection (2s) and for a locked store (5s per write). An interrupt takes no last snapshot and is not an error.
+- Redirects: with a Prometheus token or basic authentication configured, a redirect to another scheme, host or port is refused.
+- Duplicate series: only labels the metric mapping declares (`datid` and `datname` for `pg_stat_database`) are aggregated away. Series that differ in any other label are an error that names it.
 
 ## Recommendation record
 Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.
@@ -48,7 +58,8 @@ Knob, current value, recommended value, unit, reason, evidence (metric, value, w
 - Read-only by default, with least-privilege roles documented per engine.
 - Memory budget check: summed memory knobs must fit within the RAM ratio.
 - A change is capped at 2x per run.
-- Uptime or window under 24 hours lowers confidence to low and prints a warning.
+- Uptime or window under 24 hours lowers confidence to low and prints a warning. For history sources the covered span takes their place.
+- In a live read, a recommendation resting on a statistics view younger than 24 hours is low, and one resting on a view with an unknown start is at most medium, each with a warning. History reads carry no per-view ages.
 - Durability knobs (`innodb_flush_log_at_trx_commit`, `fsync`, `synchronous_commit`, translog durability) are never changed without `--allow-durability-tradeoffs`.
 - Every apply writes a rollback file first.
 - MySQL and PostgreSQL do not expose host RAM or CPU over SQL, so `--ram` and `--cpus` are required for remote targets.

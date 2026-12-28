@@ -56,6 +56,7 @@ type InspectResult struct {
 	ManagedService    string // empty when self-managed
 	MissingPrivileges []Privilege
 	Uptime            time.Duration
+	Server            Identity // the connected server
 }
 
 // Snapshot is a set of metrics read at one point in time.
@@ -65,15 +66,22 @@ type Snapshot struct {
 	Warnings    []string
 	CollectedAt time.Time
 	Uptime      time.Duration
+	Server      Identity // the server a live read came from
 	// Window is the age of the cumulative statistics when they were reset
 	// after server start; zero means they cover the whole uptime, unless
 	// Windows says the start is unknown. It covers the whole snapshot; for
 	// PostgreSQL it is the current database's.
 	Window time.Duration
+	// Covered is set by history sources: the span of time the counter values
+	// in Metrics are deltas over; zero for a live read.
+	Covered time.Duration
+	// Sampling is set by history sources: the usual time between the samples
+	// behind Covered.
+	Sampling time.Duration
 	// Windows holds, per counter source such as "pg_stat_wal", how long its
 	// counters had been accumulating at collection. Zero means the start is
 	// unknown, which caps confidence at medium. A source without an entry is
-	// covered by Window and Uptime.
+	// covered by Window and Uptime. History sources set none.
 	Windows map[string]time.Duration
 }
 

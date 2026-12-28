@@ -16,7 +16,7 @@ tp-tuner recommend prod --source snapshots --window 7d
 
 `collect` stores one snapshot at once, then one per interval, and a last one when `--duration` has passed since the first, so the snapshots span at least the duration. Interrupting it stops it without a last snapshot. It deletes snapshots of the target older than `--retention` (default `30d`, `0` keeps all).
 
-A collection that takes longer than `--timeout` (default `30s`) is abandoned: the first one ends the command, later ones print a warning and reconnect. A collection still running when the duration ends is abandoned as well, and the last one gets at most `--timeout`, so the command ends no later than the duration plus `--timeout` after its first snapshot.
+A collection that takes longer than `--timeout` (default `30s`) is abandoned: the first one ends the command, later ones print a warning and reconnect. A collection still running when the duration ends is abandoned as well, and the last one gets at most `--timeout`, so the command ends no later than the duration plus `--timeout` after its first snapshot, apart from short waits to close a connection that no longer answers (at most 2s each time) or for a snapshot store locked by another process (at most 5s per write).
 
 `snapshots` lists what is stored, warns when a target holds snapshots of several servers or addresses, and needs no database connection.
 

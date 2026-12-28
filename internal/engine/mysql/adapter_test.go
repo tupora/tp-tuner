@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package mysql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+)
+
+type rows = []map[string]any
+
+// canned answers queries by their exact SQL.
+type canned struct {
+	results map[string]rows
+	errs    map[string]error
+}
+
+func (c *canned) Query(_ context.Context, sql string, _ ...any) ([]map[string]any, error) {
+	if err := c.errs[sql]; err != nil {
+		return nil, err
+	}
+	r, ok := c.results[sql]
+	if !ok {
+		return nil, fmt.Errorf("unexpected query: %s", sql)
+	}
+	return r, nil
+}
+
+func variable(name, value string) map[string]any {
+	return map[string]any{"Variable_name": name, "Value": value}
+}
+
+// server returns canned rows for a MySQL server of the given version. Sources
+// that do not exist in that version have no rows, so querying them fails.
+func server(version string) *canned {
+	one := rows{{"ok": int64(1)}}
+	r := map[string]rows{
+		versionSQL: {{"version": version, "version_comment": "MySQL Community Server - GPL"}},
+		variablesSQL: {
+			variable("innodb_buffer_pool_size", "134217728"),
+			variable("max_connections", "151"),
+			variable("performance_schema", "ON"),
+		},
+		statusSQL: {
+			variable("Uptime", "259200"),
+			variable("Threads_created", "12"),
+			variable("Innodb_buffer_pool_load_status", "completed"),
+		},
+		uptimeSQL:            {variable("Uptime", "259200")},
+		performanceSchemaSQL: {variable("performance_schema", "ON")},
+		innodbMetricsSQL:     {{"name": "log_lsn_checkpoint_age", "count": int64(42)}},
+		digestsSQL:           {{"digests": int64(3), "count_star": "50", "sum_created_tmp_disk_tables": "7"}},
+		waitsSQL:             {{"redo_log_io_count": "9"}},
+		sysSQL:               {{"memory_total_allocated": "1048576"}},
+		replicationSQL:       {},
+		replicasSQL:          {{"replicas": int64(2)}},
+		processProbeSQL:      one,
+		digestsProbeSQL:      one,
+		waitsProbeSQL:        one,
+		sysProbeSQL:          one,
+	}
+	if parseVersion(version).atLeast(8, 0, 30) {
+		r[redoLogFilesSQL] = rows{{"files": int64(32), "bytes": "104857600"}}
+	}
+	return &canned{results: r, errs: map[string]error{}}
+}
+
+func adapter(q querier) *Adapter {
+	return &Adapter{q: q, host: "db.internal", now: func() time.Time { return time.Unix(0, 0) }}
+}
+
+func TestCollectByVersion(t *testing.T) {
+	before := []string{"status", "innodb_metrics", "statement_digests", "waits", "sys"}
+	after := append(slices.Clone(before), "redo_log_files")
+	for version, collectors := range map[string][]string{"8.0.28": before, "8.0.36": after, "8.4.3": after} {
+		t.Run(version, func(t *testing.T) {
+			snap, err := adapter(server(version)).Collect(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(snap.Collectors, collectors) {
+				t.Errorf("collectors = %v, want %v", snap.Collectors, collectors)
+			}
+			if len(snap.Warnings) != 0 {
+				t.Errorf("warnings = %v", snap.Warnings)
+			}
+			for name, want := range map[string]float64{
+				"status.Threads_created":                        12,
+				"innodb_metrics.log_lsn_checkpoint_age":         42,
+				"statement_digests.count_star":                  50,
+				"waits.redo_log_io_count":                       9,
+				"sys.memory_total_allocated":                    1 << 20,
+				"statement_digests.sum_created_tmp_disk_tables": 7,
+			} {
+				if got := snap.Metrics[name]; got != want {
+					t.Errorf("%s = %v, want %v", name, got, want)
+				}
+			}
+			if _, ok := snap.Metrics["status.Innodb_buffer_pool_load_status"]; ok {
+				t.Error("a text status became a metric")
+			}
+			if snap.Uptime != 72*time.Hour || snap.Window != 0 {
+				t.Errorf("uptime = %v, window = %v", snap.Uptime, snap.Window)
+			}
+		})
+	}
+}
+
+func TestCollectWithoutPerformanceSchema(t *testing.T) {
+	q := server("8.4.3")
+	q.results[performanceSchemaSQL] = rows{variable("performance_schema", "OFF")}
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"status", "innodb_metrics"}; !slices.Equal(snap.Collectors, want) {
+		t.Errorf("collectors = %v, want %v", snap.Collectors, want)
+	}
+	if len(snap.Warnings) != 1 || snap.Warnings[0] != performanceSchemaOff {
+		t.Errorf("warnings = %v", snap.Warnings)
+	}
+}
+
+func TestCollectFailures(t *testing.T) {
+	q := server("8.4.3")
+	q.errs[digestsSQL] = errors.New("permission denied\ndetail")
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Warnings) != 1 || snap.Warnings[0] != "could not read statement_digests: permission denied" {
+		t.Fatalf("warnings = %v", snap.Warnings)
+	}
+	q.errs[statusSQL] = errors.New("boom")
+	if _, err := adapter(q).Collect(context.Background()); err == nil {
+		t.Fatal("want error when SHOW GLOBAL STATUS fails")
+	}
+}
+
+func TestCurrentConfig(t *testing.T) {
+	c, err := adapter(server("8.0.36")).CurrentConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]engine.Setting{
+		"innodb_buffer_pool_size": {Value: "134217728", Unit: "B"},
+		"max_connections":         {Value: "151"},
+	} {
+		if c.Settings[name] != want {
+			t.Errorf("%s = %+v, want %+v", name, c.Settings[name], want)
+		}
+	}
+}
+
+func TestParseVersion(t *testing.T) {
+	cases := map[string]serverVersion{
+		"8.0.40":                  {major: 8, patch: 40, text: "8.0.40"},
+		"8.4.3":                   {major: 8, minor: 4, patch: 3, text: "8.4.3"},
+		"8.0.36-0ubuntu0.22.04.1": {major: 8, patch: 36, text: "8.0.36"},
+		"8.0.31-google":           {major: 8, patch: 31, text: "8.0.31"},
+		"8.0.mysql_aurora.3.05.2": {major: 8, text: "8.0.mysql_aurora.3.05.2"},
+	}
+	for in, want := range cases {
+		if got := parseVersion(in); got != want {
+			t.Errorf("parseVersion(%q) = %+v, want %+v", in, got, want)
+		}
+	}
+	v := parseVersion("8.0.30")
+	if !v.atLeast(8, 0, 30) || v.atLeast(8, 0, 31) || v.atLeast(8, 4, 0) || !v.atLeast(5, 7, 99) {
+		t.Errorf("atLeast is wrong for %+v", v)
+	}
+}
+
+func TestUnsupportedServers(t *testing.T) {
+	cases := map[string]struct{ version, comment string }{
+		"old":                {"5.7.44", "MySQL Community Server"},
+		"MariaDB version":    {"10.11.6-MariaDB", "Debian"},
+		"MariaDB comment":    {"11.4.2", "mariadb.org binary distribution"},
+		"unreadable version": {"", ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			q := server("8.0.36")
+			q.results[versionSQL] = rows{{"version": c.version, "version_comment": c.comment}}
+			a := adapter(q)
+			ctx := context.Background()
+			_, inspectErr := a.Inspect(ctx)
+			_, collectErr := a.Collect(ctx)
+			_, configErr := a.CurrentConfig(ctx)
+			for _, err := range []error{inspectErr, collectErr, configErr} {
+				if err == nil || !strings.Contains(err.Error(), "version 8.0 or later is required") {
+					t.Errorf("err = %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInspect(t *testing.T) {
+	got, err := adapter(server("8.4.3")).Inspect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != "8.4.3" || got.Topology != (engine.Topology{Role: "primary", Replicas: 2}) ||
+		got.ManagedService != "" || len(got.MissingPrivileges) != 0 || got.Uptime != 72*time.Hour {
+		t.Fatalf("Inspect = %+v", got)
+	}
+}
+
+func TestInspectRole(t *testing.T) {
+	denied := errors.New("command denied")
+	cases := []struct {
+		name    string
+		version string
+		edit    func(*canned)
+		want    string
+		missing bool
+	}{
+		{name: "replica", version: "8.4.3", want: "replica",
+			edit: func(q *canned) { q.results[replicationSQL] = rows{{"ok": int64(1)}} }},
+		{name: "SHOW REPLICA STATUS", version: "8.0.22", want: "replica",
+			edit: func(q *canned) {
+				q.errs[replicationSQL] = denied
+				q.results[replicaStatusSQL] = rows{{"Replica_IO_State": ""}}
+			}},
+		{name: "SHOW SLAVE STATUS", version: "8.0.21", want: "replica",
+			edit: func(q *canned) {
+				q.errs[replicationSQL] = denied
+				q.results[slaveStatusSQL] = rows{{"Slave_IO_State": ""}}
+			}},
+		{name: "primary by status", version: "8.4.3", want: "primary",
+			edit: func(q *canned) {
+				q.errs[replicationSQL] = denied
+				q.results[replicaStatusSQL] = rows{}
+			}},
+		{name: "unreadable", version: "8.4.3", want: "primary", missing: true,
+			edit: func(q *canned) {
+				q.errs[replicationSQL] = denied
+				q.errs[replicaStatusSQL] = denied
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			q := server(c.version)
+			c.edit(q)
+			got, err := adapter(q).Inspect(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Topology.Role != c.want || (len(got.MissingPrivileges) == 1) != c.missing {
+				t.Fatalf("Inspect = %+v", got)
+			}
+			if c.missing && got.MissingPrivileges[0].Name != "REPLICATION CLIENT" {
+				t.Errorf("missing = %+v", got.MissingPrivileges)
+			}
+		})
+	}
+}
+
+func privilegeNames(res engine.InspectResult) []string {
+	var names []string
+	for _, p := range res.MissingPrivileges {
+		names = append(names, p.Name)
+	}
+	return names
+}
+
+func TestInspectMissingPrivileges(t *testing.T) {
+	denied := errors.New("access denied")
+	q := server("8.4.3")
+	q.errs[processProbeSQL] = denied
+	q.errs[waitsProbeSQL] = denied
+	q.errs[sysProbeSQL] = denied
+	q.errs[replicasSQL] = denied
+	got, err := adapter(q).Inspect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"PROCESS", "SELECT on performance_schema", "SELECT on sys"}
+	if !slices.Equal(privilegeNames(got), want) || got.Topology.Replicas != 0 {
+		t.Fatalf("Inspect = %+v", got)
+	}
+	for _, p := range got.MissingPrivileges {
+		if !strings.Contains(p.Detail, "GRANT ") {
+			t.Errorf("%s: detail does not say what to grant: %s", p.Name, p.Detail)
+		}
+	}
+
+	// With performance_schema off, its grants are not reported too.
+	q.results[variablesSQL] = rows{variable("performance_schema", "OFF")}
+	got, err = adapter(q).Inspect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"PROCESS", "performance_schema"}; !slices.Equal(privilegeNames(got), want) {
+		t.Fatalf("missing = %v, want %v", privilegeNames(got), want)
+	}
+}
+
+func TestInspectRequiredReads(t *testing.T) {
+	for _, sql := range []string{versionSQL, variablesSQL, uptimeSQL} {
+		q := server("8.4.3")
+		q.errs[sql] = errors.New("boom")
+		if _, err := adapter(q).Inspect(context.Background()); err == nil {
+			t.Errorf("%s: want error", sql)
+		}
+	}
+}
+
+func TestDetectManaged(t *testing.T) {
+	cases := []struct {
+		vars map[string]string
+		host string
+		want string
+	}{
+		{vars: map[string]string{"aurora_version": "3.05.2", "basedir": "/rdsdbbin/mysql/"},
+			host: "x.cluster-abc.us-east-1.rds.amazonaws.com", want: "Amazon Aurora"},
+		{vars: map[string]string{"basedir": "/rdsdbbin/mysql-8.0.36.R1/"}, host: "10.0.0.1", want: "Amazon RDS"},
+		{vars: map[string]string{"rds_version": "1"}, want: "Amazon RDS"},
+		{host: "x.abc.us-east-1.rds.amazonaws.com", want: "Amazon RDS"},
+		{host: "x.abc.cn-north-1.rds.amazonaws.com.cn", want: "Amazon RDS"},
+		{vars: map[string]string{"cloudsql_iam_authentication": "OFF"}, want: "Google Cloud SQL"},
+		{vars: map[string]string{"version": "8.0.31-google"}, want: "Google Cloud SQL"},
+		{host: "X.mysql.database.azure.com.", want: "Azure Database for MySQL"},
+		{vars: map[string]string{"basedir": "/usr/"}, host: "rds.amazonaws.com.example.org"},
+	}
+	for _, c := range cases {
+		if got := detectManaged(c.vars, c.host); got != c.want {
+			t.Errorf("detectManaged(%v, %q) = %q, want %q", c.vars, c.host, got, c.want)
+		}
+	}
+}
+
+func TestApplyNotImplemented(t *testing.T) {
+	err := adapter(server("8.4.3")).Apply(context.Background(), nil)
+	if !errors.Is(err, engine.ErrNotImplemented) || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("Apply = %v", err)
+	}
+}
+
+func TestTLSMode(t *testing.T) {
+	cases := []struct {
+		host, sslmode, want string
+	}{
+		{host: "db.example.com", want: "skip-verify"},
+		{host: "10.0.0.5", want: "skip-verify"},
+		{host: "", want: "preferred"},
+		{host: "localhost", want: "preferred"},
+		{host: "127.0.0.1", want: "preferred"},
+		{host: "::1", want: "preferred"},
+		{host: "/var/run/mysqld/mysqld.sock", want: "preferred"},
+		{host: "db.example.com", sslmode: "disable", want: "false"},
+		{host: "db.example.com", sslmode: "prefer", want: "preferred"},
+		{host: "localhost", sslmode: "require", want: "skip-verify"},
+		{host: "db.example.com", sslmode: "verify-full", want: "true"},
+	}
+	for _, c := range cases {
+		got, err := tlsMode(engine.Params{Host: c.host, SSLMode: c.sslmode})
+		if err != nil || got != c.want {
+			t.Errorf("tlsMode(%q, %q) = %q, %v; want %q", c.host, c.sslmode, got, err, c.want)
+		}
+	}
+	_, err := tlsMode(engine.Params{SSLMode: "verify-ca"})
+	if err == nil || !strings.Contains(err.Error(), "disable, prefer, require or verify-full") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestConnConfig(t *testing.T) {
+	cases := []struct {
+		host      string
+		port      int
+		net, addr string
+	}{
+		{net: "tcp", addr: "127.0.0.1:3306"},
+		{host: "db.example.com", port: 3307, net: "tcp", addr: "db.example.com:3307"},
+		{host: "[::1]", net: "tcp", addr: "[::1]:3306"},
+		{host: "/tmp/mysql.sock", net: "unix", addr: "/tmp/mysql.sock"},
+	}
+	for _, c := range cases {
+		cfg, err := connConfig(engine.Params{Host: c.host, Port: c.port, User: "u", Password: "hunter2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Net != c.net || cfg.Addr != c.addr || cfg.Passwd != "hunter2" || cfg.ConnectionAttributes != "program_name:tp-tuner" {
+			t.Errorf("%q: net %q, addr %q", c.host, cfg.Net, cfg.Addr)
+		}
+	}
+}
+
+// listen accepts one connection and hands it to serve.
+func listen(t *testing.T, serve func(net.Conn)) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		serve(conn)
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// greetWithoutTLS sends the handshake of a server that does not offer TLS.
+func greetWithoutTLS(conn net.Conn) {
+	body := []byte{10}                     // protocol version
+	body = append(body, "8.4.0\x00"...)    // server version
+	body = append(body, 1, 0, 0, 0)        // connection id
+	body = append(body, "abcdefgh\x00"...) // scramble, part 1
+	body = append(body, 0x00, 0x82)        // CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, no CLIENT_SSL
+	body = append(body, 255, 2, 0)         // character set, status
+	body = append(body, 0x08, 0x00, 21)    // CLIENT_PLUGIN_AUTH, scramble length
+	body = append(body, make([]byte, 10)...)
+	body = append(body, "ijklmnopqrst\x00"...) // scramble, part 2
+	body = append(body, "caching_sha2_password\x00"...)
+	_, _ = conn.Write(append([]byte{byte(len(body)), 0, 0, 0}, body...))
+}
+
+func TestOpenServerWithoutTLS(t *testing.T) {
+	port := listen(t, greetWithoutTLS)
+	_, err := Open(context.Background(), engine.Params{
+		Host: "127.0.0.1", Port: port, User: "u", SSLMode: "require", Password: "hunter2",
+	})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	for _, want := range []string{"connect to mysql: the server does not offer TLS", "sslmode: disable"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("error contains the password: %v", err)
+	}
+}
+
+func TestOpenErrorsOmitPassword(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+
+	for name, p := range map[string]engine.Params{
+		"closed port": {Port: closedPort},
+		"not MySQL": {Port: listen(t, func(c net.Conn) {
+			_, _ = c.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+		})},
+		"bad sslmode": {SSLMode: "sometimes"},
+	} {
+		p.Host, p.User, p.Password = "127.0.0.1", "u", "hunter2"
+		_, err := Open(context.Background(), p)
+		if err == nil {
+			t.Errorf("%s: want error", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("%s: error contains the password: %v", name, err)
+		}
+	}
+}
+
+func TestNumber(t *testing.T) {
+	for _, v := range []any{12.0, float32(12), int64(12), uint64(12), int32(12), 12, "12"} {
+		if got, ok := number(v); !ok || got != 12 {
+			t.Errorf("number(%T) = %v, %v", v, got, ok)
+		}
+	}
+	for _, v := range []any{"ON", "", "NaN", "Inf", nil, true} {
+		if got, ok := number(v); ok {
+			t.Errorf("number(%v) = %v, want none", v, got)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"regexp"
 	"testing"
 	"time"
 
@@ -86,6 +87,10 @@ func testIdentity(t *testing.T, image string) {
 	if inspected.ID == "" || inspected.Instance == "" || inspected.Endpoint == "" ||
 		inspected.Role != engine.RolePrimary {
 		t.Errorf("identity = %+v", inspected)
+	}
+	// Whole seconds would not tell apart servers started together.
+	if !regexp.MustCompile(`\.\d{6}Z$`).MatchString(inspected.Instance) {
+		t.Errorf("instance = %q, want microseconds", inspected.Instance)
 	}
 	// A second connection to the same process must see the same server.
 	again, _ := identify()

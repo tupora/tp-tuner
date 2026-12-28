@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -204,6 +205,55 @@ func TestEndpoint(t *testing.T) {
 		if got != want {
 			t.Errorf("endpoint = %s, want %s", got, want)
 		}
+	}
+}
+
+// fakeServer accepts connections that need no password and returns its port.
+func fakeServer(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				backend := pgproto3.NewBackend(conn, conn)
+				if _, err := backend.ReceiveStartupMessage(); err != nil {
+					return
+				}
+				backend.Send(&pgproto3.AuthenticationOk{})
+				backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				if err := backend.Flush(); err == nil {
+					_, _ = backend.Receive() // wait for the goodbye
+				}
+			}()
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// The endpoint names the host that answered, not the list the target names.
+func TestOpenRecordsTheConnectedEndpoint(t *testing.T) {
+	isolatePGEnv(t)
+	port := fakeServer(t)
+	a, err := Open(context.Background(), engine.Params{
+		// Nothing listens on the first host, a socket directory.
+		Host: t.TempDir() + ",127.0.0.1", Port: port, User: "u", SSLMode: "disable",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := a.(*Adapter)
+	defer func() { _ = opened.Close() }()
+	if want := fmt.Sprintf("127.0.0.1:%d", port); opened.endpoint != want {
+		t.Errorf("endpoint = %q, want %q", opened.endpoint, want)
 	}
 }
 

@@ -16,15 +16,13 @@ import (
 
 type rows = []map[string]any
 
-// canned answers queries by their exact SQL and records what was asked.
+// canned answers queries by their exact SQL.
 type canned struct {
 	results map[string]rows
 	errs    map[string]error
-	asked   []string
 }
 
 func (c *canned) Query(_ context.Context, sql string, _ ...any) ([]map[string]any, error) {
-	c.asked = append(c.asked, sql)
 	if err := c.errs[sql]; err != nil {
 		return nil, err
 	}

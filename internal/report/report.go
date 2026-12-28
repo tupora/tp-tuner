@@ -58,6 +58,11 @@ func (e *errWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// printf writes formatted text; a failure is kept in e.err.
+func (e *errWriter) printf(format string, args ...any) {
+	_, _ = fmt.Fprintf(e, format, args...)
+}
+
 func yesNo(b bool) string {
 	if b {
 		return "yes"

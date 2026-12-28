@@ -170,7 +170,7 @@ func localRAM() (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		return parseMeminfo(f)
 	case "darwin":
 		out, err := exec.Command("/usr/sbin/sysctl", "-n", "hw.memsize").Output()

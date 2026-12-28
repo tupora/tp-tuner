@@ -99,7 +99,7 @@ func workload(ctx context.Context, t *testing.T, dsn string) *pgx.ConnConfig {
 		t.Fatal(err)
 	}
 	// Closing the session flushes its statistics.
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 	for _, sql := range []string{
 		`CREATE EXTENSION pg_stat_statements`,
 		`CREATE TABLE items (id int PRIMARY KEY, body text)`,

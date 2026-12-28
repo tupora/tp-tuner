@@ -30,13 +30,13 @@ func newKnobsCmd() *cobra.Command {
 				return err
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "NAME\tVERSIONS\tUNIT\tRELOAD\tMIN\tMAX\tRISK\tAPPLY")
+			_, _ = fmt.Fprintln(w, "NAME\tVERSIONS\tUNIT\tRELOAD\tMIN\tMAX\tRISK\tAPPLY")
 			for _, k := range catalog.Knobs {
 				versions := k.MinVersion + "+"
 				if k.MaxVersion != "" {
 					versions = k.MinVersion + "-" + k.MaxVersion
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 					k.Name, versions, dash(k.Unit), k.Reload, bound(k.Min), bound(k.Max), k.Risk, k.ApplyMethod)
 			}
 			return w.Flush()

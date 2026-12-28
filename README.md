@@ -1,6 +1,46 @@
 # tp-tuner
 
-A command-line tool that tunes MySQL, PostgreSQL, Elasticsearch, MongoDB and ClickHouse configurations.
+A command-line tool that analyzes a running PostgreSQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. It connects in read-only mode and never changes the server.
+
+## Status
+
+tp-tuner is in early development and has no release yet. It supports PostgreSQL 13 and later.
+
+| Command | Purpose |
+|---|---|
+| `tp-tuner inspect <target>` | Check connectivity, version, topology, managed service and privileges |
+| `tp-tuner recommend <target>` | Analyze the server and print recommendations |
+| `tp-tuner collect <target>` | Save metric snapshots to a local store |
+| `tp-tuner snapshots <target>` | List the stored snapshots |
+| `tp-tuner knobs list --engine postgres` | List the PostgreSQL settings that tp-tuner knows |
+| `tp-tuner version` | Print the version |
+
+Planned, and not available yet:
+
+- MySQL, ClickHouse, MongoDB and Elasticsearch support
+- the `diff`, `apply` and `rollback` commands
+
+The [v1 spec](docs/SPEC.md) describes the full plan, including these features.
+
+## Targets
+
+A `<target>` is a name defined in `~/.config/tp-tuner/config.yaml`, or in the file named by `TP_TUNER_CONFIG`:
+
+```yaml
+targets:
+  prod:
+    engine: postgres
+    host: db1.example.com
+    user: tuner
+    database: postgres
+    password_env: TUNER_PASSWORD   # or password_file
+```
+
+## Host hardware
+
+PostgreSQL does not report the RAM or CPU count of its host. For a remote target, `recommend` requires `--ram` and `--cpus`. For a local target on Linux or macOS, it detects both on the machine it runs on, so pass them if the database runs in a container, in a virtual machine or behind a tunnel.
+
+The storage type is never detected. Without `--storage`, there are no recommendations for `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit`.
 
 ## Metrics history
 
@@ -11,7 +51,7 @@ Engine counters are cumulative: a live read says what happened since the statist
 ```sh
 tp-tuner collect prod --interval 60s --duration 7d
 tp-tuner snapshots prod --window 7d
-tp-tuner recommend prod --source snapshots --window 7d
+tp-tuner recommend prod --source snapshots --window 7d --ram 16GB --cpus 4 --storage ssd
 ```
 
 `collect` stores one snapshot at once, then one per interval, and a last one when `--duration` has passed since the first, so the snapshots span at least the duration. Interrupting it stops it without a last snapshot. It deletes snapshots of the target older than `--retention` (default `30d`, `0` keeps all).
@@ -36,7 +76,7 @@ An engine that does not yet declare which metrics are counters cannot use this s
 
 ### Prometheus
 
-Add a `prometheus` block to the target and run `tp-tuner recommend prod --source prometheus`.
+Add a `prometheus` block to the target in the config file:
 
 ```yaml
 targets:
@@ -51,6 +91,12 @@ targets:
       # or basic authentication:
       # username: tuner
       # password_env: PROM_PASSWORD   # or password_file
+```
+
+Then select the source:
+
+```sh
+tp-tuner recommend prod --source prometheus --window 7d --ram 16GB --cpus 4 --storage ssd
 ```
 
 The Prometheus source supports PostgreSQL only for now.

@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+// Package safety enforces the guardrails every recommendation passes through.
+package safety
+
+import (
+	"slices"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/hostinfo"
+	"github.com/tupora/tp-tuner/internal/knobs"
+	"github.com/tupora/tp-tuner/internal/recommend"
+)
+
+// Setting is the current value of a server setting.
+type Setting struct {
+	Value string
+	Unit  string
+}
+
+// Context is what the guardrails know about the target.
+type Context struct {
+	Catalog         *knobs.Catalog
+	Version         string
+	Host            hostinfo.Info
+	Current         map[string]Setting
+	RAMRatio        float64 // zero means DefaultRAMRatio
+	Uptime          time.Duration
+	Window          time.Duration // zero means the statistics cover the uptime
+	ManagedService  string
+	AllowDurability bool
+}
+
+type guard func([]recommend.Recommendation, Context) ([]recommend.Recommendation, []string)
+
+// Apply runs the guardrails in a fixed order: durability, the 2x cap, the
+// memory budget, the observation window and managed services. The memory
+// budget runs after the cap because the cap can raise a value. recs is not
+// modified.
+func Apply(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
+	out := slices.Clone(recs)
+	for i := range out {
+		out[i].Notes = slices.Clone(out[i].Notes)
+	}
+	var warnings []string
+	for _, g := range []guard{guardDurability, guardCap, guardMemory, guardWindow, guardManaged} {
+		var w []string
+		out, w = g(out, c)
+		warnings = append(warnings, w...)
+	}
+	if out == nil {
+		out = []recommend.Recommendation{}
+	}
+	return out, warnings
+}

@@ -92,8 +92,10 @@ func TestCap(t *testing.T) {
 		rec("synchronous_commit", "on", "off", ""),
 		rec("effective_io_concurrency", "0", "200", ""),
 		rec("max_parallel_workers_per_gather", "1", "0", ""),
+		rec("max_parallel_workers", "0", "0", ""),
+		rec("autovacuum_work_mem", "-1", "-1", "kB"),
 	}, Context{})
-	want := []string{"256", "2", "6000", "400", "off", "200"}
+	want := []string{"256", "2", "6000", "off", "0", "-1"}
 	if len(out) != len(want) {
 		t.Fatalf("out = %+v", out)
 	}
@@ -105,7 +107,16 @@ func TestCap(t *testing.T) {
 	if len(out[0].Notes) != 1 || len(out[2].Notes) != 0 {
 		t.Errorf("notes: %v / %v", out[0].Notes, out[2].Notes)
 	}
-	if !contains(warnings, "max_parallel_workers_per_gather") {
+	for _, warning := range []string{
+		"autovacuum_vacuum_cost_limit: change to 400 withheld because the setting is currently -1",
+		"effective_io_concurrency: change to 200 withheld because the setting is currently 0 (usually switched off on purpose)",
+		"max_parallel_workers_per_gather: no change possible",
+	} {
+		if !contains(warnings, warning) {
+			t.Errorf("warnings = %v, want %q", warnings, warning)
+		}
+	}
+	if len(warnings) != 3 {
 		t.Errorf("warnings = %v", warnings)
 	}
 }

@@ -138,6 +138,11 @@ func TestRecordDetails(t *testing.T) {
 	if recs["work_mem"].RequiresRestart {
 		t.Error("work_mem does not need a restart")
 	}
+	// A resolved sentinel is reported as its effective value, so that the
+	// safety cap can work with it.
+	if got := recs["autovacuum_vacuum_cost_limit"].Current; got != "200" {
+		t.Errorf("autovacuum_vacuum_cost_limit current = %q, want the value of vacuum_cost_limit", got)
+	}
 }
 
 func TestRulesSkipUnsupportedVersions(t *testing.T) {

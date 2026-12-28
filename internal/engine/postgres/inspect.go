@@ -22,7 +22,10 @@ const (
 	// PostgreSQL 15 began to require that a predefined role is inherited.
 	// Before that membership was enough, also for a NOINHERIT role.
 	rolesSQL = `SELECT pg_has_role(current_user, 'pg_read_all_stats', mode) AS pg_read_all_stats,
-       pg_has_role(current_user, 'pg_read_all_settings', mode) AS pg_read_all_settings
+       pg_has_role(current_user, 'pg_read_all_stats', 'member') AS pg_read_all_stats_member,
+       pg_has_role(current_user, 'pg_read_all_settings', mode) AS pg_read_all_settings,
+       pg_has_role(current_user, 'pg_read_all_settings', 'member') AS pg_read_all_settings_member,
+       (SELECT rolinherit FROM pg_roles WHERE rolname = current_user) AS inherits
 FROM (SELECT CASE WHEN current_setting('server_version_num')::int >= 150000
                   THEN 'usage' ELSE 'member' END AS mode) AS check_mode`
 
@@ -80,7 +83,11 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		{Name: "pg_read_all_stats", Detail: "needed to read other users' statistics; GRANT pg_monitor to the tuning role"},
 		{Name: "pg_read_all_settings", Detail: "needed to read restricted settings; GRANT pg_monitor to the tuning role"},
 	} {
-		if member, _ := roles[p.Name].(bool); !member {
+		if usable, _ := roles[p.Name].(bool); !usable {
+			if member, _ := roles[p.Name+"_member"].(bool); member {
+				inherits, _ := roles["inherits"].(bool)
+				p.Detail = notInherited(v.major, inherits)
+			}
 			res.MissingPrivileges = append(res.MissingPrivileges, p)
 		}
 	}
@@ -110,6 +117,22 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	}
 	res.ManagedService = detectManaged(names, a.host)
 	return res, nil
+}
+
+// notInherited explains a membership that gives no privilege, which happens
+// from PostgreSQL 15 on. Since 16 inheritance is a property of each grant, and
+// the role's INHERIT attribute no longer changes existing ones. On 15, a role
+// that has the attribute is blocked by a NOINHERIT group it is a member
+// through, so it needs a grant of its own.
+func notInherited(major int, inherits bool) string {
+	fix := "ALTER ROLE <tuning role> INHERIT"
+	switch {
+	case major >= 16:
+		fix = "GRANT pg_monitor TO <tuning role> WITH INHERIT TRUE"
+	case inherits:
+		fix = "GRANT pg_monitor TO <tuning role>"
+	}
+	return "the tuning role is a member but does not inherit this role; run " + fix
 }
 
 // identity says which server the adapter is connected to. The ID stays empty

@@ -19,9 +19,9 @@ const MinWindow = 24 * time.Hour
 // is still judged by the counter sources it rests on: a young source lowers it
 // to low, and a source with an unknown start caps it at medium.
 func guardWindow(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
-	observed := c.Uptime
+	observed, limit := c.Uptime, "server uptime"
 	if c.Window > 0 && c.Window < observed {
-		observed = c.Window
+		observed, limit = c.Window, "observation window"
 	}
 	if observed >= MinWindow {
 		return guardSourceWindows(recs, c)
@@ -29,11 +29,10 @@ func guardWindow(recs []recommend.Recommendation, c Context) ([]recommend.Recomm
 	for i := range recs {
 		recs[i].Confidence = recommend.ConfidenceLow
 	}
-	age := "unknown"
-	if observed > 0 {
-		age = observed.Round(time.Second).String()
+	if observed <= 0 {
+		return recs, []string{"server uptime is unknown, treated as under 24h: confidence lowered to low"}
 	}
-	return recs, []string{fmt.Sprintf("observation window is %s, under 24h: confidence lowered to low", age)}
+	return recs, []string{fmt.Sprintf("%s is %s, under 24h: confidence lowered to low", limit, observed.Round(time.Second))}
 }
 
 func guardSourceWindows(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {

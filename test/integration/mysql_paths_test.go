@@ -25,7 +25,6 @@ import (
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
 
-	"github.com/tupora/tp-tuner/internal/cli"
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
@@ -34,8 +33,8 @@ import (
 // run after every sequential test has finished, and share this lock.
 var cliEnv sync.Mutex
 
-// runCLI runs a tp-tuner command against target, named "it".
-func runCLI(ctx context.Context, t *testing.T, target config.Target, password string, args ...string) (string, error) {
+// runOn runs a tp-tuner command against target, named "it".
+func runOn(ctx context.Context, t *testing.T, target config.Target, password string, args ...string) (string, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := config.Save(path, &config.Config{Targets: map[string]config.Target{"it": target}}); err != nil {
@@ -49,20 +48,14 @@ func runCLI(ctx context.Context, t *testing.T, target config.Target, password st
 		}
 		defer func() { _ = os.Unsetenv(name) }()
 	}
-	var out bytes.Buffer
-	cmd := cli.NewRootCmd()
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs(args)
-	err := cmd.ExecuteContext(ctx)
-	return out.String(), err
+	return runCLI(ctx, args)
 }
 
 // recommendFor runs recommend for a host of the given size and returns the
 // report.
 func recommendFor(ctx context.Context, t *testing.T, target config.Target, password, ram string, cpus int) recommend.Report {
 	t.Helper()
-	out, err := runCLI(ctx, t, target, password,
+	out, err := runOn(ctx, t, target, password,
 		"recommend", "it", "--ram", ram, "--cpus", strconv.Itoa(cpus), "--storage", "ssd", "--format", "json")
 	if err != nil {
 		t.Fatalf("recommend: %v\n%s", err, out)
@@ -77,7 +70,7 @@ func recommendFor(ctx context.Context, t *testing.T, target config.Target, passw
 
 func inspect(ctx context.Context, t *testing.T, target config.Target, password string) string {
 	t.Helper()
-	out, err := runCLI(ctx, t, target, password, "inspect", "it")
+	out, err := runOn(ctx, t, target, password, "inspect", "it")
 	if err != nil {
 		t.Fatalf("inspect: %v\n%s", err, out)
 	}
@@ -790,7 +783,7 @@ func TestMySQLMariaDBRejected(t *testing.T) {
 	}
 	target := config.Target{Engine: "mysql", Host: "127.0.0.1", Port: int(port.Num()), User: "root", PasswordEnv: passwordEnv}
 
-	out, err := runCLI(ctx, t, target, password,
+	out, err := runOn(ctx, t, target, password,
 		"recommend", "it", "--ram", "8GB", "--cpus", "4", "--storage", "ssd", "--format", "json")
 	if err == nil {
 		t.Fatalf("recommend succeeded on MariaDB: %s", out)

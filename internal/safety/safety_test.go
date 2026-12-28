@@ -457,10 +457,11 @@ func TestMySQLPoolTruncatedChunk(t *testing.T) {
 		want, floor, ceil float64
 	}{
 		// 96 MB chunks now, 128 MB at the next start: multiples of 384.
-		{instances: "1", chunk: 96, want: 192, floor: 0, ceil: 384},
+		// 96 MB itself is kept: startup cuts the chunk to fit it again.
+		{instances: "1", chunk: 96, want: 192, floor: 96, ceil: 384},
 		{instances: "1", chunk: 96, want: 800, floor: 768, ceil: 3072},
 		// 16 * 96 MB now and 16 * 128 MB at the next start.
-		{instances: "16", source: "COMMAND_LINE", chunk: 96, want: 3072, floor: 0, ceil: 6144},
+		{instances: "16", source: "COMMAND_LINE", chunk: 96, want: 3072, floor: 1536, ceil: 6144},
 	} {
 		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: c.source,
 			"innodb_buffer_pool_chunk_size": strconv.Itoa(c.chunk * mib), MySQLChunkSource: "COMPILED"}

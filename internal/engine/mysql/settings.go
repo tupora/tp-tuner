@@ -14,7 +14,7 @@ const (
 	variablesSQL = `SHOW GLOBAL VARIABLES`
 
 	poolSourcesSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_SOURCE AS source FROM performance_schema.variables_info
-WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances')`
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances', 'innodb_buffer_pool_size')`
 )
 
 // byteVariables are reported in bytes. MySQL does not say so itself.

@@ -35,13 +35,16 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	// The server rounds the size up, so round down to one it keeps.
 	want := pool.Floor(target*mib) / mib
 	switch {
-	case current < target && pool.InstancesUnknown(target*mib):
-		// The guardrails fit it below 1 GB and say why.
+	case current < target && (pool.InstancesUnknown(target*mib) || want <= current || !differs(current, want)):
+		// The guardrails fit it to a size the server keeps, or say why none
+		// will do.
 		want = target
-	case want < 128 && current > 0.8*ram:
+	case current > 0.8*ram && want < 128:
 		// Nothing is kept below the target; the smallest kept size still
-		// shrinks a pool that is too large.
-		want = pool.Ceil(128*mib) / mib
+		// shrinks a pool that is too large. Without one the guardrails say so.
+		if want = pool.Ceil(128*mib) / mib; want < 128 || want >= current {
+			want = target
+		}
 	}
 	if want < 128 {
 		return nil

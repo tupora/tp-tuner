@@ -170,3 +170,21 @@ func TestEvidenceWindowUnknownStart(t *testing.T) {
 		t.Fatal("no work_mem evidence")
 	}
 }
+
+// The auto profile is derived from database counters, so a recommendation that
+// depends on it cites them.
+func TestParallelEvidenceNamesProfileCounters(t *testing.T) {
+	for profile, cited := range map[string]bool{rules.ProfileAuto: true, rules.ProfileOLAP: false} {
+		in := fixture(t)
+		in.HostInfo.CPUs, in.Profile = 32, profile
+		setMetrics(&in, map[string]float64{"pg_stat_database.xact_commit": 1, "pg_stat_database.tup_returned": 100_000})
+		in.Snapshot.Windows = map[string]time.Duration{"pg_stat_database": 0}
+		evidence := run(t, in)["max_parallel_workers_per_gather"].Evidence
+		got := slices.ContainsFunc(evidence, func(e recommend.Evidence) bool {
+			return e.Source == "pg_stat_database" && e.Window == "since an unknown start"
+		})
+		if len(evidence) == 0 || got != cited {
+			t.Errorf("profile %s: evidence = %+v, want counters cited = %v", profile, evidence, cited)
+		}
+	}
+}

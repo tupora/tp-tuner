@@ -152,16 +152,35 @@ func profile(in rules.Input) string {
 	if in.Profile != "" && in.Profile != rules.ProfileAuto {
 		return in.Profile
 	}
-	commits, _ := metric(in, "pg_stat_database.xact_commit")
-	returned, ok := metric(in, "pg_stat_database.tup_returned")
-	if !ok || commits <= 0 {
+	perTx, ok := rowsPerTransaction(in)
+	switch {
+	case !ok:
 		return rules.ProfileMixed
-	}
-	switch perTx := returned / commits; {
 	case perTx > 10_000:
 		return rules.ProfileOLAP
 	case perTx < 1_000:
 		return rules.ProfileOLTP
 	}
 	return rules.ProfileMixed
+}
+
+func rowsPerTransaction(in rules.Input) (float64, bool) {
+	commits, _ := metric(in, "pg_stat_database.xact_commit")
+	returned, ok := metric(in, "pg_stat_database.tup_returned")
+	if !ok || commits <= 0 {
+		return 0, false
+	}
+	return returned / commits, true
+}
+
+// profileEvidence is the counter evidence behind an "auto" profile. It is empty
+// when the profile was given or no counters decided it.
+func profileEvidence(in rules.Input) []recommend.Evidence {
+	perTx, ok := rowsPerTransaction(in)
+	if !ok || (in.Profile != "" && in.Profile != rules.ProfileAuto) {
+		return nil
+	}
+	return []recommend.Evidence{
+		counterFrom(in, "pg_stat_database", "rows_returned_per_transaction", math.Round(perTx)),
+	}
 }

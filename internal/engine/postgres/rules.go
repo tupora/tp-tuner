@@ -5,7 +5,6 @@ package postgres
 import (
 	"math"
 	"strconv"
-	"time"
 
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -106,13 +105,7 @@ func differs(current, want float64) bool {
 
 // statsWindow describes the period cumulative counters cover.
 func statsWindow(in rules.Input) string {
-	if w := in.Snapshot.Window; w > 0 && w < in.Snapshot.Uptime {
-		return "since statistics reset " + w.Round(time.Second).String() + " ago"
-	}
-	if in.Snapshot.Uptime <= 0 {
-		return "since statistics reset"
-	}
-	return "since server start " + in.Snapshot.Uptime.Round(time.Second).String() + " ago"
+	return in.Snapshot.WindowLabel()
 }
 
 func counter(in rules.Input, name string, value float64) recommend.Evidence {

@@ -68,6 +68,9 @@ type Snapshot struct {
 	// Window is the age of the cumulative statistics when they were reset
 	// after server start; zero means they cover the whole uptime.
 	Window time.Duration
+	// Covered is set by history sources: the span of time the counter values
+	// in Metrics are deltas over; zero for a live read.
+	Covered time.Duration
 }
 
 // Setting is one server setting as reported by the engine.

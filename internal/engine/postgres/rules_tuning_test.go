@@ -3,10 +3,13 @@
 package postgres
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine/fake"
+	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 )
 
@@ -119,5 +122,34 @@ func TestAutoProfile(t *testing.T) {
 	}
 	if got := profile(rules.Input{Profile: "olap"}); !strings.EqualFold(got, "olap") {
 		t.Errorf("explicit profile = %s", got)
+	}
+}
+
+func TestEvidenceWindowPerSource(t *testing.T) {
+	in := fixture(t)
+	in.Snapshot.Windows = map[string]time.Duration{
+		"pg_stat_database":     48 * time.Hour,
+		"pg_stat_checkpointer": time.Hour,
+		"pg_stat_wal":          100 * time.Hour,
+	}
+	recs := run(t, in)
+	for knob, metrics := range map[string][]string{
+		"max_wal_size":   {"pg_stat_checkpointer.num_requested", "pg_stat_checkpointer.num_timed", "pg_stat_wal.wal_bytes"},
+		"shared_buffers": {"cache_hit_ratio"},
+	} {
+		for _, metric := range metrics {
+			source, _, ok := strings.Cut(metric, ".")
+			if !ok {
+				source = "pg_stat_database"
+			}
+			i := slices.IndexFunc(recs[knob].Evidence, func(e recommend.Evidence) bool { return e.Metric == metric })
+			if i < 0 {
+				t.Fatalf("%s: no evidence %s", knob, metric)
+			}
+			want := "since statistics reset " + in.Snapshot.Windows[source].String() + " ago"
+			if e := recs[knob].Evidence[i]; e.Source != source || e.Window != want {
+				t.Errorf("%s: evidence = %+v, want source %s, window %q", knob, e, source, want)
+			}
+		}
 	}
 }

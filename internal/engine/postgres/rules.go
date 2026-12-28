@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/knobs"
@@ -106,8 +107,11 @@ func differs(current, want float64) bool {
 	return math.Abs(want-current) > 0.1*math.Abs(current)
 }
 
-// statsWindow describes the period cumulative counters cover.
-func statsWindow(in rules.Input) string {
+// statsWindow describes the period the cumulative counters of source cover.
+func statsWindow(in rules.Input, source string) string {
+	if age := in.Snapshot.Windows[source]; age > 0 {
+		return "since statistics reset " + age.Round(time.Second).String() + " ago"
+	}
 	if w := in.Snapshot.Window; w > 0 && w < in.Snapshot.Uptime {
 		return "since statistics reset " + w.Round(time.Second).String() + " ago"
 	}
@@ -117,8 +121,14 @@ func statsWindow(in rules.Input) string {
 	return "since server start " + in.Snapshot.Uptime.Round(time.Second).String() + " ago"
 }
 
+// counter is evidence from the metric "<view>.<column>".
 func counter(in rules.Input, name string, value float64) recommend.Evidence {
-	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in)}
+	source, _, _ := strings.Cut(name, ".")
+	return counterFrom(in, source, name, value)
+}
+
+func counterFrom(in rules.Input, source, name string, value float64) recommend.Evidence {
+	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in, source), Source: source}
 }
 
 func hostFact(name, value string) recommend.Evidence {

@@ -68,6 +68,10 @@ type Snapshot struct {
 	// Window is the age of the cumulative statistics when they were reset
 	// after server start; zero means they cover the whole uptime.
 	Window time.Duration
+	// Windows holds, per counter source such as "pg_stat_wal", how long its
+	// counters had been accumulating at collection. A source without an entry
+	// is covered by Window and Uptime.
+	Windows map[string]time.Duration
 }
 
 // Setting is one server setting as reported by the engine.

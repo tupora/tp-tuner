@@ -29,6 +29,10 @@ type Context struct {
 	Window          time.Duration // zero means the statistics cover the uptime
 	ManagedService  string
 	AllowDurability bool
+
+	// SourceWindows is the age of each counter source that reports its own,
+	// keyed by recommend.Evidence.Source.
+	SourceWindows map[string]time.Duration
 }
 
 type guard func([]recommend.Recommendation, Context) ([]recommend.Recommendation, []string)

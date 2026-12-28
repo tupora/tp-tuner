@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -27,7 +28,7 @@ const (
        coalesce(sum(tup_updated), 0)::float8 AS tup_updated,
        coalesce(sum(tup_deleted), 0)::float8 AS tup_deleted,
        coalesce(sum(deadlocks), 0)::float8 AS deadlocks,
-       coalesce(extract(epoch FROM now() - max(stats_reset) FILTER (WHERE datname = current_database())), 0)::float8 AS stats_age_seconds
+       coalesce(extract(epoch FROM now() - max(stats_reset)), 0)::float8 AS stats_age_seconds
 FROM pg_stat_database`
 
 	// Before PostgreSQL 17 checkpoint counters live in pg_stat_bgwriter.
@@ -35,26 +36,30 @@ FROM pg_stat_database`
        checkpoints_req::float8 AS checkpoints_req,
        buffers_checkpoint::float8 AS buffers_checkpoint,
        buffers_clean::float8 AS buffers_clean,
-       buffers_backend::float8 AS buffers_backend
+       buffers_backend::float8 AS buffers_backend,
+       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds
 FROM pg_stat_bgwriter`
 
 	checkpointerSQL = `SELECT num_timed::float8 AS num_timed,
        num_requested::float8 AS num_requested,
-       buffers_written::float8 AS buffers_written
+       buffers_written::float8 AS buffers_written,
+       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds
 FROM pg_stat_checkpointer`
 
 	// Only columns present in every version from 14 on.
 	walSQL = `SELECT wal_records::float8 AS wal_records,
        wal_fpi::float8 AS wal_fpi,
        wal_bytes::float8 AS wal_bytes,
-       wal_buffers_full::float8 AS wal_buffers_full
+       wal_buffers_full::float8 AS wal_buffers_full,
+       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds
 FROM pg_stat_wal`
 
 	ioSQL = `SELECT coalesce(sum(reads), 0)::float8 AS reads,
        coalesce(sum(writes), 0)::float8 AS writes,
        coalesce(sum(extends), 0)::float8 AS extends,
        coalesce(sum(hits), 0)::float8 AS hits,
-       coalesce(sum(evictions), 0)::float8 AS evictions
+       coalesce(sum(evictions), 0)::float8 AS evictions,
+       coalesce(extract(epoch FROM now() - max(stats_reset)), 0)::float8 AS stats_age_seconds
 FROM pg_stat_io`
 
 	statementsSchemaSQL = `SELECT n.nspname AS schema
@@ -69,6 +74,9 @@ WHERE e.extname = 'pg_stat_statements'`
        coalesce(sum(temp_blks_written), 0)::float8 AS temp_blks_written
 FROM %s`
 )
+
+// ageColumn is the age of a view's statistics. It becomes Snapshot.Windows.
+const ageColumn = "stats_age_seconds"
 
 type collector struct {
 	name     string
@@ -92,7 +100,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	if err != nil {
 		return engine.Snapshot{}, err
 	}
-	snap := engine.Snapshot{Metrics: map[string]float64{}, CollectedAt: a.now().UTC()}
+	snap := engine.Snapshot{Metrics: map[string]float64{}, Windows: map[string]time.Duration{}, CollectedAt: a.now().UTC()}
 	up, err := a.one(ctx, uptimeSQL)
 	if err != nil {
 		return engine.Snapshot{}, fmt.Errorf("read uptime: %w", err)
@@ -104,7 +112,14 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		if err != nil {
 			return err
 		}
+		if age, ok := row[ageColumn]; ok {
+			snap.Windows[name] = seconds(age)
+		}
 		for column, value := range row {
+			// Only the database age was ever a metric.
+			if column == ageColumn && name != "pg_stat_database" {
+				continue
+			}
 			if n, ok := number(value); ok {
 				snap.Metrics[name+"."+column] = n
 			}
@@ -119,7 +134,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	if err := add("pg_stat_database", databaseSQL); err != nil {
 		return engine.Snapshot{}, fmt.Errorf("read pg_stat_database: %w", err)
 	}
-	snap.Window = seconds(snap.Metrics["pg_stat_database.stats_age_seconds"])
+	snap.Window = snap.Windows["pg_stat_database"]
 
 	view, err := a.statementsView(ctx)
 	switch {

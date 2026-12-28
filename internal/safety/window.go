@@ -4,6 +4,7 @@ package safety
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -14,14 +15,15 @@ import (
 const MinWindow = 24 * time.Hour
 
 // guardWindow lowers confidence when the statistics are young. An unknown
-// uptime counts as young.
+// uptime counts as young. When the server is old enough, each recommendation
+// is still judged by the counter sources it rests on.
 func guardWindow(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
 	observed := c.Uptime
 	if c.Window > 0 && c.Window < observed {
 		observed = c.Window
 	}
 	if observed >= MinWindow {
-		return recs, nil
+		return guardSourceWindows(recs, c)
 	}
 	for i := range recs {
 		recs[i].Confidence = recommend.ConfidenceLow
@@ -31,4 +33,22 @@ func guardWindow(recs []recommend.Recommendation, c Context) ([]recommend.Recomm
 		age = observed.Round(time.Second).String()
 	}
 	return recs, []string{fmt.Sprintf("observation window is %s, under 24h: confidence lowered to low", age)}
+}
+
+func guardSourceWindows(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
+	var warnings []string
+	for i := range recs {
+		for _, e := range recs[i].Evidence {
+			age := c.SourceWindows[e.Source]
+			if age <= 0 || age >= MinWindow {
+				continue
+			}
+			recs[i].Confidence = recommend.ConfidenceLow
+			w := fmt.Sprintf("observation window of %s is %s, under 24h: confidence lowered to low", e.Source, age.Round(time.Second))
+			if !slices.Contains(warnings, w) {
+				warnings = append(warnings, w)
+			}
+		}
+	}
+	return recs, warnings
 }

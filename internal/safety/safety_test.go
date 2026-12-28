@@ -3,6 +3,7 @@
 package safety
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,5 +174,39 @@ func TestApplyDoesNotModifyInput(t *testing.T) {
 	}
 	if in[0].Knob != "fsync" || in[1].Recommended != "2048" || in[1].Confidence != recommend.ConfidenceHigh {
 		t.Fatalf("input modified: %+v", in)
+	}
+}
+
+// resting returns a high confidence recommendation whose evidence comes from
+// the named statistics views.
+func resting(knob string, sources ...string) recommend.Recommendation {
+	r := rec(knob, "1", "2", "MB")
+	for _, s := range sources {
+		r.Evidence = append(r.Evidence, recommend.Evidence{Metric: s + ".x", Source: s})
+	}
+	return r
+}
+
+func TestSourceWindow(t *testing.T) {
+	c := Context{Uptime: 72 * time.Hour, SourceWindows: map[string]time.Duration{
+		"pg_stat_checkpointer": time.Hour,
+		"pg_stat_wal":          48 * time.Hour,
+	}}
+	out, warnings := guardWindow([]recommend.Recommendation{
+		resting("max_wal_size", "pg_stat_wal", "pg_stat_checkpointer"),
+		resting("checkpoint_completion_target", "pg_stat_checkpointer"),
+		resting("work_mem", "pg_stat_wal"),
+		resting("effective_cache_size"),
+	}, c)
+	for i, want := range []recommend.Confidence{
+		recommend.ConfidenceLow, recommend.ConfidenceLow, recommend.ConfidenceHigh, recommend.ConfidenceHigh,
+	} {
+		if out[i].Confidence != want {
+			t.Errorf("%s: confidence = %s, want %s", out[i].Knob, out[i].Confidence, want)
+		}
+	}
+	want := []string{"observation window of pg_stat_checkpointer is 1h0m0s, under 24h: confidence lowered to low"}
+	if !slices.Equal(warnings, want) {
+		t.Errorf("warnings = %q, want %q", warnings, want)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -340,5 +341,41 @@ func TestOpenServerWithoutTLS(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("error contains the password: %v", err)
+	}
+}
+
+// Each statistics view is reset on its own, so each reports its own window.
+func TestCollectSourceWindows(t *testing.T) {
+	for major, views := range map[int]map[string]string{
+		14: {"pg_stat_bgwriter": bgwriterSQL, "pg_stat_wal": walSQL},
+		17: {"pg_stat_checkpointer": checkpointerSQL, "pg_stat_wal": walSQL, "pg_stat_io": ioSQL},
+	} {
+		q := server(major)
+		want := map[string]time.Duration{"pg_stat_database": time.Hour}
+		age := 2 * time.Hour
+		for view, sql := range views {
+			if !strings.Contains(sql, "stats_reset") {
+				t.Errorf("%s: query does not read stats_reset", view)
+			}
+			q.results[sql][0]["stats_age_seconds"] = age.Seconds()
+			want[view] = age
+			age += time.Hour
+		}
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(snap.Windows, want) {
+			t.Errorf("pg%d: windows = %v, want %v", major, snap.Windows, want)
+		}
+		for view := range views {
+			if _, ok := snap.Metrics[view+".stats_age_seconds"]; ok {
+				t.Errorf("pg%d: %s window is reported as a metric", major, view)
+			}
+		}
+	}
+	// The database counters are summed over all databases.
+	if strings.Contains(databaseSQL, "current_database") {
+		t.Error("the database window must cover every database that is summed")
 	}
 }

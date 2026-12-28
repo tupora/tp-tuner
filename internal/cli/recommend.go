@@ -126,6 +126,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
 		RAMRatio: t.RAMRatio, Uptime: snap.Uptime, Window: snap.Window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
+		SourceWindows: snap.Windows,
 	})
 
 	return recommend.Report{

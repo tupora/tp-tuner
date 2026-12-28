@@ -124,16 +124,21 @@ type mysqlServer struct {
 // startMySQL starts a server with the given mysqld options.
 func startMySQL(ctx context.Context, t *testing.T, image string, args ...string) mysqlServer {
 	t.Helper()
+	return startMySQLWith(ctx, t, image, testcontainers.WithCmdArgs(args...))
+}
+
+// startMySQLWith starts a server with more control over its container.
+func startMySQLWith(ctx context.Context, t *testing.T, image string, opts ...testcontainers.ContainerCustomizer) mysqlServer {
+	t.Helper()
 	password := rand.Text()
-	container, err := mysql.Run(ctx, image,
+	container, err := mysql.Run(ctx, image, append([]testcontainers.ContainerCustomizer{
 		mysql.WithDatabase("app"),
 		mysql.WithUsername("root"),
 		mysql.WithPassword(password),
-		testcontainers.WithCmdArgs(args...),
 		// Initialising a new data directory can take more than the default minute.
 		testcontainers.WithWaitStrategyAndDeadline(3*time.Minute,
 			wait.ForLog("port: 3306  MySQL Community Server").WithStartupTimeout(3*time.Minute)),
-	)
+	}, opts...)...)
 	testcontainers.CleanupContainer(t, container)
 	if err != nil {
 		t.Fatal(err)

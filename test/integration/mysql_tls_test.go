@@ -54,6 +54,21 @@ func testMySQLRemoteTLS(t *testing.T, image string) {
 	}
 	report := decodeReport(t, out)
 	t.Logf("remote without sslmode over TLS: version %s, %d recommendations", report.Version, len(report.Recommendations))
+
+	// The server's certificate is self-signed, so verification must reject it.
+	target := server.remoteTarget(ctx, t)
+	target.SSLMode = "verify-full"
+	out, err = runRecommend(ctx, t, target, server.password)
+	if err == nil {
+		t.Fatalf("verify-full accepted an untrusted certificate: %s", out)
+	}
+	t.Logf("verify-full: %v", err)
+	if !strings.Contains(err.Error(), "certificate") {
+		t.Errorf("not a certificate error: %v", err)
+	}
+	if strings.Contains(out, server.password) || strings.Contains(err.Error(), server.password) {
+		t.Error("the password appears in the output or error")
+	}
 }
 
 func testMySQLRemotePlain(t *testing.T, image string) {

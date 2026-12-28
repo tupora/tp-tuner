@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/moby/moby/api/types/container"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/network"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/tupora/tp-tuner/internal/cli"
+	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/recommend"
+)
+
+// The tests in this file run in parallel, so they cannot use t.Setenv. They
+// run after every sequential test has finished, and share this lock.
+var cliEnv sync.Mutex
+
+// runCLI runs a tp-tuner command against target, named "it".
+func runCLI(ctx context.Context, t *testing.T, target config.Target, password string, args ...string) (string, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.Save(path, &config.Config{Targets: map[string]config.Target{"it": target}}); err != nil {
+		t.Fatal(err)
+	}
+	cliEnv.Lock()
+	defer cliEnv.Unlock()
+	for name, value := range map[string]string{config.EnvPath: path, passwordEnv: password} {
+		if err := os.Setenv(name, value); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Unsetenv(name) }()
+	}
+	var out bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
+// recommendFor runs recommend for a host of the given size and returns the
+// report.
+func recommendFor(ctx context.Context, t *testing.T, target config.Target, password, ram string, cpus int) recommend.Report {
+	t.Helper()
+	out, err := runCLI(ctx, t, target, password,
+		"recommend", "it", "--ram", ram, "--cpus", strconv.Itoa(cpus), "--storage", "ssd", "--format", "json")
+	if err != nil {
+		t.Fatalf("recommend: %v\n%s", err, out)
+	}
+	report := decodeReport(t, out)
+	t.Logf("%s, warnings %q", report.Version, report.Warnings)
+	for _, r := range report.Recommendations {
+		t.Logf("recommendation: %s %s -> %s %s (%s)", r.Knob, r.Current, r.Recommended, r.Unit, r.Confidence)
+	}
+	return report
+}
+
+func inspect(ctx context.Context, t *testing.T, target config.Target, password string) string {
+	t.Helper()
+	out, err := runCLI(ctx, t, target, password, "inspect", "it")
+	if err != nil {
+		t.Fatalf("inspect: %v\n%s", err, out)
+	}
+	t.Logf("inspect:\n%s", out)
+	return out
+}
+
+func find(report recommend.Report, knob string) (recommend.Recommendation, bool) {
+	for _, r := range report.Recommendations {
+		if r.Knob == knob {
+			return r, true
+		}
+	}
+	return recommend.Recommendation{}, false
+}
+
+func warned(report recommend.Report, text string) bool {
+	return strings.Contains(strings.Join(report.Warnings, "\n"), text)
+}
+
+func hasEvidence(r recommend.Recommendation, metric string) bool {
+	for _, e := range r.Evidence {
+		if strings.HasPrefix(e.Metric, metric) {
+			return true
+		}
+	}
+	return false
+}
+
+// root opens a root session that lasts for the test.
+func (s mysqlServer) root(ctx context.Context, t *testing.T) *sql.Conn {
+	t.Helper()
+	db, conn, err := s.connect(ctx, t, "preferred")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = db.Close()
+	})
+	return conn
+}
+
+func execAll(ctx context.Context, t *testing.T, conn *sql.Conn, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		if _, err := conn.ExecContext(ctx, query); err != nil {
+			t.Fatalf("%s: %v", strings.SplitN(query, "PASSWORD", 2)[0], err)
+		}
+	}
+}
+
+func queryString(ctx context.Context, t *testing.T, conn *sql.Conn, query string) string {
+	t.Helper()
+	var v sql.NullString
+	if err := conn.QueryRowContext(ctx, query).Scan(&v); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return v.String
+}
+
+// eventually waits until query returns want.
+func eventually(ctx context.Context, t *testing.T, conn *sql.Conn, query, want string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for {
+		var got sql.NullString
+		err := conn.QueryRowContext(ctx, query).Scan(&got)
+		if err == nil && got.String == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s = %q (%v), want %q", query, got.String, err, want)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// waitUptime waits until the server has run for the minute the redo log rule
+// asks for.
+func waitUptime(ctx context.Context, t *testing.T, conn *sql.Conn) {
+	t.Helper()
+	var name string
+	var uptime int
+	if err := conn.QueryRowContext(ctx, `SHOW GLOBAL STATUS LIKE 'Uptime'`).Scan(&name, &uptime); err != nil {
+		t.Fatal(err)
+	}
+	if uptime < 61 {
+		time.Sleep(time.Duration(61-uptime) * time.Second)
+	}
+}
+
+// writes fills a table with 2^doublings rows of 200 bytes.
+func writes(ctx context.Context, t *testing.T, conn *sql.Conn, doublings int) {
+	t.Helper()
+	execAll(ctx, t, conn,
+		`CREATE TABLE app.rows_written (id INT AUTO_INCREMENT PRIMARY KEY, body VARCHAR(255) NOT NULL)`,
+		`INSERT INTO app.rows_written (body) VALUES (REPEAT('x', 200))`)
+	for range doublings {
+		execAll(ctx, t, conn, `INSERT INTO app.rows_written (body) SELECT body FROM app.rows_written`)
+	}
+}
+
+// churn opens rounds of concurrent sessions and closes them, so that the
+// server has to create threads again.
+func churn(ctx context.Context, t *testing.T, server mysqlServer, rounds, sessions int) {
+	t.Helper()
+	observer := server.root(ctx, t)
+	before := queryString(ctx, t, observer,
+		`SELECT COUNT(*) FROM performance_schema.threads WHERE TYPE = 'FOREGROUND' AND PROCESSLIST_USER = 'root'`)
+	for range rounds {
+		db, first, err := server.connect(ctx, t, "preferred")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Closed sessions are not kept, so that each round connects anew.
+		db.SetMaxIdleConns(0)
+		conns := []*sql.Conn{first}
+		for len(conns) < sessions {
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns = append(conns, conn)
+		}
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		_ = db.Close()
+		eventually(ctx, t, observer,
+			`SELECT COUNT(*) FROM performance_schema.threads WHERE TYPE = 'FOREGROUND' AND PROCESSLIST_USER = 'root'`, before)
+	}
+}
+
+// Each connection and redo log rule must fire on what a real server reports.
+func TestMySQLRulesFire(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--max-connections=20", "--table-open-cache=100",
+				"--table-open-cache-instances=1", "--innodb-redo-log-capacity=8388608")
+			conn := server.root(ctx, t)
+
+			churn(ctx, t, server, 8, 17)
+			for i := range 300 {
+				execAll(ctx, t, conn, fmt.Sprintf("CREATE TABLE app.t%d (id INT PRIMARY KEY)", i))
+			}
+			for range 3 {
+				for i := range 300 {
+					execAll(ctx, t, conn, fmt.Sprintf("DO (SELECT COUNT(*) FROM app.t%d)", i))
+				}
+			}
+			writes(ctx, t, conn, 17)
+			waitUptime(ctx, t, conn)
+
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "8GB", 4)
+			for knob, metric := range map[string]string{
+				"max_connections":          "status.Max_used_connections",
+				"thread_cache_size":        "status.Threads_created",
+				"table_open_cache":         "status.Table_open_cache_overflows",
+				"innodb_redo_log_capacity": "status.Innodb_os_log_written",
+			} {
+				r, ok := find(report, knob)
+				if !ok || !hasEvidence(r, metric) {
+					t.Errorf("%s: recommended %t with %s evidence: %+v", knob, ok, metric, r)
+				}
+			}
+			redo, _ := find(report, "innodb_redo_log_capacity")
+			if !hasEvidence(redo, "redo_checkpoint_age") {
+				t.Errorf("no checkpoint age from the status variables: %+v", redo.Evidence)
+			}
+		})
+	}
+}
+
+// A server that switched a feature off keeps it off.
+func TestMySQLZeroValueWithheld(t *testing.T) {
+	t.Parallel()
+	const knob = "thread_cache_size"
+	for _, image := range mysqlImages {
+		for _, zero := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/zero=%t", image, zero), func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+				defer cancel()
+				var args []string
+				if zero {
+					args = append(args, "--thread-cache-size=0")
+				}
+				server := startMySQL(ctx, t, image, args...)
+				value := queryString(ctx, t, server.root(ctx, t), `SELECT @@global.thread_cache_size`)
+				t.Logf("server: thread_cache_size = %s", value)
+				if (value == "0") != zero {
+					t.Fatalf("thread_cache_size = %s on the server", value)
+				}
+				churn(ctx, t, server, 6, 20)
+
+				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "8GB", 4)
+				_, recommended := find(report, knob)
+				withheld := false
+				for _, w := range report.Warnings {
+					if strings.HasPrefix(w, knob+": ") && strings.Contains(w, "withheld because the setting is currently 0") {
+						withheld = true
+					}
+				}
+				if recommended == zero || withheld != zero {
+					t.Fatalf("recommended = %t, withheld warning = %t: %q", recommended, withheld, report.Warnings)
+				}
+			})
+		}
+	}
+}
+
+// Temporary tables spill at tmp_table_size with the TempTable engine, and at
+// the smaller of two limits with the MEMORY engine.
+func TestMySQLTmpTables(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		for engine, heap := range map[string]string{"TempTable": "536870912", "MEMORY": "1048576"} {
+			t.Run(image+"/"+engine, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+				defer cancel()
+				server := startMySQL(ctx, t, image, "--internal-tmp-mem-storage-engine="+engine,
+					"--tmp-table-size=1048576", "--max-heap-table-size="+heap)
+				conn := server.root(ctx, t)
+				writes(ctx, t, conn, 14)
+				for range 120 {
+					execAll(ctx, t, conn,
+						`DO (SELECT COUNT(*) FROM (SELECT CONCAT(id, body) b FROM app.rows_written GROUP BY b) x)`)
+				}
+
+				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "8GB", 4)
+				tmp, ok := find(report, "tmp_table_size")
+				if !ok || tmp.Recommended != "2" || !hasEvidence(tmp, "status.Created_tmp_disk_tables") {
+					t.Errorf("tmp_table_size: %t %+v", ok, tmp)
+				}
+				if _, got := find(report, "max_heap_table_size"); got != (engine == "MEMORY") {
+					t.Errorf("max_heap_table_size recommended = %t with %s", got, engine)
+				}
+			})
+		}
+	}
+}
+
+// The recommended buffer pool size must be one the server keeps, both when set
+// and after a restart.
+func TestMySQLBufferPoolKept(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		// One server grows its pool, past what the 2x cap alone would allow 8.0
+		// to keep, and one shrinks it.
+		for _, c := range []struct{ start, ram string }{{"640M", "4GB"}, {"2048M", "2GB"}} {
+			t.Run(image+"/from "+c.start, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+				defer cancel()
+				server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size="+c.start)
+				if c.start == "640M" {
+					// A pool with many free pages is not raised: put 512 MB in it.
+					fill := server.root(ctx, t)
+					execAll(ctx, t, fill, `CREATE TABLE app.blobs (id INT AUTO_INCREMENT PRIMARY KEY, body LONGBLOB)`,
+						`INSERT INTO app.blobs (body) VALUES (REPEAT('x', 1048576))`)
+					for range 9 {
+						execAll(ctx, t, fill, `INSERT INTO app.blobs (body) SELECT body FROM app.blobs`)
+					}
+				}
+				// MySQL 8.4 picks the number of instances from the CPUs it sees.
+				code, out, err := server.container.Exec(ctx, []string{"nproc"})
+				if err != nil || code != 0 {
+					t.Fatalf("nproc: %d, %v", code, err)
+				}
+				var raw bytes.Buffer
+				if _, err := raw.ReadFrom(out); err != nil {
+					t.Fatal(err)
+				}
+				// The exec stream carries a binary header before the number.
+				digits := strings.FieldsFunc(raw.String(), func(r rune) bool { return r < '0' || r > '9' })
+				cpus, err := strconv.Atoi(digits[len(digits)-1])
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, c.ram, cpus)
+				pool, ok := find(report, "innodb_buffer_pool_size")
+				if !ok || pool.Unit != "MB" {
+					t.Fatalf("no buffer pool recommendation: %+v", report)
+				}
+				mb, err := strconv.ParseInt(pool.Recommended, 10, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := strconv.FormatInt(mb<<20, 10)
+
+				conn := server.root(ctx, t)
+				execAll(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = "+want)
+				// Resizing happens in the background.
+				time.Sleep(5 * time.Second)
+				if got := queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_size`); got != want {
+					t.Errorf("set %s, the server has %s", want, got)
+				}
+
+				restarted := startMySQL(ctx, t, image, "--innodb-buffer-pool-size="+want)
+				booted := restarted.root(ctx, t)
+				got := queryString(ctx, t, booted, `SELECT @@global.innodb_buffer_pool_size`)
+				t.Logf("%s with %d CPUs: recommended %d MB, started with %s bytes, %s instances", image, cpus, mb, got,
+					queryString(ctx, t, booted, `SELECT @@global.innodb_buffer_pool_instances`))
+				if got != want {
+					t.Errorf("started with %s, the server has %s", want, got)
+				}
+			})
+		}
+	}
+}
+
+// onNetwork joins the container to a network under a name.
+func onNetwork(nw *testcontainers.DockerNetwork, name string) testcontainers.ContainerCustomizer {
+	return network.WithNetwork([]string{name}, nw)
+}
+
+func newNetwork(ctx context.Context, t *testing.T) *testcontainers.DockerNetwork {
+	t.Helper()
+	nw, err := network.New(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testcontainers.CleanupNetwork(t, nw)
+	return nw
+}
+
+func TestMySQLReplica(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			nw := newNetwork(ctx, t)
+			node := func(name, id string) mysqlServer {
+				return startMySQLWith(ctx, t, image, onNetwork(nw, name), testcontainers.WithCmdArgs(
+					"--server-id="+id, "--gtid-mode=ON", "--enforce-gtid-consistency=ON"))
+			}
+			primary, replica := node("primary", "1"), node("replica", "2")
+			source, target := primary.root(ctx, t), replica.root(ctx, t)
+
+			replPassword, limited := rand.Text(), rand.Text()
+			execAll(ctx, t, source,
+				`CREATE USER 'repl'@'%' IDENTIFIED BY '`+replPassword+`'`,
+				`GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%'`)
+			// What the primary did so far, the replica's own setup did too.
+			executed := queryString(ctx, t, source, `SELECT @@global.gtid_executed`)
+			execAll(ctx, t, target,
+				`SET @@global.gtid_purged = '+`+executed+`'`,
+				`CHANGE REPLICATION SOURCE TO SOURCE_HOST='primary', SOURCE_USER='repl', SOURCE_PASSWORD='`+
+					replPassword+`', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1`,
+				`START REPLICA`,
+				`CREATE USER 'limited'@'%' IDENTIFIED BY '`+limited+`'`,
+				`GRANT REPLICATION CLIENT ON *.* TO 'limited'@'%'`)
+			eventually(ctx, t, target, `SELECT SERVICE_STATE FROM performance_schema.replication_connection_status`, "ON")
+			eventually(ctx, t, source, `SELECT COUNT(*) FROM performance_schema.threads
+WHERE PROCESSLIST_COMMAND = 'Binlog Dump GTID'`, "1")
+
+			out := inspect(ctx, t, primary.loopbackTarget(ctx, t), primary.password)
+			for _, want := range []string{"Role:            primary", "Replicas:        1"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("primary: inspect lacks %q", want)
+				}
+			}
+			on := replica.loopbackTarget(ctx, t)
+			if out := inspect(ctx, t, on, replica.password); !strings.Contains(out, "Role:            replica") {
+				t.Error("replica: inspect does not say replica")
+			}
+			if report := recommendFor(ctx, t, on, replica.password, "8GB", 4); !warned(report, "target is a replica") {
+				t.Error("replica: no replica warning")
+			}
+
+			t.Run("SHOW REPLICA STATUS", func(t *testing.T) {
+				target := on
+				target.User = "limited"
+				report := recommendFor(ctx, t, target, limited, "8GB", 4)
+				if !warned(report, "missing SELECT on performance_schema") || warned(report, "missing REPLICATION CLIENT") {
+					t.Errorf("unexpected privileges: %q", report.Warnings)
+				}
+				if !warned(report, "target is a replica") {
+					t.Error("no replica warning from the fallback")
+				}
+			})
+		})
+	}
+}
+
+// groupNode starts a server with group replication loaded but not running.
+func groupNode(ctx context.Context, t *testing.T, image, name, id, seeds string, opts ...testcontainers.ContainerCustomizer) mysqlServer {
+	t.Helper()
+	return startMySQLWith(ctx, t, image, append(opts, testcontainers.WithCmdArgs(
+		"--server-id="+id, "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--report-host="+name,
+		"--plugin-load-add=group_replication.so",
+		"--loose-group-replication-group-name=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		"--loose-group-replication-local-address="+name+":33061",
+		"--loose-group-replication-group-seeds="+seeds,
+		"--loose-group-replication-start-on-boot=OFF",
+		"--loose-group-replication-recovery-get-public-key=ON"))...)
+}
+
+const memberState = `SELECT MEMBER_STATE FROM performance_schema.replication_group_members
+WHERE MEMBER_ID = @@server_uuid`
+
+func bootstrapGroup(ctx context.Context, t *testing.T, conn *sql.Conn) {
+	t.Helper()
+	execAll(ctx, t, conn, `SET GLOBAL group_replication_bootstrap_group = ON`, `START GROUP_REPLICATION`,
+		`SET GLOBAL group_replication_bootstrap_group = OFF`)
+	eventually(ctx, t, conn, memberState, "ONLINE")
+}
+
+func assertGroupPrimary(ctx context.Context, t *testing.T, server mysqlServer) {
+	t.Helper()
+	target := server.loopbackTarget(ctx, t)
+	// Control: the group's channel is configured on the primary too.
+	channels := queryString(ctx, t, server.root(ctx, t),
+		`SELECT COUNT(*) FROM performance_schema.replication_connection_configuration`)
+	t.Logf("replication channels on the group primary: %s", channels)
+	if channels == "0" {
+		t.Fatal("the group primary has no replication channel, so this proves nothing")
+	}
+	if out := inspect(ctx, t, target, server.password); !strings.Contains(out, "Role:            primary") {
+		t.Error("the group primary is not reported as primary")
+	}
+	if report := recommendFor(ctx, t, target, server.password, "8GB", 4); warned(report, "target is a replica") {
+		t.Error("the group primary has a replica warning")
+	}
+}
+
+func TestMySQLGroupReplicationPrimary(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := groupNode(ctx, t, image, "127.0.0.1", "1", "127.0.0.1:33061")
+			bootstrapGroup(ctx, t, server.root(ctx, t))
+			assertGroupPrimary(ctx, t, server)
+		})
+	}
+}
+
+func TestMySQLGroupReplicationSecondary(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			nw := newNetwork(ctx, t)
+			const seeds = "node1:33061,node2:33061"
+			first := groupNode(ctx, t, image, "node1", "1", seeds, onNetwork(nw, "node1"))
+			second := groupNode(ctx, t, image, "node2", "2", seeds, onNetwork(nw, "node2"))
+			one, two := first.root(ctx, t), second.root(ctx, t)
+
+			password := rand.Text()
+			recovery := `CHANGE REPLICATION SOURCE TO SOURCE_USER='repl', SOURCE_PASSWORD='` + password +
+				`' FOR CHANNEL 'group_replication_recovery'`
+			execAll(ctx, t, one,
+				`CREATE USER 'repl'@'%' IDENTIFIED BY '`+password+`'`,
+				`GRANT REPLICATION SLAVE, BACKUP_ADMIN ON *.* TO 'repl'@'%'`,
+				recovery)
+			executed := queryString(ctx, t, one, `SELECT @@global.gtid_executed`)
+			bootstrapGroup(ctx, t, one)
+
+			// The second node's own setup must not count as extra transactions.
+			reset := `RESET MASTER`
+			if strings.HasSuffix(image, ":8.4") {
+				reset = `RESET BINARY LOGS AND GTIDS`
+			}
+			execAll(ctx, t, two, reset, `SET @@global.gtid_purged = '`+executed+`'`, recovery, `START GROUP_REPLICATION`)
+			eventually(ctx, t, two, memberState, "ONLINE")
+
+			assertGroupPrimary(ctx, t, first)
+			target := second.loopbackTarget(ctx, t)
+			if out := inspect(ctx, t, target, second.password); !strings.Contains(out, "Role:            replica") {
+				t.Error("the group secondary is not reported as a replica")
+			}
+			if report := recommendFor(ctx, t, target, second.password, "8GB", 4); !warned(report, "target is a replica") {
+				t.Error("the group secondary has no replica warning")
+			}
+		})
+	}
+}
+
+// 8.0.21 is older than SHOW REPLICA STATUS (8.0.22) and the redo log capacity
+// variable (8.0.30). It is published for amd64 only.
+func TestMySQLBefore8030(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	server := startMySQLWith(ctx, t, "mysql:8.0.21", testcontainers.WithImagePlatform("linux/amd64"),
+		testcontainers.WithCmdArgs("--innodb-log-file-size=8388608"))
+	conn := server.root(ctx, t)
+	limited := rand.Text()
+	execAll(ctx, t, conn,
+		`CREATE USER 'limited'@'%' IDENTIFIED BY '`+limited+`'`,
+		`GRANT REPLICATION CLIENT ON *.* TO 'limited'@'%'`,
+		// A configured channel is enough to be a replica; it is never started.
+		`CHANGE MASTER TO MASTER_HOST='source.invalid', MASTER_USER='repl'`)
+	writes(ctx, t, conn, 17)
+	waitUptime(ctx, t, conn)
+
+	target := server.loopbackTarget(ctx, t)
+	report := recommendFor(ctx, t, target, server.password, "8GB", 4)
+	if !strings.HasPrefix(report.Version, "8.0.21") {
+		t.Errorf("version = %q", report.Version)
+	}
+	if warned(report, "could not read") || warned(report, "redo_log_files") {
+		t.Errorf("warnings = %q", report.Warnings)
+	}
+	if r, ok := find(report, "innodb_log_file_size"); !ok || !r.RequiresRestart {
+		t.Errorf("innodb_log_file_size: %t %+v", ok, r)
+	}
+	if _, ok := find(report, "innodb_redo_log_capacity"); ok {
+		t.Error("innodb_redo_log_capacity does not exist on 8.0.21")
+	}
+
+	target.User = "limited"
+	report = recommendFor(ctx, t, target, limited, "8GB", 4)
+	if !warned(report, "missing SELECT on performance_schema") || warned(report, "missing REPLICATION CLIENT") {
+		t.Errorf("unexpected privileges: %q", report.Warnings)
+	}
+	if !warned(report, "target is a replica") {
+		t.Error("no replica warning from SHOW SLAVE STATUS")
+	}
+}
+
+func TestMySQLMariaDBRejected(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	password := rand.Text()
+	server, err := testcontainers.Run(ctx, "mariadb:11.4",
+		testcontainers.WithEnv(map[string]string{"MARIADB_ROOT_PASSWORD": password}),
+		testcontainers.WithExposedPorts("3306/tcp"),
+		testcontainers.WithWaitStrategyAndDeadline(3*time.Minute,
+			wait.ForLog("port: 3306  mariadb.org binary distribution").WithStartupTimeout(3*time.Minute)))
+	testcontainers.CleanupContainer(t, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := server.MappedPort(ctx, "3306/tcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := config.Target{Engine: "mysql", Host: "127.0.0.1", Port: int(port.Num()), User: "root", PasswordEnv: passwordEnv}
+
+	out, err := runCLI(ctx, t, target, password,
+		"recommend", "it", "--ram", "8GB", "--cpus", "4", "--storage", "ssd", "--format", "json")
+	if err == nil {
+		t.Fatalf("recommend succeeded on MariaDB: %s", out)
+	}
+	t.Logf("error: %v", err)
+	if !strings.Contains(err.Error(), "MariaDB") || !strings.Contains(err.Error(), "not supported") {
+		t.Errorf("error = %v", err)
+	}
+	if strings.Contains(out, `"recommendations"`) {
+		t.Errorf("output has recommendations: %s", out)
+	}
+}
+
+// A Unix socket can only be shared with a container that runs on this kernel.
+func TestMySQLUnixSocket(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("a socket in a mounted directory needs the Docker host to be the local kernel")
+	}
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			// Short, because socket paths are limited to about 100 bytes.
+			dir, err := os.MkdirTemp("", "sock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Registered first, so it runs after the server has stopped.
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			// The server runs as another user.
+			if err := os.Chmod(dir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			server := startMySQLWith(ctx, t, image, testcontainers.WithHostConfigModifier(
+				func(hc *container.HostConfig) { hc.Binds = append(hc.Binds, dir+":/var/run/mysqld") }))
+			target := config.Target{Engine: "mysql", Host: filepath.Join(dir, "mysqld.sock"), User: "root",
+				PasswordEnv: passwordEnv}
+			// Control: the driver reaches the server through the socket.
+			cfg := mysqldriver.NewConfig()
+			cfg.User, cfg.Passwd, cfg.Net, cfg.Addr = "root", server.password, "unix", target.Host
+			connector, err := mysqldriver.NewConnector(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := sql.OpenDB(connector)
+			defer func() { _ = db.Close() }()
+			if err := db.PingContext(ctx); err != nil {
+				t.Fatalf("socket: %v", err)
+			}
+			if out := inspect(ctx, t, target, server.password); !strings.Contains(out, "Connection:      ok") {
+				t.Error("inspect did not connect over the socket")
+			}
+			recommendFor(ctx, t, target, server.password, "8GB", 4)
+		})
+	}
+}

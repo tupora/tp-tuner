@@ -99,6 +99,19 @@ func TestSeriesOfSeveralServersAreNotAddedUp(t *testing.T) {
 	}
 }
 
+// The error repeats label values the server sent, which must not show the
+// credentials.
+func TestDifferingLabelsHideCredentials(t *testing.T) {
+	const token = "s3cret-bearer-value"
+	t.Setenv("PROM_TOKEN", token)
+	server := aggregatingServer(t, requiredSeries(labelSet("job", token), labelSet("job", "y")))
+	cfg := config.Prometheus{URL: server.URL, BearerTokenEnv: "PROM_TOKEN"}
+	_, err := newSource(t, cfg).Series(context.Background(), from, to)
+	if err == nil || !strings.Contains(err.Error(), "differ in job (***, y)") || strings.Contains(err.Error(), token) {
+		t.Errorf("err = %v", err)
+	}
+}
+
 func TestDifferingLabels(t *testing.T) {
 	var series []Series
 	for i := range 7 {

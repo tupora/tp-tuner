@@ -140,6 +140,35 @@ func TestSameMillisecondAndServerIdentity(t *testing.T) {
 	}
 }
 
+// The newest snapshot of each server from before the range comes apart from
+// those inside it.
+func TestSeriesBefore(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t)
+	db := engine.Identity{Endpoint: "db:5432"}
+	other := engine.Identity{Endpoint: "other:5432"}
+	for m, server := range []engine.Identity{db, other, db, db} {
+		snap := engine.Snapshot{
+			CollectedAt: t0.Add(time.Duration(m) * time.Minute),
+			Metrics:     map[string]float64{"c": float64(m)},
+			Server:      server,
+		}
+		if err := s.Save(ctx, "a", "postgres", snap, kinds); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(t, s, "b", 3)
+
+	series, err := s.Source("a").Series(ctx, t0.Add(3*time.Minute), time.Time{})
+	if err != nil || len(series.Samples) != 1 || len(series.Before) != 2 {
+		t.Fatalf("Series = %+v, %v", series, err)
+	}
+	if series.Before[0].Server != other || series.Before[0].Metrics["c"] != 1 ||
+		series.Before[1].Server != db || series.Before[1].Metrics["c"] != 2 || series.Samples[0].Metrics["c"] != 3 {
+		t.Errorf("series = %+v", series)
+	}
+}
+
 func TestReadWhileOpenTwice(t *testing.T) {
 	s, path := newStore(t)
 	other, err := Open(path)

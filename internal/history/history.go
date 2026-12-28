@@ -26,6 +26,10 @@ const gapFactor = 3
 // maxNamed is how many metric names a warning lists.
 const maxNamed = 5
 
+// minShare is the share of the best covered counter's time that another counter
+// must be seen for to stay in the view.
+const minShare = 0.9
+
 // ErrNeedTwoSamples is returned when there are too few samples for a delta.
 var ErrNeedTwoSamples = errors.New("at least two samples are needed")
 
@@ -38,7 +42,7 @@ type Sample struct {
 }
 
 // FilterServer keeps the samples of the connected server. It also says why the
-// others were left out, and how many of them there are.
+// others were left out, and how many of them there are in the requested range.
 func FilterServer(s Series, connected engine.Identity) (kept Series, excluded int, reasons []string) {
 	kept = Series{Kinds: s.Kinds}
 	seen := map[string]bool{}
@@ -50,6 +54,11 @@ func FilterServer(s Series, connected engine.Identity) (kept Series, excluded in
 		}
 		kept.Samples = append(kept.Samples, sample)
 	}
+	for _, sample := range s.Before {
+		if sample.Server.Mismatch(connected) == "" {
+			kept.Before = append(kept.Before, sample)
+		}
+	}
 	return kept, excluded, slices.Sorted(maps.Keys(seen))
 }
 
@@ -57,6 +66,20 @@ func FilterServer(s Series, connected engine.Identity) (kept Series, excluded in
 type Series struct {
 	Kinds   map[string]engine.MetricKind
 	Samples []Sample // ascending by At
+	// Before holds samples taken before the requested range, ascending by At.
+	// LeadIn may use the newest one.
+	Before []Sample
+}
+
+// LeadIn adds the newest sample taken before from when it is no further from
+// it than one usual sampling interval. A range would otherwise lose up to an
+// interval of continuous data at its start.
+func (s Series) LeadIn(from time.Time) Series {
+	if n := len(s.Before); n > 0 && len(s.Samples) > 1 && from.Sub(s.Before[n-1].At) <= medianInterval(s.Samples) {
+		s.Samples = append([]Sample{s.Before[n-1]}, s.Samples...)
+	}
+	s.Before = nil
+	return s
 }
 
 // Source reads the samples of one server between two points in time.
@@ -89,6 +112,15 @@ type Analysis struct {
 	Resets   int
 	Gaps     int
 	Warnings []string
+	// Coverage is the total length of the kept intervals each counter has a
+	// delta in.
+	Coverage map[string]time.Duration
+	// Partial names the counters View leaves out.
+	Partial []string
+	// MinCovered is the shortest coverage among the other counters, or Covered
+	// when there is no counter.
+	MinCovered time.Duration
+	Sampling   time.Duration // the usual (median) interval between samples
 }
 
 // Analyze computes the deltas of a series.
@@ -100,16 +132,17 @@ func Analyze(s Series) (Analysis, error) {
 	first, last := s.Samples[0], s.Samples[n-1]
 	a := Analysis{
 		Start: first.At, End: last.At, Uptime: last.Uptime,
-		Totals: map[string]float64{}, Rates: map[string]float64{},
+		Totals: map[string]float64{}, Rates: map[string]float64{}, Coverage: map[string]time.Duration{},
 	}
 
-	undeclared := map[string]bool{}
+	undeclared, counters := map[string]bool{}, map[string]bool{}
 	for _, sample := range s.Samples {
 		for name, value := range sample.Metrics {
 			switch s.Kinds[name] {
 			case engine.MetricGauge:
 				a.Totals[name] = value
 			case engine.MetricCounter:
+				counters[name] = true
 			default:
 				undeclared[name] = true
 			}
@@ -117,7 +150,7 @@ func Analyze(s Series) (Analysis, error) {
 	}
 
 	median := medianInterval(s.Samples)
-	seconds := map[string]float64{}
+	a.Sampling = median
 	for i := 1; i < n; i++ {
 		prev, cur := s.Samples[i-1], s.Samples[i]
 		length := cur.At.Sub(prev.At)
@@ -149,13 +182,13 @@ func Analyze(s Series) (Analysis, error) {
 				iv.Delta[name] = value - before
 				iv.Rate[name] = (value - before) / length.Seconds()
 				a.Totals[name] += value - before
-				seconds[name] += length.Seconds()
+				a.Coverage[name] += length
 			}
 		}
 		a.Intervals = append(a.Intervals, iv)
 	}
-	for name, covered := range seconds {
-		a.Rates[name] = a.Totals[name] / covered
+	for name, covered := range a.Coverage {
+		a.Rates[name] = a.Totals[name] / covered.Seconds()
 	}
 
 	if skipped := a.Restarts + a.Resets; skipped > 0 {
@@ -167,27 +200,66 @@ func Analyze(s Series) (Analysis, error) {
 		a.Warnings = append(a.Warnings, fmt.Sprintf(
 			"%d interval(s) are gaps longer than %d times the usual sampling interval", a.Gaps, gapFactor))
 	}
+	a.partial(slices.Sorted(maps.Keys(counters)))
 	if n := len(undeclared); n > 0 {
-		names := slices.Sorted(maps.Keys(undeclared))
-		if n > maxNamed {
-			names = append(names[:maxNamed], fmt.Sprintf("and %d more", n-maxNamed))
-		}
 		a.Warnings = append(a.Warnings, fmt.Sprintf("ignored %d metric(s) of unknown kind: %s",
-			n, strings.Join(names, ", ")))
+			n, capped(slices.Sorted(maps.Keys(undeclared)))))
 	}
 	return a, nil
 }
 
-// View returns the analysis as a snapshot the rules can read.
+// View returns the analysis as a snapshot the rules can read. It leaves out
+// the partial counters and claims no more than every other one covers.
 func (a Analysis) View() engine.Snapshot {
+	metrics := maps.Clone(a.Totals)
+	for _, name := range a.Partial {
+		delete(metrics, name)
+	}
 	return engine.Snapshot{
-		Metrics:     maps.Clone(a.Totals),
+		Metrics:     metrics,
 		Warnings:    slices.Clone(a.Warnings),
 		CollectedAt: a.End,
 		Uptime:      a.Uptime,
-		Window:      a.Covered,
-		Covered:     a.Covered,
+		Window:      a.MinCovered,
+		Covered:     a.MinCovered,
+		Sampling:    a.Sampling,
 	}
+}
+
+// partial finds the counters seen for too little of the time the best covered
+// one was, and the span that all the others cover at least. It warns about the
+// former: their deltas would pass for what happened in the whole span.
+func (a *Analysis) partial(counters []string) {
+	var best time.Duration
+	for _, name := range counters {
+		best = max(best, a.Coverage[name])
+	}
+	a.MinCovered = a.Covered
+	if len(counters) > 0 {
+		a.MinCovered = best
+	}
+	var named []string
+	for _, name := range counters {
+		covered := a.Coverage[name]
+		if float64(covered) >= minShare*float64(best) {
+			a.MinCovered = min(a.MinCovered, covered)
+			continue
+		}
+		a.Partial = append(a.Partial, name)
+		named = append(named, fmt.Sprintf("%s (%s)", name, covered.Round(time.Second)))
+	}
+	if n := len(a.Partial); n > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf("left out %d counter(s) seen for less than %.0f%% of the %s "+
+			"that the best covered one spans: %s", n, minShare*100, best.Round(time.Second), capped(named)))
+	}
+}
+
+// capped joins the names, listing no more than maxNamed of them.
+func capped(names []string) string {
+	if n := len(names); n > maxNamed {
+		names = append(names[:maxNamed:maxNamed], fmt.Sprintf("and %d more", n-maxNamed))
+	}
+	return strings.Join(names, ", ")
 }
 
 func medianInterval(samples []Sample) time.Duration {

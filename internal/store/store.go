@@ -279,18 +279,24 @@ type source struct {
 	target string
 }
 
+// Series returns the snapshots between from and to, inclusive, and as
+// history.Series.Before the newest one of each server collected before from.
 func (s source) Series(ctx context.Context, from, to time.Time) (history.Series, error) {
 	low, high := bounds(from, to)
 	rows, err := s.store.db.QueryContext(ctx, `SELECT s.id, s.collected_at, s.uptime_ms,
        s.server_id, s.endpoint, s.role, s.instance, m.name, m.kind, m.value
 FROM snapshots s LEFT JOIN metrics m ON m.snapshot_id = s.id
-WHERE s.target = ? AND s.collected_at BETWEEN ? AND ?
+WHERE s.target = ?1 AND (s.collected_at BETWEEN ?2 AND ?3 OR s.id IN (
+    SELECT id FROM (SELECT id, row_number() OVER (
+        PARTITION BY server_id, endpoint, role, instance ORDER BY collected_at DESC, id DESC) AS n
+    FROM snapshots WHERE target = ?1 AND collected_at < ?2) WHERE n = 1))
 ORDER BY s.collected_at, s.id`, s.target, low, high)
 	if err != nil {
 		return history.Series{}, fmt.Errorf("read snapshots: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	series := history.Series{Kinds: map[string]engine.MetricKind{}}
+	var sample history.Sample // the one being read
 	last := int64(0)
 	for rows.Next() {
 		var id, at, uptime int64
@@ -301,19 +307,24 @@ ORDER BY s.collected_at, s.id`, s.target, low, high)
 			&server.ID, &server.Endpoint, &server.Role, &server.Instance, &name, &kind, &value); err != nil {
 			return history.Series{}, fmt.Errorf("read snapshots: %w", err)
 		}
-		if len(series.Samples) == 0 || id != last {
+		if sample.Metrics == nil || id != last {
 			last = id
-			series.Samples = append(series.Samples, history.Sample{
+			sample = history.Sample{
 				At:      time.UnixMilli(at).UTC(),
 				Uptime:  time.Duration(uptime) * time.Millisecond,
 				Metrics: map[string]float64{},
 				Server:  server,
-			})
+			}
+			if at < low {
+				series.Before = append(series.Before, sample)
+			} else {
+				series.Samples = append(series.Samples, sample)
+			}
 		}
 		if !name.Valid {
 			continue
 		}
-		series.Samples[len(series.Samples)-1].Metrics[name.String] = value.Float64
+		sample.Metrics[name.String] = value.Float64
 		if kind.String != "" {
 			series.Kinds[name.String] = engine.MetricKind(kind.String)
 		}

@@ -100,7 +100,8 @@ func TestAnalyze(t *testing.T) {
 				at(3, 0, map[string]float64{"c": 180, "d": 560}),
 			},
 			totals: map[string]float64{"c": 180, "d": 60}, rates: map[string]float64{"c": 1, "d": 1},
-			covered: 3 * time.Minute,
+			covered:  3 * time.Minute,
+			warnings: []string{"left out 1 counter(s)", "d (1m0s)"},
 		},
 		{
 			name: "undeclared kind is left out",

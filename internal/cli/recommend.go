@@ -84,6 +84,20 @@ func newRecommendCmd() *cobra.Command {
 	return cmd
 }
 
+// maxAllowance limits how much of a sampling interval guardSpan adds.
+const maxAllowance = 15 * time.Minute
+
+// guardSpan is the span of history the guardrails judge. Samples a sampling
+// interval apart rarely add up to exactly the minimum window, so a span that
+// misses it by no more than that counts as the minimum. Reports still show the
+// span the data covers.
+func guardSpan(snap engine.Snapshot) time.Duration {
+	if snap.Covered < safety.MinWindow && snap.Covered+min(snap.Sampling, maxAllowance) >= safety.MinWindow {
+		return safety.MinWindow
+	}
+	return snap.Covered
+}
+
 // analyze runs adapter, host info, rules and safety guardrails for a target.
 func analyze(ctx context.Context, name string, t config.Target, o recommendOptions) (recommend.Report, error) {
 	var r recommend.Report
@@ -154,7 +168,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	// of the server or the window that was asked for.
 	uptime, window := snap.Uptime, snap.Window
 	if snap.Covered > 0 {
-		uptime, window = snap.Covered, 0
+		uptime, window = guardSpan(snap), 0
 	}
 	recs, guardWarnings := safety.Apply(recs, safety.Context{
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,

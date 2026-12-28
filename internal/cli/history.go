@@ -81,7 +81,8 @@ func openHistory(source, name string, t config.Target, window string) (*historyI
 // warnings of the source and the analysis.
 func (h *historyInput) read(ctx context.Context, connected engine.Identity) (engine.Snapshot, error) {
 	to := now()
-	series, err := h.source.Series(ctx, to.Add(-h.window), to)
+	from := to.Add(-h.window)
+	series, err := h.source.Series(ctx, from, to)
 	if err != nil {
 		return engine.Snapshot{}, err
 	}
@@ -100,7 +101,7 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity) (eng
 		}
 		series = kept
 	}
-	analysis, err := history.Analyze(series)
+	analysis, err := history.Analyze(series.LeadIn(from))
 	if errors.Is(err, history.ErrNeedTwoSamples) {
 		if left != "" {
 			err = fmt.Errorf("%w; %s", err, left)
@@ -110,12 +111,12 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity) (eng
 	if err != nil {
 		return engine.Snapshot{}, err
 	}
-	// Without a covered span the view would be taken for a live read.
-	if analysis.Covered <= 0 {
-		return engine.Snapshot{}, fmt.Errorf("no usable interval in the last %s: every one spans a server restart "+
-			"or a statistics reset; %s", h.text, h.hint)
-	}
 	snap := analysis.View()
+	// Without a covered span the view would be taken for a live read.
+	if snap.Covered <= 0 {
+		return engine.Snapshot{}, fmt.Errorf("no usable interval in the last %s: every one spans a server restart "+
+			"or a statistics reset, or lacks the counters; %s", h.text, h.hint)
+	}
 	if left != "" {
 		snap.Warnings = append(snap.Warnings, left)
 	}

@@ -31,9 +31,15 @@ type Adapter interface {
 	Apply(ctx context.Context, recs []recommend.Recommendation) error
 }
 
+// Replication roles reported in Topology.Role.
+const (
+	RolePrimary = "primary"
+	RoleReplica = "replica"
+)
+
 // Topology describes the role of the server in replication.
 type Topology struct {
-	Role     string // "primary" or "replica"
+	Role     string // RolePrimary or RoleReplica
 	Replicas int
 }
 

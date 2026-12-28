@@ -44,9 +44,9 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if err != nil {
 		return res, fmt.Errorf("read topology: %w", err)
 	}
-	res.Topology.Role = "primary"
+	res.Topology.Role = engine.RolePrimary
 	if standby, _ := topo["in_recovery"].(bool); standby {
-		res.Topology.Role = "replica"
+		res.Topology.Role = engine.RoleReplica
 	}
 	replicas, _ := number(topo["replicas"])
 	res.Topology.Replicas = int(replicas)

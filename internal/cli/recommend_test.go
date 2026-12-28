@@ -94,6 +94,35 @@ func TestRecommendManagedAndYoungServer(t *testing.T) {
 	}
 }
 
+func TestRecommendReplicaNotice(t *testing.T) {
+	const notice = "target is a replica: these recommendations apply to this server only, " +
+		"statistics reflect its own read workload, and the primary needs its own run"
+	for role, want := range map[string]int{engine.RoleReplica: 1, engine.RolePrimary: 0} {
+		t.Run(role, func(t *testing.T) {
+			a := fake.New()
+			a.Info.Topology.Role = role
+			useFake(t, a)
+			out, err := run(t, append([]string{"recommend", "prod", "--format", "json"}, hostArgs...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r recommend.Report
+			if err := json.Unmarshal([]byte(out), &r); err != nil {
+				t.Fatal(err)
+			}
+			got := 0
+			for _, w := range r.Warnings {
+				if w == notice {
+					got++
+				}
+			}
+			if got != want {
+				t.Errorf("replica notice appears %d times, want %d: %v", got, want, r.Warnings)
+			}
+		})
+	}
+}
+
 func TestRecommendErrors(t *testing.T) {
 	useFake(t, fake.New())
 	cases := map[string][]string{

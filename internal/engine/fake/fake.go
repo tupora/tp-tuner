@@ -28,7 +28,7 @@ func New() *Adapter {
 	return &Adapter{
 		Info: engine.InspectResult{
 			Version:  "16.4",
-			Topology: engine.Topology{Role: "primary", Replicas: 1},
+			Topology: engine.Topology{Role: engine.RolePrimary, Replicas: 1},
 			Uptime:   uptime,
 		},
 		Snapshot: engine.Snapshot{

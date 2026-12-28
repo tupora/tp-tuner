@@ -200,6 +200,8 @@ func TestMaxConnectionsOpenFilesLimit(t *testing.T) {
 	checkRules(t, []ruleCase{
 		{name: "limits the raise", knob: knob, want: "180", edit: settings("open_files_limit", "990")},
 		{name: "blocks the raise", knob: knob, edit: settings("open_files_limit", "961")},
+		// 90 connections, fewer than the current 151: never a reduction.
+		{name: "already past the limit", knob: knob, edit: settings("open_files_limit", "900")},
 	})
 	in := fixture(t)
 	set(&in, "open_files_limit", "990")

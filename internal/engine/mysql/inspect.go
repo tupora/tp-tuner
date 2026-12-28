@@ -15,6 +15,16 @@ import (
 // every member.
 var groupChannels = []string{"group_replication_applier", "group_replication_recovery"}
 
+// The grants Inspect can name as missing.
+const (
+	grantProcess    = "PROCESS"
+	grantPerfSchema = "SELECT on performance_schema"
+	grantSys        = "SELECT on sys"
+)
+
+// roleUnknown is reported for a group member whose role cannot be read.
+const roleUnknown = "unknown"
+
 const (
 	uptimeSQL = `SHOW GLOBAL STATUS LIKE 'Uptime'`
 
@@ -33,6 +43,9 @@ WHERE PROCESSLIST_COMMAND IN ('Binlog Dump', 'Binlog Dump GTID')`
 	digestsProbeSQL = `SELECT 1 AS ok FROM performance_schema.events_statements_summary_by_digest LIMIT 1`
 	waitsProbeSQL   = `SELECT 1 AS ok FROM performance_schema.events_waits_summary_global_by_event_name LIMIT 1`
 	sysProbeSQL     = `SELECT 1 AS ok FROM sys.x$memory_global_total LIMIT 1`
+	// The view above also reads performance_schema as the caller; this table
+	// needs the sys grant alone.
+	sysGrantProbeSQL = `SELECT 1 AS ok FROM sys.sys_config LIMIT 1`
 )
 
 // Inspect describes the server and names missing privileges.
@@ -56,7 +69,9 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	n, _ := number(up["Value"])
 	res.Uptime = seconds(n)
 
+	a.missingGrants = map[string]bool{}
 	missing := func(name, detail string) {
+		a.missingGrants[name] = true
 		res.MissingPrivileges = append(res.MissingPrivileges, engine.Privilege{Name: name, Detail: detail})
 	}
 	// probe reports whether every query can be run.
@@ -69,11 +84,18 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		return true
 	}
 
-	role, ok := a.role(ctx, v)
-	res.Topology.Role = role
-	if !ok {
+	repl := a.role(ctx, v)
+	res.Topology.Role = repl.role
+	if !repl.statusRead {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
+	}
+	// What stays unknown without SELECT on performance_schema.
+	var unknown []string
+	grouped := repl.groupChannel || vars["group_replication_group_name"] != ""
+	if grouped && !repl.membersRead && repl.role != engine.RoleReplica {
+		res.Topology.Role = roleUnknown
+		unknown = append(unknown, "the role of this group replication member, which may be a secondary")
 	}
 	// The threads table is empty without performance_schema, and Replicas has
 	// no value for unknown, so say so beside the zero.
@@ -82,10 +104,12 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if countErr == nil && perfSchema {
 		replicas, _ := number(row["replicas"])
 		res.Topology.Replicas = int(replicas)
+	} else if perfSchema {
+		unknown = append(unknown, "the replica count (not zero)")
 	}
 
 	if !probe(processProbeSQL) {
-		missing("PROCESS", "needed to read InnoDB metrics; GRANT PROCESS ON *.* TO the tuning user")
+		missing(grantProcess, "InnoDB metrics are not read without it; GRANT PROCESS ON *.* TO the tuning user")
 	}
 	if !perfSchema {
 		missing("performance_schema", "is OFF; set performance_schema=ON in my.cnf and restart "+
@@ -94,38 +118,42 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		a.performanceSchemaReported = true
 	} else {
 		if !probe(digestsProbeSQL, waitsProbeSQL) {
-			missing("SELECT on performance_schema", "needed to read statement and wait statistics; "+
-				"GRANT SELECT ON performance_schema.* TO the tuning user")
+			detail := "statement digests, wait summaries, redo log files and sys views are not read without it"
+			if len(unknown) > 0 {
+				detail += ", and these are unknown: " + strings.Join(unknown, "; ")
+				unknown = nil
+			}
+			missing(grantPerfSchema, detail+"; GRANT SELECT ON performance_schema.* TO the tuning user")
 		}
-		if !probe(sysProbeSQL) {
-			missing("SELECT on sys", "needed to read memory usage; GRANT SELECT ON sys.* TO the tuning user")
+		if !probe(sysProbeSQL) && !probe(sysGrantProbeSQL) {
+			missing(grantSys, "memory usage is not read without it; GRANT SELECT ON sys.* TO the tuning user")
 		}
 	}
-
-	if perfSchema && countErr != nil {
-		unknown := "the replica count is unknown rather than zero"
-		i := slices.IndexFunc(res.MissingPrivileges, func(p engine.Privilege) bool {
-			return p.Name == "SELECT on performance_schema"
-		})
-		if i >= 0 {
-			res.MissingPrivileges[i].Detail += "; " + unknown
-		} else {
-			missing("replica count", "could not be read, so "+unknown+"; "+
-				"GRANT SELECT ON performance_schema.* TO the tuning user")
-		}
+	if len(unknown) > 0 {
+		missing("replication details", "unknown: "+strings.Join(unknown, "; ")+
+			"; GRANT SELECT ON performance_schema.* TO the tuning user")
 	}
 
 	res.ManagedService = detectManaged(vars, a.host)
 	return res, ctx.Err()
 }
 
-// role reports whether the server is a primary or a replica. It returns false
-// when that could not be read.
+// replication is what could be learnt about the server's part in replication.
+type replication struct {
+	role         string
+	statusRead   bool // the replication channels could be read
+	groupChannel bool // a group replication channel was among them
+	membersRead  bool // the group's member table could be read
+}
+
+// role reports whether the server is a primary or a replica.
 //
 // A replication channel other than group replication's own makes a replica.
 // Group replication has its channels on the primary too, so a group member
-// takes the role the group gives it.
-func (a *Adapter) role(ctx context.Context, v serverVersion) (string, bool) {
+// takes the role the group gives it. That needs SELECT on performance_schema;
+// Inspect says when a member's role is unknown for lack of it.
+func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
+	out := replication{role: engine.RolePrimary}
 	rows, err := a.q.Query(ctx, replicationSQL)
 	if err != nil {
 		status := slaveStatusSQL
@@ -134,22 +162,26 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) (string, bool) {
 		}
 		rows, err = a.q.Query(ctx, status)
 		rows = slices.DeleteFunc(slices.Clone(rows), func(r map[string]any) bool {
-			return slices.Contains(groupChannels, text(r["Channel_Name"]))
+			group := slices.Contains(groupChannels, text(r["Channel_Name"]))
+			out.groupChannel = out.groupChannel || group
+			return group
 		})
 	}
 	if err != nil {
-		return engine.RolePrimary, false
+		return out
 	}
+	out.statusRead = true
 	if len(rows) > 0 {
-		return engine.RoleReplica, true
+		out.role = engine.RoleReplica
+		return out
 	}
-	// Empty when this server is not in a group, and unreadable without SELECT
-	// on performance_schema, which Inspect reports.
+	// Empty when this server is not in a group.
 	members, err := a.q.Query(ctx, memberRoleSQL)
+	out.membersRead = err == nil
 	if err == nil && len(members) > 0 && text(members[0]["role"]) == "SECONDARY" {
-		return engine.RoleReplica, true
+		out.role = engine.RoleReplica
 	}
-	return engine.RolePrimary, true
+	return out
 }
 
 // detectManaged recognizes managed services from their variables and host

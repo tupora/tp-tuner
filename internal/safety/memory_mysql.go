@@ -88,6 +88,33 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 		ratio = DefaultRAMRatio
 	}
 	budget := ratio * float64(c.Host.RAMBytes)
+	// Temporary table limits give way first, as work_mem does for PostgreSQL.
+	// Only the smaller of the two counts, so both are cut to the same value.
+	smaller := func(m map[string]float64) float64 { return min(m["tmp_table_size"], m["max_heap_table_size"]) }
+	if memoryEngine && total() > budget && smaller(proposed) > smaller(current) && proposed["max_connections"] > 0 {
+		limit := smaller(proposed) - (total()-budget)/proposed["max_connections"]
+		for _, name := range tempKnobs {
+			i := slices.IndexFunc(recs, func(r recommend.Recommendation) bool { return r.Knob == name })
+			if i < 0 || proposed[name] <= current[name] {
+				continue
+			}
+			unit := float64(1)
+			if b, ok := recommend.UnitBytes(recs[i].Unit); ok {
+				unit = float64(b)
+			}
+			fitted := math.Floor(limit/unit) * unit
+			switch {
+			case fitted <= current[name]:
+				proposed[name] = current[name]
+				warnings = append(warnings, fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", name, ratio))
+				recs = slices.Delete(recs, i, i+1)
+			case fitted < proposed[name]:
+				proposed[name] = fitted
+				recs[i].Recommended = recommend.FormatNumber(fitted / unit)
+				recs[i].Notes = append(recs[i].Notes, fmt.Sprintf("reduced to keep memory within %g of RAM", ratio))
+			}
+		}
+	}
 	for _, name := range mysqlScaled {
 		excess := total() - budget
 		if excess <= 0 {

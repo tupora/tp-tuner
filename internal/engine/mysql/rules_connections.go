@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,6 +80,15 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 	return build(in, p)
 }
 
+// changedSinceStart reports whether one of the settings was changed after the
+// counters began.
+func changedSinceStart(in rules.Input, names ...string) bool {
+	return slices.ContainsFunc(names, func(name string) bool {
+		_, ok := metric(in, changedMetric+name)
+		return ok
+	})
+}
+
 // threadCacheSize grows when many connections need a new thread.
 func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "thread_cache_size")
@@ -86,7 +96,7 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	created, _ := metric(in, "status.Threads_created")
 	connections, _ := metric(in, "status.Connections")
 	used, okUsed := metric(in, "status.Max_used_connections")
-	if !ok || !okLimit || !okUsed || connections < 100 || created/connections <= 0.1 || created <= used {
+	if changedSinceStart(in, "thread_cache_size") || !ok || !okLimit || !okUsed || connections < 100 || created/connections <= 0.1 || created <= used {
 		return nil
 	}
 	want := min(max(2*current, used), limit)
@@ -112,7 +122,7 @@ func tableOpenCache(in rules.Input) []recommend.Recommendation {
 	misses, _ := metric(in, "status.Table_open_cache_misses")
 	hits, _ := metric(in, "status.Table_open_cache_hits")
 	open, _ := metric(in, "status.Open_tables")
-	if !ok || overflows <= 0 || open < 0.9*current || misses <= 0.01*(hits+misses) {
+	if changedSinceStart(in, "table_open_cache") || !ok || overflows <= 0 || open < 0.9*current || misses <= 0.01*(hits+misses) {
 		return nil
 	}
 	want := 2 * current
@@ -161,6 +171,9 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	effective := tmp
+	if changedSinceStart(in, "tmp_table_size") || (memoryEngine && changedSinceStart(in, "max_heap_table_size")) {
+		return nil
+	}
 	ceiling := 256.0
 	if ram := float64(in.HostInfo.RAMBytes) / mib; ram > 0 {
 		ceiling = min(1024, math.Floor(ram/64))

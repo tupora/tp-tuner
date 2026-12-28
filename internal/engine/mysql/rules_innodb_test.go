@@ -238,6 +238,19 @@ func TestBufferPoolOnHugeHost(t *testing.T) {
 	}
 }
 
+// S1: 65% of 1536 MB has no size 8.0 keeps with 8 instances, but the pool is
+// larger than RAM.
+func TestBufferPoolLargerThanRAM(t *testing.T) {
+	in := fixture(t)
+	in.HostInfo.RAMBytes = 1536 << 20
+	set(&in, "innodb_buffer_pool_size", "2147483648")
+	set(&in, "innodb_buffer_pool_instances", "8")
+	got := run(t, in)["innodb_buffer_pool_size"]
+	if got.Recommended != "1024" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "smallest") {
+		t.Fatalf("record = %+v", got)
+	}
+}
+
 func TestRedoLogRule(t *testing.T) {
 	const capacity, fileSize = "innodb_redo_log_capacity", "innodb_log_file_size"
 	near := metrics(map[string]float64{

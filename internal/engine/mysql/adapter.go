@@ -94,6 +94,8 @@ type Adapter struct {
 	// performanceSchemaReported is set once Inspect has named
 	// performance_schema as missing.
 	performanceSchemaReported bool
+	// missingGrants are the grants Inspect has named as missing.
+	missingGrants map[string]bool
 }
 
 var _ engine.Adapter = (*Adapter)(nil)

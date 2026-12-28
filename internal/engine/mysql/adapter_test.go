@@ -6,8 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/tupora/tp-tuner/internal/hostinfo"
+	"github.com/tupora/tp-tuner/internal/knobs"
+	"github.com/tupora/tp-tuner/internal/rules"
+	"maps"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,11 +73,16 @@ func server(version string) *canned {
 		replicationSQL:       {},
 		memberRoleSQL:        {},
 		replicasSQL:          {{"replicas": int64(2)}},
-		instancesSourceSQL:   {{"source": "COMPILED"}},
-		processProbeSQL:      one,
-		digestsProbeSQL:      one,
-		waitsProbeSQL:        one,
-		sysProbeSQL:          one,
+		poolSourcesSQL: {
+			{"name": "innodb_buffer_pool_chunk_size", "source": "COMPILED"},
+			{"name": "innodb_buffer_pool_instances", "source": "COMPILED"},
+		},
+		variableAgesSQL:  {},
+		sysGrantProbeSQL: one,
+		processProbeSQL:  one,
+		digestsProbeSQL:  one,
+		waitsProbeSQL:    one,
+		sysProbeSQL:      one,
 	}
 	if parseVersion(version).atLeast(8, 0, 30) {
 		r[redoLogFilesSQL] = rows{{"files": int64(32), "bytes": "104857600"}}
@@ -198,6 +209,7 @@ func TestCurrentConfig(t *testing.T) {
 		"tmp_table_size":            {Value: "16777216", Unit: "B"},
 		"max_heap_table_size":       {Value: "16777216", Unit: "B"},
 		safety.MySQLInstancesSource: {Value: "COMPILED"},
+		safety.MySQLChunkSource:     {Value: "COMPILED"},
 	} {
 		if c.Settings[name] != want {
 			t.Errorf("%s = %+v, want %+v", name, c.Settings[name], want)
@@ -207,7 +219,7 @@ func TestCurrentConfig(t *testing.T) {
 
 func TestCurrentConfigWithoutInstancesSource(t *testing.T) {
 	q := server("8.0.36")
-	q.errs[instancesSourceSQL] = errors.New("command denied")
+	q.errs[poolSourcesSQL] = errors.New("command denied")
 	c, err := adapter(q).CurrentConfig(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -218,7 +230,7 @@ func TestCurrentConfigWithoutInstancesSource(t *testing.T) {
 }
 
 func TestCollectFlushStatusWindow(t *testing.T) {
-	for since, want := range map[string]time.Duration{"60": time.Minute, "259200": 0, "259199": 0} {
+	for since, want := range map[string]time.Duration{"60": time.Minute, "259200": 0, "259199": 0, "0": time.Second} {
 		q := server("8.4.3")
 		q.results[statusSQL] = append(q.results[statusSQL], variable("Uptime_since_flush_status", since))
 		snap, err := adapter(q).Collect(context.Background())
@@ -388,9 +400,10 @@ func TestInspectGroupReplication(t *testing.T) {
 	// replicationSQL leaves out the group's own channels, so a member with no
 	// other channel gets no rows from it.
 	cases := []struct {
-		name string
-		edit func(*canned)
-		want string
+		name    string
+		edit    func(*canned)
+		want    string
+		missing []string
 	}{
 		{name: "group primary", edit: member("PRIMARY"), want: "primary"},
 		{name: "group secondary", edit: member("SECONDARY"), want: "replica"},
@@ -400,9 +413,16 @@ func TestInspectGroupReplication(t *testing.T) {
 				q.results[replicationSQL] = rows{{"ok": int64(1)}}
 			}},
 		{name: "not a member", edit: func(*canned) {}, want: "primary"},
-		{name: "members unreadable", want: "primary",
+		{name: "members unreadable outside a group", want: "primary",
 			edit: func(q *canned) { q.errs[memberRoleSQL] = denied }},
-		{name: "status with group channels only", want: "primary",
+		// A secondary would look the same, so no role is claimed.
+		{name: "members unreadable in a group", want: "unknown", missing: []string{"replication details"},
+			edit: func(q *canned) {
+				q.results[variablesSQL] = append(q.results[variablesSQL],
+					variable("group_replication_group_name", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+				q.errs[memberRoleSQL] = denied
+			}},
+		{name: "status with group channels only", want: "unknown", missing: []string{"replication details"},
 			edit: func(q *canned) {
 				q.errs[replicationSQL] = denied
 				q.errs[memberRoleSQL] = denied
@@ -422,7 +442,7 @@ func TestInspectGroupReplication(t *testing.T) {
 			q := server("8.4.3")
 			c.edit(q)
 			got, err := adapter(q).Inspect(context.Background())
-			if err != nil || got.Topology.Role != c.want || len(got.MissingPrivileges) != 0 {
+			if err != nil || got.Topology.Role != c.want || !slices.Equal(privilegeNames(got), c.missing) {
 				t.Fatalf("Inspect = %+v, %v", got, err)
 			}
 		})
@@ -442,6 +462,7 @@ func TestInspectMissingPrivileges(t *testing.T) {
 	q := server("8.4.3")
 	q.errs[processProbeSQL] = denied
 	q.errs[waitsProbeSQL] = denied
+	q.errs[sysGrantProbeSQL] = denied
 	q.errs[sysProbeSQL] = denied
 	q.errs[replicasSQL] = denied
 	got, err := adapter(q).Inspect(context.Background())
@@ -649,5 +670,160 @@ func TestNumber(t *testing.T) {
 		if got, ok := number(v); ok {
 			t.Errorf("number(%v) = %v, want none", v, got)
 		}
+	}
+}
+
+// S3: a ratio since server start does not fall when the change is applied, so
+// applying and running again must not raise the value again.
+func TestRecommendApplyStops(t *testing.T) {
+	catalog, err := knobs.Load(Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for knob, engineName := range map[string]string{
+		"tmp_table_size": "TempTable", "max_heap_table_size": "MEMORY", "thread_cache_size": "TempTable",
+		"table_open_cache": "TempTable",
+	} {
+		t.Run(knob, func(t *testing.T) {
+			values := map[string]string{
+				"internal_tmp_mem_storage_engine": engineName, "performance_schema": "ON",
+				"max_connections": "151", "tmp_table_size": "16777216", "max_heap_table_size": "16777216",
+				"thread_cache_size": "8", "table_open_cache": "100",
+			}
+			// Make the heap limit the one that governs the MEMORY engine.
+			if knob == "max_heap_table_size" {
+				values["tmp_table_size"] = "1073741824"
+			}
+			q := server("8.4.3")
+			for name, v := range map[string]string{
+				"Created_tmp_tables": "1000", "Created_tmp_disk_tables": "900", "Connections": "10000",
+				"Threads_created": "9000", "Max_used_connections": "100", "Table_open_cache_overflows": "50",
+				"Table_open_cache_misses": "5000", "Table_open_cache_hits": "5000", "Open_tables": "100000",
+			} {
+				q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
+			}
+			applied := 0
+			for range 5 {
+				q.results[variablesSQL] = nil
+				for name, v := range values {
+					q.results[variablesSQL] = append(q.results[variablesSQL], variable(name, v))
+				}
+				a := adapter(q)
+				conf, err := a.CurrentConfig(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				snap, err := a.Collect(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, r := range rules.Run(Name, rules.Input{Version: "8.4.3", Snapshot: snap, Config: conf,
+					HostInfo: hostinfo.Info{RAMBytes: 64 << 30}, Catalog: catalog}) {
+					if r.Knob != knob {
+						continue
+					}
+					found = true
+					value, err := strconv.ParseInt(r.Recommended, 10, 64)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if r.Unit == "MB" {
+						value <<= 20
+					}
+					values[knob] = strconv.FormatInt(value, 10)
+				}
+				if !found {
+					break
+				}
+				applied++
+				// SET GLOBAL ten minutes ago, on a server up for three days.
+				q.results[variableAgesSQL] = rows{{"name": knob, "age": int64(600)}}
+			}
+			if applied != 1 {
+				t.Fatalf("applied %d times, value %s", applied, values[knob])
+			}
+		})
+	}
+}
+
+func TestCollectRecentChanges(t *testing.T) {
+	collect := func(edit func(*canned)) (string, engine.Snapshot) {
+		q := server("8.4.3")
+		edit(q)
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(snap.Warnings, "\n"), snap
+	}
+	aged := func(age int64) func(*canned) {
+		return func(q *canned) { q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": age}} }
+	}
+	if got, _ := collect(aged(7200)); !strings.Contains(got, "tmp_table_size: set 2h0m0s ago, after the statistics began") {
+		t.Errorf("warnings = %q", got)
+	}
+	// Loaded at startup from mysqld-auto.cnf, so set before the server started.
+	for _, age := range []int64{259300, 259199} {
+		if got, _ := collect(aged(age)); got != "" {
+			t.Errorf("age %d: warnings = %q", age, got)
+		}
+	}
+	if got, _ := collect(func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") }); got != "" {
+		t.Errorf("unreadable: warnings = %q", got)
+	}
+}
+
+// S8: after Inspect has named a grant, Collect does not report each source it
+// covers.
+func TestMissingGrantsReportedOnce(t *testing.T) {
+	denied := func(number uint16) error { return &mysqldriver.MySQLError{Number: number, Message: "denied"} }
+	failing := func(err map[string]error) *Adapter {
+		q := server("8.4.3")
+		for query, e := range err {
+			q.errs[query] = e
+		}
+		return adapter(q)
+	}
+	none := map[string]error{
+		processProbeSQL: denied(1227), innodbMetricsSQL: denied(1227),
+		digestsProbeSQL: denied(1142), digestsSQL: denied(1142), waitsSQL: denied(1142),
+		redoLogFilesSQL: denied(1142), sysSQL: denied(1356),
+		sysProbeSQL: denied(1356), sysGrantProbeSQL: denied(1142),
+	}
+	ctx := context.Background()
+	a := failing(none)
+	if _, err := a.Inspect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := a.Collect(ctx); err != nil || len(snap.Warnings) != 0 {
+		t.Errorf("after Inspect: %v, %v", snap.Warnings, err)
+	}
+	// Collect alone still warns about each source.
+	if snap, err := failing(none).Collect(ctx); err != nil || len(snap.Warnings) != 5 {
+		t.Errorf("alone: %v, %v", snap.Warnings, err)
+	}
+	// Any other failure still warns.
+	other := maps.Clone(none)
+	other[waitsSQL] = errors.New("timeout")
+	a = failing(other)
+	if _, err := a.Inspect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := a.Collect(ctx); err != nil || len(snap.Warnings) != 1 {
+		t.Errorf("other failure: %v, %v", snap.Warnings, err)
+	}
+}
+
+// S9: the sys view also needs performance_schema, which is not the sys grant.
+func TestInspectSysGrant(t *testing.T) {
+	denied := errors.New("denied")
+	q := server("8.4.3")
+	for _, query := range []string{digestsProbeSQL, sysProbeSQL} {
+		q.errs[query] = denied
+	}
+	res, err := adapter(q).Inspect(context.Background())
+	if err != nil || !slices.Equal(privilegeNames(res), []string{"SELECT on performance_schema"}) {
+		t.Fatalf("Inspect = %v, %v", privilegeNames(res), err)
 	}
 }

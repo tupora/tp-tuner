@@ -34,6 +34,15 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		Setting: func(name string) string { return in.Config.Settings[name].Value }}
 	// The server rounds the size up, so round down to one it keeps.
 	want := pool.Floor(target*mib) / mib
+	switch {
+	case current < target && pool.InstancesUnknown(target*mib):
+		// The guardrails fit it below 1 GB and say why.
+		want = target
+	case want < 128 && current > 0.8*ram:
+		// Nothing is kept below the target; the smallest kept size still
+		// shrinks a pool that is too large.
+		want = pool.Ceil(128*mib) / mib
+	}
 	if want < 128 {
 		return nil
 	}
@@ -59,7 +68,10 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		confidence: recommend.ConfidenceLow,
 		evidence:   []recommend.Evidence{ramFact(in)},
 	}
-	if want != target {
+	if want > target {
+		p.notes = []string{fmt.Sprintf("the server keeps no size up to %.0f MB; this is the smallest it keeps", target)}
+	}
+	if want < target {
 		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+
 			"innodb_buffer_pool_chunk_size times innodb_buffer_pool_instances", target)}
 	}

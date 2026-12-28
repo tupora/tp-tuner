@@ -8,14 +8,13 @@ import (
 	"slices"
 
 	"github.com/tupora/tp-tuner/internal/engine"
-	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 const (
 	variablesSQL = `SHOW GLOBAL VARIABLES`
 
-	instancesSourceSQL = `SELECT VARIABLE_SOURCE AS source FROM performance_schema.variables_info
-WHERE VARIABLE_NAME = 'innodb_buffer_pool_instances'`
+	poolSourcesSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_SOURCE AS source FROM performance_schema.variables_info
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances')`
 )
 
 // byteVariables are reported in bytes. MySQL does not say so itself.
@@ -67,9 +66,13 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 		c.Settings[name] = s
 	}
-	// Without it the buffer pool sizing assumes the default.
-	if row, err := a.one(ctx, instancesSourceSQL); err == nil && text(row["source"]) != "" {
-		c.Settings[safety.MySQLInstancesSource] = engine.Setting{Value: text(row["source"])}
+	// Without them the buffer pool sizing assumes the defaults.
+	if rows, err := a.q.Query(ctx, poolSourcesSQL); err == nil {
+		for _, r := range rows {
+			if source := text(r["source"]); source != "" {
+				c.Settings[text(r["name"])+".source"] = engine.Setting{Value: source}
+			}
+		}
 	}
 	return c, nil
 }

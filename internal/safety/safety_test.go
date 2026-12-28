@@ -3,6 +3,7 @@
 package safety
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -301,9 +302,13 @@ func TestMySQLMemoryBudgetTemporaryTables(t *testing.T) {
 	// 151 connections * 16 MB, the smaller of the two sizes.
 	fitted(t, contextWith("MEMORY"), pool(), "3328")
 
-	// Proposed sizes count: 151 * 32 MB.
+	// Proposed sizes count, and give way before the pool does: the increase to
+	// 32 MB is dropped and the pool fits as with 16 MB.
 	recs := append(pool(), rec("tmp_table_size", "16", "32", "MB"))
-	fitted(t, contextWith("MEMORY"), recs, "1024")
+	out, warnings := guardMemory(recs, contextWith("MEMORY"))
+	if len(out) != 1 || out[0].Recommended != "3328" || !contains(warnings, "tmp_table_size: increase dropped") {
+		t.Errorf("out = %+v, warnings = %v", out, warnings)
+	}
 
 	// A value that cannot be read is zero and does not stop the check.
 	for engine, name := range map[string]string{"TempTable": "temptable_max_ram", "MEMORY": "tmp_table_size"} {
@@ -381,5 +386,86 @@ func TestMySQLPoolSizeAfterCap(t *testing.T) {
 	}
 	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, "no size it keeps improves") {
 		t.Errorf("nothing valid: %+v %v", out, warnings)
+	}
+}
+
+// S2: with the MEMORY engine the temporary table increases are cut first.
+func TestMySQLMemoryBudgetScalesTemporaryTablesFirst(t *testing.T) {
+	contextWith := func(ramGB int64, pool string) Context {
+		c := mysqlContext(t)
+		c.Host.RAMBytes = ramGB << 30
+		c.Current["internal_tmp_mem_storage_engine"] = Setting{Value: "MEMORY"}
+		c.Current["innodb_buffer_pool_size"] = Setting{Value: pool, Unit: "B"}
+		c.Current["tmp_table_size"] = Setting{Value: "16777216", Unit: "B"}
+		c.Current["max_heap_table_size"] = Setting{Value: "16777216", Unit: "B"}
+		return c
+	}
+	both := func() []recommend.Recommendation {
+		return []recommend.Recommendation{
+			rec("tmp_table_size", "16", "32", "MB"), rec("max_heap_table_size", "16", "32", "MB")}
+	}
+	// 4096 MB pool + 151 * (1.875 + 16) MB = 6795 MB, already over 6144.
+	out, warnings := guardMemory(both(), contextWith(8, "4294967296"))
+	if len(out) != 0 || !contains(warnings, "tmp_table_size: increase dropped") ||
+		!contains(warnings, "max_heap_table_size: increase dropped") {
+		t.Fatalf("nothing left: %+v, %v", out, warnings)
+	}
+	// 2048 MB pool leaves 151 * 25.25 MB: both are cut to 25 MB.
+	out, warnings = guardMemory(both(), contextWith(8, "2147483648"))
+	if len(out) != 2 || out[0].Recommended != "25" || out[1].Recommended != "25" || len(warnings) != 0 {
+		t.Fatalf("cut: %+v, %v", out, warnings)
+	}
+	// They give way before the buffer pool does.
+	recs := append(both(), rec("innodb_buffer_pool_size", "2048", "3584", "MB"))
+	out, _ = guardMemory(recs, contextWith(8, "2147483648"))
+	if len(out) != 1 || out[0].Knob != "innodb_buffer_pool_size" || out[0].Recommended != "3328" {
+		t.Fatalf("order: %+v", out)
+	}
+}
+
+// S4: the running count of 1 is not what my.cnf configured.
+func TestMySQLPoolConfiguredInstancesBelow1GB(t *testing.T) {
+	contextWith := func(version, current string) Context {
+		c := mysqlContext(t)
+		c.Version = version
+		c.Current["innodb_buffer_pool_size"] = Setting{Value: current, Unit: "B"}
+		c.Current["innodb_buffer_pool_instances"] = Setting{Value: "1"}
+		c.Current[MySQLInstancesSource] = Setting{Value: "COMMAND_LINE"}
+		return c
+	}
+	for _, version := range []string{"8.0.46", "8.4.13"} {
+		out, _ := Apply([]recommend.Recommendation{rec("innodb_buffer_pool_size", "640", "2560", "MB")},
+			contextWith(version, "671088640"))
+		if len(out) != 1 || out[0].Recommended != "896" || !contains(out[0].Notes, "innodb_buffer_pool_instances") {
+			t.Errorf("%s limited: %+v", version, out)
+		}
+		out, warnings := Apply([]recommend.Recommendation{rec("innodb_buffer_pool_size", "896", "2560", "MB")},
+			contextWith(version, "939524096"))
+		if len(out) != 0 || !contains(warnings, "innodb_buffer_pool_instances") {
+			t.Errorf("%s blocked: %+v %v", version, out, warnings)
+		}
+	}
+}
+
+// S5: a chunk cut down at startup returns to 128 MB when the pool grows.
+func TestMySQLPoolTruncatedChunk(t *testing.T) {
+	const mib = 1 << 20
+	for _, c := range []struct {
+		instances, source string
+		chunk             int
+		want, floor, ceil float64
+	}{
+		// 96 MB chunks now, 128 MB at the next start: multiples of 384.
+		{instances: "1", chunk: 96, want: 192, floor: 0, ceil: 384},
+		{instances: "1", chunk: 96, want: 800, floor: 768, ceil: 3072},
+		// 16 * 96 MB now and 16 * 128 MB at the next start.
+		{instances: "16", source: "COMMAND_LINE", chunk: 96, want: 3072, floor: 0, ceil: 6144},
+	} {
+		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: c.source,
+			"innodb_buffer_pool_chunk_size": strconv.Itoa(c.chunk * mib), MySQLChunkSource: "COMPILED"}
+		pool := MySQLPool{Version: "8.0.46", Setting: func(n string) string { return settings[n] }}
+		if floor, ceil := pool.Floor(c.want*mib)/mib, pool.Ceil(c.want*mib)/mib; floor != c.floor || ceil != c.ceil {
+			t.Errorf("%+v: floor %v ceil %v", c, floor, ceil)
+		}
 	}
 }

@@ -4,8 +4,13 @@ package mysql
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -49,23 +54,39 @@ FROM performance_schema.events_waits_summary_global_by_event_name`
 FROM performance_schema.innodb_redo_log_files`
 )
 
+const (
+	// variableAgesSQL reads how long ago the settings whose rules rest on
+	// ratios since server start were set. The server computes the age, so time
+	// zones do not matter.
+	variableAgesSQL = `SELECT VARIABLE_NAME AS name, UNIX_TIMESTAMP(NOW()) - UNIX_TIMESTAMP(SET_TIME) AS age
+FROM performance_schema.variables_info
+WHERE SET_TIME IS NOT NULL
+  AND VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
+
+	// changedMetric prefixes the age of a setting changed since server start.
+	changedMetric = "variables_info.changed_"
+
+	startupSlack = 5 * time.Second
+)
+
 const performanceSchemaOff = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; " +
 	"set performance_schema=ON in my.cnf and restart to get them"
 
 type collector struct {
 	name       string
 	sql        string
-	since      [3]int // oldest version with the source
-	perfSchema bool   // needs performance_schema=ON
-	keyed      bool   // one row per metric, in the columns name and count
+	since      [3]int   // oldest version with the source
+	perfSchema bool     // needs performance_schema=ON
+	grants     []string // any of which explains a refusal
+	keyed      bool     // one row per metric, in the columns name and count
 }
 
 var collectors = []collector{
-	{name: "innodb_metrics", sql: innodbMetricsSQL, since: [3]int{8, 0, 0}, keyed: true},
-	{name: "statement_digests", sql: digestsSQL, since: [3]int{8, 0, 0}, perfSchema: true},
-	{name: "waits", sql: waitsSQL, since: [3]int{8, 0, 0}, perfSchema: true},
-	{name: "sys", sql: sysSQL, since: [3]int{8, 0, 0}, perfSchema: true},
-	{name: "redo_log_files", sql: redoLogFilesSQL, since: [3]int{8, 0, 30}, perfSchema: true},
+	{name: "innodb_metrics", sql: innodbMetricsSQL, since: [3]int{8, 0, 0}, keyed: true, grants: []string{grantProcess}},
+	{name: "statement_digests", sql: digestsSQL, since: [3]int{8, 0, 0}, perfSchema: true, grants: []string{grantPerfSchema}},
+	{name: "waits", sql: waitsSQL, since: [3]int{8, 0, 0}, perfSchema: true, grants: []string{grantPerfSchema}},
+	{name: "sys", sql: sysSQL, since: [3]int{8, 0, 0}, perfSchema: true, grants: []string{grantSys, grantPerfSchema}},
+	{name: "redo_log_files", sql: redoLogFilesSQL, since: [3]int{8, 0, 30}, perfSchema: true, grants: []string{grantPerfSchema}},
 }
 
 // Collect reads the statistics available on the server's version. Metrics are
@@ -91,9 +112,10 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 	}
 	snap.Uptime = seconds(snap.Metrics["status.Uptime"])
-	// FLUSH STATUS starts some counters again.
-	if since := seconds(snap.Metrics["status.Uptime_since_flush_status"]); since > 0 && since < snap.Uptime-time.Second {
-		snap.Window = since
+	// FLUSH STATUS starts some counters again. Zero means within this second,
+	// and the window stays above zero, which would mean the whole uptime.
+	if v, ok := snap.Metrics["status.Uptime_since_flush_status"]; ok && seconds(v) < snap.Uptime-time.Second {
+		snap.Window = max(seconds(v), time.Second)
 	}
 	snap.Collectors = append(snap.Collectors, "status")
 
@@ -112,24 +134,26 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 			continue
 		}
 		if err := a.collect(ctx, c, snap.Metrics); err != nil {
-			warn(c.name, err)
+			// Inspect has already named the grant and what it costs.
+			if !accessDenied(err) || !a.named(c.grants) {
+				warn(c.name, err)
+			}
 			continue
 		}
 		snap.Collectors = append(snap.Collectors, c.name)
 	}
-	if w := a.openFilesWarning(ctx, snap.Metrics["status.Max_used_connections"]); w != "" {
-		snap.Warnings = append(snap.Warnings, w)
+	if vars, err := a.variables(ctx); err == nil {
+		if w := openFilesWarning(vars, snap.Metrics["status.Max_used_connections"]); w != "" {
+			snap.Warnings = append(snap.Warnings, w)
+		}
+		a.recentChanges(ctx, vars, &snap)
 	}
 	return snap, ctx.Err()
 }
 
 // openFilesWarning reports a nearly reached connection limit that cannot be
 // raised, because there is then no recommendation to carry the note.
-func (a *Adapter) openFilesWarning(ctx context.Context, used float64) string {
-	vars, err := a.variables(ctx)
-	if err != nil {
-		return ""
-	}
+func openFilesWarning(vars map[string]string, used float64) string {
 	limit, okLimit := number(vars["max_connections"])
 	files, okFiles := number(vars["open_files_limit"])
 	if !okLimit || !okFiles || files <= 0 || used < nearlyFull*limit || limit < files-openFilesReserve {
@@ -137,6 +161,56 @@ func (a *Adapter) openFilesWarning(ctx context.Context, used float64) string {
 	}
 	return fmt.Sprintf("max_connections: no raise, open_files_limit %.0f allows at most %.0f connections; "+
 		"raise open_files_limit first", files, max(files-openFilesReserve, 0))
+}
+
+// named reports whether Inspect named one of the grants as missing.
+func (a *Adapter) named(grants []string) bool {
+	return slices.ContainsFunc(grants, func(g string) bool { return a.missingGrants[g] })
+}
+
+// accessDenied reports whether the server refused for lack of a privilege.
+func accessDenied(err error) bool {
+	var e *mysql.MySQLError
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Number {
+	// Database, table, column and global privileges, and an invoker's view
+	// over tables the user cannot read.
+	case 1044, 1142, 1143, 1227, 1356:
+		return true
+	}
+	return false
+}
+
+// recentChanges marks the settings that counters since server start mostly
+// measured at an earlier value, so that no rule raises them again on the same
+// evidence. Without SELECT on variables_info nothing is marked.
+func (a *Adapter) recentChanges(ctx context.Context, vars map[string]string, snap *engine.Snapshot) {
+	rows, err := a.q.Query(ctx, variableAgesSQL)
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		name := text(r["name"])
+		n, ok := number(r["age"])
+		age := seconds(n)
+		// Values set while starting up are as old as the server.
+		if !ok || age >= snap.Uptime-startupSlack {
+			continue
+		}
+		if name == "max_heap_table_size" && !strings.EqualFold(vars["internal_tmp_mem_storage_engine"], "MEMORY") {
+			continue
+		}
+		snap.Metrics[changedMetric+name] = n
+		what := name + " is"
+		if name == "tmp_table_size" || name == "max_heap_table_size" {
+			what = "the temporary table limits are"
+		}
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: set %s ago, after the statistics began, so they "+
+			"mostly describe the previous value; %s not reassessed until the server restarts",
+			name, age.Round(time.Second), what))
+	}
 }
 
 // collect reads one source into metrics.

@@ -17,9 +17,14 @@ import (
 // variables_info names it. It is missing when that could not be read.
 const MySQLInstancesSource = "innodb_buffer_pool_instances.source"
 
+// MySQLChunkSource is the same for innodb_buffer_pool_chunk_size.
+const MySQLChunkSource = "innodb_buffer_pool_chunk_size.source"
+
 const (
 	poolKnob  = "innodb_buffer_pool_size"
 	poolChunk = 128 << 20 // innodb_buffer_pool_chunk_size by default
+	// Below this size the server runs one instance, whatever was configured.
+	poolOneInstance = 1 << 30
 )
 
 // MySQLPool says which buffer pool sizes a server keeps. MySQL rounds
@@ -40,41 +45,75 @@ func (p MySQLPool) number(name string, fallback int64) int64 {
 	return fallback
 }
 
+func (p MySQLPool) configured(source string) bool {
+	v := p.Setting(source)
+	return v != "" && v != "COMPILED"
+}
+
+// restartChunk is the chunk size the server starts with. The running one can
+// have been cut down to fit a small pool, and the default returns once the
+// pool is large enough.
+func (p MySQLPool) restartChunk() int64 {
+	running := p.number("innodb_buffer_pool_chunk_size", poolChunk)
+	switch p.Setting(MySQLChunkSource) {
+	case "COMPILED":
+		return poolChunk
+	case "":
+		return max(running, poolChunk)
+	}
+	return running
+}
+
+// InstancesUnknown reports whether a pool of want bytes would start with a
+// number of instances that cannot be known: the count was configured, but the
+// running pool is so small that the server uses one instead.
+func (p MySQLPool) InstancesUnknown(want float64) bool {
+	running := p.number("innodb_buffer_pool_size", 0)
+	return want >= poolOneInstance && running > 0 && running < poolOneInstance &&
+		p.configured(MySQLInstancesSource) && p.number("innodb_buffer_pool_instances", 1) == 1
+}
+
 // restartInstances is how many instances the server starts with for a pool of
-// this many chunks.
-func (p MySQLPool) restartInstances(chunks, chunk int64) int64 {
+// this size, or zero when that is unknown.
+func (p MySQLPool) restartInstances(size, chunk int64) int64 {
 	current := p.number("innodb_buffer_pool_instances", 1)
-	if source := p.Setting(MySQLInstancesSource); source != "" && source != "COMPILED" {
+	if p.InstancesUnknown(float64(size)) {
+		return 0
+	}
+	if p.configured(MySQLInstancesSource) {
 		return current
 	}
 	switch {
-	case chunks*chunk < 1<<30:
+	case size < poolOneInstance:
 		return 1
 	case knobs.CompareVersion(p.Version, "8.4") < 0:
 		return 8
 	case p.CPUs <= 0:
 		return current
 	}
-	return max(min(chunks/2, int64(p.CPUs/4), 64), 1)
+	return max(min(size/chunk/2, int64(p.CPUs/4), 64), 1)
 }
 
-// fit searches from want, a chunk at a time, for a size the server keeps.
+// fit searches from want for a size the server keeps, both when it is set on
+// the running server and at the next start.
 func (p MySQLPool) fit(want float64, step int64) float64 {
-	chunk := p.number("innodb_buffer_pool_chunk_size", poolChunk)
-	current := p.number("innodb_buffer_pool_instances", 1)
-	chunks := int64(math.Floor(want / float64(chunk)))
+	// The running server rounds to a multiple of this.
+	unit := p.number("innodb_buffer_pool_chunk_size", poolChunk) * p.number("innodb_buffer_pool_instances", 1)
+	chunk := p.restartChunk()
+	k := int64(math.Floor(want / float64(unit)))
 	if step > 0 {
-		chunks = int64(math.Ceil(want / float64(chunk)))
+		k = int64(math.Ceil(want / float64(unit)))
 	}
-	// A valid size is never more than this many chunks away.
+	// A valid size is never more than this many steps away.
 	for range 64 * 64 {
-		if chunks <= 0 {
+		if k <= 0 {
 			break
 		}
-		if chunks%current == 0 && chunks%p.restartInstances(chunks, chunk) == 0 {
-			return float64(chunks * chunk)
+		size := k * unit
+		if n := p.restartInstances(size, chunk); n > 0 && size%(chunk*n) == 0 {
+			return float64(size)
 		}
-		chunks += step
+		k += step
 	}
 	return 0
 }
@@ -110,10 +149,21 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 	if want < current && fitted < current/2 {
 		fitted = pool.Ceil(current / 2)
 	}
+	var why string
+	if pool.InstancesUnknown(want) {
+		why = "innodb_buffer_pool_instances was configured and the running pool is below 1 GB, " +
+			"so the number a pool of 1 GB or more would start with is unknown"
+	}
 	if fitted <= 0 || (want > current && fitted <= current) || (want < current && fitted >= current) {
-		return slices.Delete(recs, i, i+1), []string{fmt.Sprintf(
-			"%s: change to %s dropped, the server would round it and no size it keeps improves on the current one",
-			poolKnob, recs[i].Recommended)}
+		reason := "the server would round it and no size it keeps improves on the current one"
+		if why != "" {
+			reason = why
+		}
+		warning := fmt.Sprintf("%s: change to %s dropped, %s", poolKnob, recs[i].Recommended, reason)
+		return slices.Delete(recs, i, i+1), []string{warning}
+	}
+	if why != "" {
+		recs[i].Notes = append(recs[i].Notes, "kept below 1 GB: "+why)
 	}
 	if fitted != want {
 		recs[i].Recommended = recommend.FormatNumber(fitted / float64(unit))

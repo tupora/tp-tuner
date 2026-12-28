@@ -160,13 +160,18 @@ func eventually(ctx context.Context, t *testing.T, conn *sql.Conn, query, want s
 // asks for.
 func waitUptime(ctx context.Context, t *testing.T, conn *sql.Conn) {
 	t.Helper()
+	waitUptimeAtLeast(ctx, t, conn, 61)
+}
+
+func waitUptimeAtLeast(ctx context.Context, t *testing.T, conn *sql.Conn, seconds int) {
+	t.Helper()
 	var name string
 	var uptime int
 	if err := conn.QueryRowContext(ctx, `SHOW GLOBAL STATUS LIKE 'Uptime'`).Scan(&name, &uptime); err != nil {
 		t.Fatal(err)
 	}
-	if uptime < 61 {
-		time.Sleep(time.Duration(61-uptime) * time.Second)
+	if uptime < seconds {
+		time.Sleep(time.Duration(seconds-uptime) * time.Second)
 	}
 }
 
@@ -236,7 +241,8 @@ func TestMySQLRulesFire(t *testing.T) {
 			writes(ctx, t, conn, 17)
 			waitUptime(ctx, t, conn)
 
-			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "8GB", 4)
+			target := server.loopbackTarget(ctx, t)
+			report := recommendFor(ctx, t, target, server.password, "8GB", 4)
 			for knob, metric := range map[string]string{
 				"max_connections":          "status.Max_used_connections",
 				"thread_cache_size":        "status.Threads_created",
@@ -251,6 +257,18 @@ func TestMySQLRulesFire(t *testing.T) {
 			redo, _ := find(report, "innodb_redo_log_capacity")
 			if !hasEvidence(redo, "redo_checkpoint_age") {
 				t.Errorf("no checkpoint age from the status variables: %+v", redo.Evidence)
+			}
+
+			// Applied while running, the old counters must not raise them again.
+			execAll(ctx, t, conn, `SET GLOBAL thread_cache_size = 16`, `SET GLOBAL table_open_cache = 200`)
+			for i := range 300 {
+				execAll(ctx, t, conn, fmt.Sprintf("DO (SELECT COUNT(*) FROM app.t%d)", i))
+			}
+			report = recommendFor(ctx, t, target, server.password, "8GB", 4)
+			for _, knob := range []string{"thread_cache_size", "table_open_cache"} {
+				if r, got := find(report, knob); got || !warned(report, knob+": set ") {
+					t.Errorf("%s after applying: %+v, warnings %q", knob, r, report.Warnings)
+				}
 			}
 		})
 	}
@@ -295,31 +313,55 @@ func TestMySQLZeroValueWithheld(t *testing.T) {
 }
 
 // Temporary tables spill at tmp_table_size with the TempTable engine, and at
-// the smaller of two limits with the MEMORY engine.
+// the smaller of two limits with the MEMORY engine. Once the change is applied
+// the counters still show the old value, so nothing more is raised.
 func TestMySQLTmpTables(t *testing.T) {
 	t.Parallel()
 	for _, image := range mysqlImages {
-		for engine, heap := range map[string]string{"TempTable": "536870912", "MEMORY": "1048576"} {
-			t.Run(image+"/"+engine, func(t *testing.T) {
+		for _, c := range []struct{ engine, tmp, heap, knob, other string }{
+			// Equal limits: a rule blind to the engine would raise both.
+			{"TempTable", "1048576", "1048576", "tmp_table_size", "max_heap_table_size"},
+			// The smaller limit governs.
+			{"MEMORY", "8388608", "1048576", "max_heap_table_size", "tmp_table_size"},
+		} {
+			t.Run(image+"/"+c.engine, func(t *testing.T) {
 				t.Parallel()
 				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 				defer cancel()
-				server := startMySQL(ctx, t, image, "--internal-tmp-mem-storage-engine="+engine,
-					"--tmp-table-size=1048576", "--max-heap-table-size="+heap)
+				server := startMySQL(ctx, t, image, "--internal-tmp-mem-storage-engine="+c.engine,
+					"--tmp-table-size="+c.tmp, "--max-heap-table-size="+c.heap)
 				conn := server.root(ctx, t)
 				writes(ctx, t, conn, 14)
-				for range 120 {
-					execAll(ctx, t, conn,
-						`DO (SELECT COUNT(*) FROM (SELECT CONCAT(id, body) b FROM app.rows_written GROUP BY b) x)`)
+				spill := func() {
+					for range 120 {
+						execAll(ctx, t, conn,
+							`DO (SELECT COUNT(*) FROM (SELECT CONCAT(id, body) b FROM app.rows_written GROUP BY b) x)`)
+					}
+				}
+				spill()
+
+				target := server.loopbackTarget(ctx, t)
+				report := recommendFor(ctx, t, target, server.password, "8GB", 4)
+				r, ok := find(report, c.knob)
+				if !ok || r.Recommended != "2" || !hasEvidence(r, "status.Created_tmp_disk_tables") {
+					t.Fatalf("%s: %t %+v", c.knob, ok, r)
+				}
+				if _, got := find(report, c.other); got {
+					t.Errorf("%s recommended with %s", c.other, c.engine)
 				}
 
-				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "8GB", 4)
-				tmp, ok := find(report, "tmp_table_size")
-				if !ok || tmp.Recommended != "2" || !hasEvidence(tmp, "status.Created_tmp_disk_tables") {
-					t.Errorf("tmp_table_size: %t %+v", ok, tmp)
+				// A value set while starting up is not told apart from the start.
+				waitUptimeAtLeast(ctx, t, conn, 15)
+				execAll(ctx, t, conn, "SET GLOBAL "+c.knob+" = 2097152")
+				spill()
+				report = recommendFor(ctx, t, target, server.password, "8GB", 4)
+				for _, knob := range []string{"tmp_table_size", "max_heap_table_size"} {
+					if r, got := find(report, knob); got {
+						t.Errorf("raised again after it was applied: %+v", r)
+					}
 				}
-				if _, got := find(report, "max_heap_table_size"); got != (engine == "MEMORY") {
-					t.Errorf("max_heap_table_size recommended = %t with %s", got, engine)
+				if !warned(report, c.knob+": set ") {
+					t.Errorf("no warning about the change: %q", report.Warnings)
 				}
 			})
 		}
@@ -393,6 +435,105 @@ func TestMySQLBufferPoolKept(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// fillPool puts 2^doublings MB of data in the buffer pool, so that the rule
+// does not take the data to fit already.
+func fillPool(ctx context.Context, t *testing.T, conn *sql.Conn, doublings int) {
+	t.Helper()
+	execAll(ctx, t, conn, `CREATE TABLE app.blobs (id INT AUTO_INCREMENT PRIMARY KEY, body LONGBLOB)`,
+		`INSERT INTO app.blobs (body) VALUES (REPEAT('x', 1048576))`)
+	for range doublings {
+		execAll(ctx, t, conn, `INSERT INTO app.blobs (body) SELECT body FROM app.blobs`)
+	}
+}
+
+// poolAfterStart is the buffer pool size a new server really gets, in MB.
+func poolAfterStart(ctx context.Context, t *testing.T, image string, mb int, args ...string) string {
+	t.Helper()
+	server := startMySQL(ctx, t, image, append(args, fmt.Sprintf("--innodb-buffer-pool-size=%dM", mb))...)
+	got := queryString(ctx, t, server.root(ctx, t), `SELECT CAST(@@global.innodb_buffer_pool_size / 1048576 AS UNSIGNED)`)
+	t.Logf("%s %v started with %d MB: %s MB", image, args, mb, got)
+	return got
+}
+
+// Below 1 GB the server runs one instance, whatever my.cnf says.
+func TestMySQLBufferPoolConfiguredInstances(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			const instances = "--innodb-buffer-pool-instances=8"
+			server := startMySQL(ctx, t, image, instances, "--innodb-buffer-pool-size=640M")
+			fillPool(ctx, t, server.root(ctx, t), 9)
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
+			pool, ok := find(report, "innodb_buffer_pool_size")
+			if !ok || pool.Recommended != "896" || !strings.Contains(strings.Join(pool.Notes, " "), "innodb_buffer_pool_instances") {
+				t.Fatalf("record = %+v", pool)
+			}
+			if got := poolAfterStart(ctx, t, image, 896, instances); got != "896" {
+				t.Errorf("896 MB became %s", got)
+			}
+			// Control: what the 2x cap alone would have set does not survive.
+			if got := poolAfterStart(ctx, t, image, 1280, instances); got != "2048" {
+				t.Errorf("1280 MB became %s", got)
+			}
+		})
+	}
+}
+
+// A pool below 128 MB cuts its chunk size down; the default returns when it
+// grows.
+func TestMySQLBufferPoolTruncatedChunk(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=96M")
+			conn := server.root(ctx, t)
+			if chunk := queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_chunk_size`); chunk != "100663296" {
+				t.Fatalf("chunk = %s", chunk)
+			}
+			fillPool(ctx, t, conn, 7)
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1536MB", 4)
+			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "innodb_buffer_pool_size: change to 192 dropped") {
+				t.Errorf("record = %+v, warnings %q", r, report.Warnings)
+			}
+			if got := poolAfterStart(ctx, t, image, 192); got != "256" {
+				t.Errorf("192 MB became %s", got)
+			}
+			if got := poolAfterStart(ctx, t, image, 384); got != "384" {
+				t.Errorf("384 MB became %s", got)
+			}
+		})
+	}
+}
+
+// The rules bound max_connections by what open_files_limit leaves.
+func TestMySQLOpenFilesLimit(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			server := startMySQLWith(ctx, t, image, testcontainers.WithCmdArgs("--max-connections=5000"),
+				testcontainers.WithHostConfigModifier(func(hc *container.HostConfig) {
+					hc.Ulimits = []*container.Ulimit{{Name: "nofile", Soft: 1500, Hard: 1500}}
+				}))
+			conn := server.root(ctx, t)
+			files := queryString(ctx, t, conn, `SELECT @@global.open_files_limit`)
+			max := queryString(ctx, t, conn, `SELECT @@global.max_connections`)
+			t.Logf("%s: open_files_limit %s, max_connections %s of 5000", image, files, max)
+			if files != "1500" || max != "690" {
+				t.Errorf("want 1500 and 1500 - 810 = 690")
+			}
+		})
 	}
 }
 
@@ -565,6 +706,23 @@ func TestMySQLGroupReplicationSecondary(t *testing.T) {
 			}
 			if report := recommendFor(ctx, t, target, second.password, "8GB", 4); !warned(report, "target is a replica") {
 				t.Error("the group secondary has no replica warning")
+			}
+
+			// Without SELECT on performance_schema the role cannot be read, and
+			// the secondary must not pass for a primary.
+			limited := rand.Text()
+			execAll(ctx, t, one,
+				`CREATE USER 'limited'@'%' IDENTIFIED BY '`+limited+`'`,
+				`GRANT REPLICATION CLIENT ON *.* TO 'limited'@'%'`)
+			eventually(ctx, t, two, `SELECT COUNT(*) FROM mysql.user WHERE User = 'limited'`, "1")
+			target.User = "limited"
+			out := inspect(ctx, t, target, limited)
+			if !strings.Contains(out, "Role:            unknown") || !strings.Contains(out, "GRANT SELECT ON performance_schema") {
+				t.Error("inspect does not say the role is unknown and which grant is needed")
+			}
+			report := recommendFor(ctx, t, target, limited, "8GB", 4)
+			if !warned(report, "role of this group replication member") || !warned(report, "GRANT SELECT ON performance_schema") {
+				t.Errorf("recommend: %q", report.Warnings)
 			}
 		})
 	}

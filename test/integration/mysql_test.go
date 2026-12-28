@@ -37,7 +37,7 @@ func testMySQLRecommend(t *testing.T, image string) {
 
 	// A small buffer pool, so that the workload fills it.
 	server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=32M")
-	password, unprivileged := rand.Text(), rand.Text()
+	password, unprivileged, sysOnly := rand.Text(), rand.Text(), rand.Text()
 	mysqlWorkload(ctx, t, server, []string{
 		// The least privileges the package documentation asks for.
 		`CREATE USER 'tuner'@'%' IDENTIFIED BY '` + password + `'`,
@@ -45,6 +45,8 @@ func testMySQLRecommend(t *testing.T, image string) {
 		`GRANT SELECT ON performance_schema.* TO 'tuner'@'%'`,
 		`GRANT SELECT ON sys.* TO 'tuner'@'%'`,
 		`CREATE USER 'nobody'@'%' IDENTIFIED BY '` + unprivileged + `'`,
+		`CREATE USER 'sysonly'@'%' IDENTIFIED BY '` + sysOnly + `'`,
+		`GRANT SELECT ON sys.* TO 'sysonly'@'%'`,
 	})
 
 	target := server.loopbackTarget(ctx, t)
@@ -85,6 +87,27 @@ func testMySQLRecommend(t *testing.T, image string) {
 			if !strings.Contains(warnings, want) {
 				t.Errorf("warnings lack %q", want)
 			}
+			if n := strings.Count(warnings, want); n > 1 {
+				t.Errorf("%q appears %d times", want, n)
+			}
+		}
+		// Each source a missing grant covers is named there and nowhere else.
+		if strings.Contains(warnings, "could not read") {
+			t.Error("a denied source is reported a second time")
+		}
+	})
+
+	t.Run("the sys grant is not asked for twice", func(t *testing.T) {
+		target.User = "sysonly"
+		out, err := runRecommend(ctx, t, target, sysOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warnings := strings.Join(decodeReport(t, out).Warnings, "\n")
+		t.Logf("warnings:\n%s", warnings)
+		if strings.Contains(warnings, "missing SELECT on sys:") || strings.Contains(warnings, "could not read") ||
+			!strings.Contains(warnings, "missing SELECT on performance_schema:") {
+			t.Error("unexpected warnings for a user with SELECT on sys")
 		}
 	})
 

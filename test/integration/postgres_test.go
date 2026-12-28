@@ -74,6 +74,7 @@ func testRecommend(t *testing.T, image string) {
 	}
 	checkLocalErrors(ctx, t, server, password)
 	checkNoInherit(ctx, t, image, server)
+	checkInheritThroughGroup(ctx, t, image, server)
 
 	// Statistics survive a clean restart, so their age is never the uptime.
 	if strings.Contains(out, "since server start") {
@@ -355,6 +356,56 @@ func checkNoInherit(ctx context.Context, t *testing.T, image string, server *pgx
 	if err := conn.QueryRow(ctx, "SHOW shared_preload_libraries").Scan(&libraries); err != nil {
 		t.Errorf("after %q: %v", fix, err)
 	}
+	if info, err = a.Inspect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range info.MissingPrivileges {
+		if strings.HasPrefix(p.Name, "pg_read_all_") {
+			t.Errorf("after %q: still missing %s", fix, p.Name)
+		}
+	}
+}
+
+// checkInheritThroughGroup follows the advice for a role that has INHERIT and
+// reaches pg_monitor through a NOINHERIT group role.
+func checkInheritThroughGroup(ctx context.Context, t *testing.T, image string, server *pgx.ConnConfig) {
+	t.Helper()
+	if image == "postgres:13" || image == "postgres:14" {
+		return // membership alone is enough there
+	}
+	secret := rand.Text()
+	for _, sql := range []string{
+		"CREATE ROLE monitorgroup NOINHERIT",
+		"GRANT pg_monitor TO monitorgroup",
+		"CREATE ROLE viagroup LOGIN INHERIT PASSWORD '" + secret + "'",
+		"GRANT monitorgroup TO viagroup",
+	} {
+		adminExec(ctx, t, server, sql)
+	}
+	a, err := engine.Open(ctx, "postgres", engine.Params{
+		Host: server.Host, Port: int(server.Port),
+		User: "viagroup", Database: "app", SSLMode: "disable", Password: secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := a.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
+	}
+	info, err := a.Inspect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fix string
+	for _, p := range info.MissingPrivileges {
+		if p.Name == "pg_read_all_settings" {
+			_, fix, _ = strings.Cut(p.Detail, "does not inherit this role; run ")
+		}
+	}
+	if fix == "" {
+		t.Fatalf("missing privileges = %+v", info.MissingPrivileges)
+	}
+	adminExec(ctx, t, server, strings.Replace(fix, "<tuning role>", "viagroup", 1))
 	if info, err = a.Inspect(ctx); err != nil {
 		t.Fatal(err)
 	}

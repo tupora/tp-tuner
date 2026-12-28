@@ -646,6 +646,24 @@ func TestCollectAfterCrashRecovery(t *testing.T) {
 	}
 }
 
+// On 15 a role that has INHERIT is blocked by the group it is a member
+// through, so changing its attribute would do nothing.
+func TestInspectRoleNotInheritedThroughGroup(t *testing.T) {
+	q := server(15)
+	q.results[rolesSQL] = rows{{
+		"pg_read_all_stats": false, "pg_read_all_stats_member": true,
+		"pg_read_all_settings": true, "pg_read_all_settings_member": true,
+		"inherits": true,
+	}}
+	got, err := adapter(q).Inspect(context.Background())
+	if err != nil || len(got.MissingPrivileges) != 1 {
+		t.Fatalf("Inspect = %+v, %v", got, err)
+	}
+	if d := got.MissingPrivileges[0].Detail; !strings.HasSuffix(d, "run GRANT pg_monitor TO <tuning role>") {
+		t.Errorf("detail = %q", d)
+	}
+}
+
 func TestInspectRoleNotInherited(t *testing.T) {
 	for major, fix := range map[int]string{
 		15: "ALTER ROLE <tuning role> INHERIT",

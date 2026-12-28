@@ -69,7 +69,7 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect to postgres: %w", err)
 	}
-	return &Adapter{q: pgxQuerier{conn}, host: p.Host, now: time.Now, close: conn.Close}, nil
+	return &Adapter{q: pgxQuerier{conn}, host: cfg.Host, now: time.Now, close: conn.Close}, nil
 }
 
 // connString builds a keyword/value connection string without the password.

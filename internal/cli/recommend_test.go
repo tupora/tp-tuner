@@ -135,3 +135,16 @@ func TestInspectNamesMissingPrivileges(t *testing.T) {
 		t.Fatalf("out = %s, err = %v", out, err)
 	}
 }
+
+func TestPGHOSTFallbackIsNotTreatedAsLocal(t *testing.T) {
+	useFake(t, fake.New())
+	path := os.Getenv(config.EnvPath)
+	err := config.Save(path, &config.Config{Targets: map[string]config.Target{"env": {Engine: "postgres"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PGHOST", "db.example.com")
+	if _, err := run(t, "recommend", "env"); err == nil || !strings.Contains(err.Error(), "--ram") {
+		t.Fatalf("err = %v, want it to name --ram", err)
+	}
+}

@@ -5,6 +5,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -74,8 +75,13 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	if err != nil {
 		return r, err
 	}
+	// An empty PostgreSQL host falls back to PGHOST, which may be remote.
+	address := t.Host
+	if address == "" && t.Engine == "postgres" {
+		address = os.Getenv("PGHOST")
+	}
 	// Resolved before connecting so that missing flags fail fast.
-	host, warnings, err := hostinfo.Resolve(hostinfo.Target{Engine: t.Engine, Host: t.Host}, o.host, hostinfo.Info{})
+	host, warnings, err := hostinfo.Resolve(hostinfo.Target{Engine: t.Engine, Host: address}, o.host, hostinfo.Info{})
 	if err != nil {
 		return r, err
 	}

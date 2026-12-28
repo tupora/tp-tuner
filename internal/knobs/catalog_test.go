@@ -76,3 +76,31 @@ func TestCompareVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateBoundsAndUnits(t *testing.T) {
+	bound := 1.0
+	knob := func(edit func(*Knob)) Knob {
+		k := Knob{Name: "a", MinVersion: "1", Reload: ReloadDynamic, Min: &bound, Max: &bound, Risk: "safe", ApplyMethod: "alter-system"}
+		edit(&k)
+		return k
+	}
+	for _, c := range []struct {
+		name string
+		edit func(*Knob)
+		want string // empty means valid
+	}{
+		{name: "numeric", edit: func(*Knob) {}},
+		{name: "no min", edit: func(k *Knob) { k.Min = nil }, want: "min and max are required"},
+		{name: "no max", edit: func(k *Knob) { k.Max = nil }, want: "min and max are required"},
+		{name: "boolean", edit: func(k *Knob) { k.Type, k.Min, k.Max = TypeBoolean, nil, nil }},
+		{name: "enum", edit: func(k *Knob) { k.Type, k.Min, k.Max = TypeEnum, nil, nil }},
+		{name: "unknown type", edit: func(k *Knob) { k.Type = "text" }, want: `unknown type "text"`},
+		{name: "known unit", edit: func(k *Knob) { k.Unit = "MB" }},
+		{name: "unknown unit", edit: func(k *Knob) { k.Unit = "mb" }, want: `unknown unit "mb"`},
+	} {
+		err := (&Catalog{Engine: "x", Knobs: []Knob{knob(c.edit)}}).Validate()
+		if (err == nil) != (c.want == "") || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: err = %v, want %q", c.name, err, c.want)
+		}
+	}
+}

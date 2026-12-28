@@ -18,6 +18,8 @@ const DefaultRAMRatio = 0.75
 // increases are scaled back:
 // shared_buffers + max_connections*work_mem +
 // autovacuum_max_workers*maintenance_work_mem.
+// When autovacuum_work_mem is set, the workers use it instead of
+// maintenance_work_mem.
 var budgetKnobs = []string{"work_mem", "maintenance_work_mem", "shared_buffers", "autovacuum_max_workers", "max_connections"}
 
 // guardMemory scales back increases until the memory budget fits.
@@ -47,10 +49,19 @@ func guardMemory(recs []recommend.Recommendation, c Context) ([]recommend.Recomm
 			proposed[r.Knob] = v
 		}
 	}
+	// -1, the default, leaves autovacuum on maintenance_work_mem.
+	autovacuumMem, ownAutovacuumMem := amount(c.Current["autovacuum_work_mem"].Value, c.Current["autovacuum_work_mem"].Unit)
+	ownAutovacuumMem = ownAutovacuumMem && autovacuumMem >= 0
+	workerMem := func() float64 {
+		if ownAutovacuumMem {
+			return autovacuumMem
+		}
+		return proposed["maintenance_work_mem"]
+	}
 	total := func() float64 {
 		return proposed["shared_buffers"] +
 			proposed["max_connections"]*proposed["work_mem"] +
-			proposed["autovacuum_max_workers"]*proposed["maintenance_work_mem"]
+			proposed["autovacuum_max_workers"]*workerMem()
 	}
 	// How many times one unit of a knob counts towards the total.
 	weight := func(name string) float64 {
@@ -58,9 +69,12 @@ func guardMemory(recs []recommend.Recommendation, c Context) ([]recommend.Recomm
 		case "work_mem":
 			return proposed["max_connections"]
 		case "maintenance_work_mem":
+			if ownAutovacuumMem {
+				return 0
+			}
 			return proposed["autovacuum_max_workers"]
 		case "autovacuum_max_workers":
-			return proposed["maintenance_work_mem"]
+			return workerMem()
 		case "max_connections":
 			return proposed["work_mem"]
 		}

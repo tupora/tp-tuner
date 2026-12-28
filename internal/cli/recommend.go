@@ -5,7 +5,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/engine/postgres"
 	"github.com/tupora/tp-tuner/internal/hostinfo"
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -76,10 +76,16 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	if err != nil {
 		return r, err
 	}
-	// An empty PostgreSQL host falls back to PGHOST, which may be remote.
+	// An empty PostgreSQL host falls back to PGHOST or a service file, which
+	// may name a remote server.
 	address := t.Host
-	if address == "" && t.Engine == "postgres" {
-		address = os.Getenv("PGHOST")
+	if t.Engine == postgres.Name {
+		address, err = postgres.TargetHost(engine.Params{
+			Host: t.Host, Port: t.Port, User: t.User, Database: t.Database, SSLMode: t.SSLMode,
+		})
+		if err != nil {
+			return r, err
+		}
 	}
 	// Resolved before connecting so that missing flags fail fast.
 	host, warnings, err := hostinfo.Resolve(hostinfo.Target{Engine: t.Engine, Host: address}, o.host, hostinfo.Info{})
@@ -126,6 +132,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
 		RAMRatio: t.RAMRatio, Uptime: snap.Uptime, Window: snap.Window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
+		SourceWindows: snap.Windows,
 	})
 
 	return recommend.Report{

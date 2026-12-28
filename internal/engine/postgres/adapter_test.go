@@ -5,9 +5,11 @@ package postgres
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -49,7 +52,7 @@ func server(major int) *canned {
 		uptimeSQL:  {{"uptime_seconds": float64(3 * 24 * 3600)}},
 		databaseSQL: {{
 			"blks_hit": 900.0, "blks_read": 100.0, "temp_files": 2.0, "temp_bytes": 2048.0,
-			"xact_commit": 10.0, "stats_age_seconds": 3600.0,
+			"xact_commit": 10.0, "stats_age_seconds": 3600.0, "current_age_seconds": 3600.0,
 		}},
 		statementsSchemaSQL: {{"schema": "public"}},
 		fmt.Sprintf(statementsSQLFormat, statementsView):   {{"statements": 5.0, "calls": 50.0}},
@@ -84,6 +87,7 @@ func TestCollectByVersion(t *testing.T) {
 		15: {"pg_stat_database", "pg_stat_statements", "pg_stat_bgwriter", "pg_stat_wal"},
 		16: {"pg_stat_database", "pg_stat_statements", "pg_stat_bgwriter", "pg_stat_wal", "pg_stat_io"},
 		17: {"pg_stat_database", "pg_stat_statements", "pg_stat_checkpointer", "pg_stat_wal", "pg_stat_io"},
+		18: {"pg_stat_database", "pg_stat_statements", "pg_stat_checkpointer", "pg_stat_wal", "pg_stat_io"},
 	}
 	for major, collectors := range want {
 		t.Run(fmt.Sprintf("pg%d", major), func(t *testing.T) {
@@ -340,5 +344,138 @@ func TestOpenServerWithoutTLS(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "hunter2") {
 		t.Errorf("error contains the password: %v", err)
+	}
+}
+
+// Each statistics view is reset on its own, so each reports its own window.
+func TestCollectSourceWindows(t *testing.T) {
+	for major, views := range map[int]map[string]string{
+		14: {"pg_stat_bgwriter": bgwriterSQL, "pg_stat_wal": walSQL},
+		17: {"pg_stat_checkpointer": checkpointerSQL, "pg_stat_wal": walSQL, "pg_stat_io": ioSQL},
+	} {
+		q := server(major)
+		want := map[string]time.Duration{"pg_stat_database": time.Hour}
+		age := 2 * time.Hour
+		for view, sql := range views {
+			if !strings.Contains(sql, "stats_reset") {
+				t.Errorf("%s: query does not read stats_reset", view)
+			}
+			q.results[sql][0]["stats_age_seconds"] = age.Seconds()
+			want[view] = age
+			age += time.Hour
+		}
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(snap.Windows, want) {
+			t.Errorf("pg%d: windows = %v, want %v", major, snap.Windows, want)
+		}
+		for view := range views {
+			if _, ok := snap.Metrics[view+".stats_age_seconds"]; ok {
+				t.Errorf("pg%d: %s window is reported as a metric", major, view)
+			}
+		}
+	}
+}
+
+// The database counters are summed over all databases, so their window is not
+// the current database's. Only the latter covers the whole snapshot.
+func TestCollectDatabaseWindows(t *testing.T) {
+	q := server(17)
+	q.results[databaseSQL][0]["stats_age_seconds"] = 0.0
+	q.results[databaseSQL][0]["current_age_seconds"] = (90 * time.Hour).Seconds()
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if age, ok := snap.Windows["pg_stat_database"]; !ok || age != 0 || snap.Window != 90*time.Hour {
+		t.Errorf("window = %v, database window = %v (%v)", snap.Window, age, ok)
+	}
+	if _, ok := snap.Metrics["pg_stat_database.current_age_seconds"]; ok {
+		t.Error("the current database window is reported as a metric")
+	}
+}
+
+// rejectingServer listens without TLS and fails every startup with the given
+// SQLSTATE, as a local server does for a wrong password or database.
+func rejectingServer(t *testing.T, code, message string) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	serve := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		head := make([]byte, 8)
+		if _, err := io.ReadFull(conn, head); err != nil {
+			return
+		}
+		if binary.BigEndian.Uint32(head[4:]) == 80877103 { // SSLRequest
+			_, _ = conn.Write([]byte("N"))
+			return
+		}
+		rest := int64(binary.BigEndian.Uint32(head)) - int64(len(head))
+		if _, err := io.CopyN(io.Discard, conn, rest); err != nil {
+			return
+		}
+		body := "SFATAL\x00C" + code + "\x00M" + message + "\x00\x00"
+		reply := binary.BigEndian.AppendUint32([]byte("E"), uint32(len(body)+4))
+		_, _ = conn.Write(append(reply, body...))
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn)
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// The TLS attempt of sslmode=prefer also fails on such a server, but it is not
+// why the connection failed.
+func TestOpenLeadsWithTheRealCause(t *testing.T) {
+	for code, message := range map[string]string{
+		"28P01": `password authentication failed for user "u"`,
+		"3D000": `database "nope" does not exist`,
+	} {
+		isolatePGEnv(t)
+		_, err := Open(context.Background(), engine.Params{
+			Host: "127.0.0.1", Port: rejectingServer(t, code, message), User: "u",
+		})
+		if err == nil {
+			t.Fatal("want error")
+		}
+		headline, _, _ := strings.Cut(err.Error(), "\n")
+		if !strings.Contains(headline, message) || strings.Contains(headline, "TLS") {
+			t.Errorf("headline = %q, want %q", headline, message)
+		}
+		if strings.Contains(err.Error(), "does not offer TLS") {
+			t.Errorf("err = %v, want no TLS hint", err)
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != code {
+			t.Errorf("PgError = %v", pgErr)
+		}
+	}
+}
+
+// A later address that cannot be reached says nothing about the server that
+// refused TLS.
+func TestOpenKeepsTLSHintWhenALaterHostIsUnreachable(t *testing.T) {
+	isolatePGEnv(t)
+	_, err := Open(context.Background(), engine.Params{
+		Host: "127.0.0.1,/nonexistent", Port: rejectingServer(t, "28P01", "unused"), User: "u", SSLMode: "require",
+	})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	headline, _, _ := strings.Cut(err.Error(), "\n")
+	if !strings.Contains(headline, "does not offer TLS") {
+		t.Errorf("headline = %q, want the TLS hint", headline)
 	}
 }

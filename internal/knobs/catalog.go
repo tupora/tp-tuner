@@ -28,6 +28,13 @@ const (
 	ReloadRestart = "restart"
 )
 
+// Type values mark a knob whose values are not numbers, so it has no bounds.
+// A knob without a type is numeric.
+const (
+	TypeBoolean = "boolean"
+	TypeEnum    = "enum"
+)
+
 // Knob describes one tunable setting over a range of server versions.
 type Knob struct {
 	Name        string                `yaml:"name"`
@@ -41,6 +48,7 @@ type Knob struct {
 	ApplyMethod recommend.ApplyMethod `yaml:"apply_method"`
 	Memory      bool                  `yaml:"memory"`
 	Durability  bool                  `yaml:"durability"`
+	Type        string                `yaml:"type"`
 }
 
 // Supports reports whether the knob exists in the given server version.
@@ -140,6 +148,18 @@ func (c *Catalog) Validate() error {
 		}
 		if k.Reload != ReloadDynamic && k.Reload != ReloadRestart {
 			fail("reload must be %s or %s", ReloadDynamic, ReloadRestart)
+		}
+		switch k.Type {
+		case "":
+			if k.Min == nil || k.Max == nil {
+				fail("min and max are required for a numeric knob; set type to %s or %s otherwise", TypeBoolean, TypeEnum)
+			}
+		case TypeBoolean, TypeEnum:
+		default:
+			fail("unknown type %q", k.Type)
+		}
+		if _, ok := recommend.UnitBytes(k.Unit); k.Unit != "" && !ok {
+			fail("unknown unit %q", k.Unit)
 		}
 		if k.Min != nil && k.Max != nil && *k.Min > *k.Max {
 			fail("min is above max")

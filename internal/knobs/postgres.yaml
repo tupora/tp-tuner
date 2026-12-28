@@ -20,6 +20,6 @@ knobs:
   - {name: max_parallel_workers, min_version: "13", reload: dynamic, min: 0, max: 1024, risk: safe, apply_method: alter-system}
   - {name: max_parallel_workers_per_gather, min_version: "13", reload: dynamic, min: 0, max: 64, risk: caution, apply_method: alter-system}
   - {name: max_parallel_maintenance_workers, min_version: "13", reload: dynamic, min: 0, max: 64, risk: safe, apply_method: alter-system}
-  - {name: fsync, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
-  - {name: synchronous_commit, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
-  - {name: full_page_writes, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
+  - {name: fsync, type: boolean, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
+  - {name: synchronous_commit, type: enum, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}
+  - {name: full_page_writes, type: boolean, min_version: "13", reload: dynamic, risk: dangerous, apply_method: alter-system, durability: true}

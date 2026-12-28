@@ -16,6 +16,6 @@ knobs:
   - {name: table_open_cache, min_version: "8.0", reload: dynamic, min: 1, max: 524288, risk: caution, apply_method: set-persist}
   - {name: tmp_table_size, min_version: "8.0", unit: MB, reload: dynamic, min: 1, max: 1024, risk: caution, apply_method: set-persist, memory: true}
   - {name: max_heap_table_size, min_version: "8.0", unit: MB, reload: dynamic, min: 1, max: 1024, risk: caution, apply_method: set-persist, memory: true}
-  - {name: innodb_flush_log_at_trx_commit, min_version: "8.0", reload: dynamic, risk: dangerous, apply_method: set-persist, durability: true}
-  - {name: sync_binlog, min_version: "8.0", reload: dynamic, risk: dangerous, apply_method: set-persist, durability: true}
-  - {name: innodb_doublewrite, min_version: "8.0", reload: restart, risk: dangerous, apply_method: my-cnf, durability: true}
+  - {name: innodb_flush_log_at_trx_commit, min_version: "8.0", type: enum, reload: dynamic, risk: dangerous, apply_method: set-persist, durability: true}
+  - {name: sync_binlog, min_version: "8.0", reload: dynamic, min: 0, max: 4294967295, risk: dangerous, apply_method: set-persist, durability: true}
+  - {name: innodb_doublewrite, min_version: "8.0", type: enum, reload: restart, risk: dangerous, apply_method: my-cnf, durability: true}

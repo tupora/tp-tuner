@@ -39,11 +39,16 @@ func parallel(knob, reason string, target func(cpus int, profile string, current
 			return nil
 		}
 		p := profile(in)
+		evidence := []recommend.Evidence{cpuFact(in)}
+		// The only one of these values that the profile changes.
+		if knob == "max_parallel_workers_per_gather" {
+			evidence = append(evidence, profileEvidence(in)...)
+		}
 		return build(in, proposal{
 			knob: knob, current: current, want: target(in.HostInfo.CPUs, p, current),
 			reason:     reason + " (profile: " + p + ")",
 			confidence: recommend.ConfidenceMedium,
-			evidence:   []recommend.Evidence{cpuFact(in)},
+			evidence:   evidence,
 		})
 	}
 }

@@ -70,6 +70,9 @@ type Evidence struct {
 	Metric string `json:"metric"`
 	Value  string `json:"value"`
 	Window string `json:"window"`
+	// Source is the statistics view a counter was read from, so that the
+	// guardrails can judge how long it has been counting. It is not reported.
+	Source string `json:"-"`
 }
 
 // Recommendation is a single proposed knob change. Current and Recommended

@@ -150,3 +150,38 @@ func TestRulesSkipUnsupportedVersions(t *testing.T) {
 		t.Fatalf("rules for 12 = %d", len(got))
 	}
 }
+
+// The catalog bounds must never turn a rule's increase into a decrease, or the
+// reverse.
+func TestClampNeverReversesTheChange(t *testing.T) {
+	tib := func(in *rules.Input) { in.HostInfo.RAMBytes = 1 << 40 }
+	checkRules(t, []ruleCase{
+		{name: "shared_buffers above the bound", knob: "shared_buffers",
+			edit: func(in *rules.Input) { tib(in); set(in, "shared_buffers", "16777216") }}, // 128 GB
+		{name: "shared_buffers at the bound", knob: "shared_buffers",
+			edit: func(in *rules.Input) { tib(in); set(in, "shared_buffers", "8388608") }}, // 64 GB
+		{name: "shared_buffers below the bound", knob: "shared_buffers", want: "65536",
+			edit: tib},
+		{name: "max_wal_size above the bound", knob: "max_wal_size",
+			edit: func(in *rules.Input) { set(in, "max_wal_size", "524288") }}, // 512 GB
+	})
+
+	in := fixture(t)
+	for _, c := range []struct {
+		name          string
+		current, want float64
+		recommended   string
+	}{
+		{name: "decrease clamped into an increase", current: 8, want: 4},
+		{name: "no change wanted, current out of bounds", current: 8, want: 8},
+		{name: "decrease clamped but still a decrease", current: 100, want: 4, recommended: "16"},
+	} {
+		var got string
+		for _, r := range build(in, proposal{knob: "shared_buffers", current: c.current, want: c.want}) {
+			got = r.Recommended
+		}
+		if got != c.recommended {
+			t.Errorf("%s: recommended %q, want %q", c.name, got, c.recommended)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -80,5 +81,14 @@ func TestTargetLookup(t *testing.T) {
 		if _, err := c.Target(name); err == nil {
 			t.Errorf("%s: want error", name)
 		}
+	}
+}
+
+// An empty variable would silently connect without a password.
+func TestResolveSecretEmptyEnv(t *testing.T) {
+	t.Setenv("TP_TEST_EMPTY", "")
+	_, err := Target{PasswordEnv: "TP_TEST_EMPTY"}.ResolveSecret()
+	if err == nil || !strings.Contains(err.Error(), "TP_TEST_EMPTY is empty") {
+		t.Fatalf("err = %v, want it to name the empty variable", err)
 	}
 }

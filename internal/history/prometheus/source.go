@@ -56,14 +56,10 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 		// Whole seconds, rounded up.
 		step = max(minStep, (to.Sub(from)/maxPoints + time.Second - 1).Truncate(time.Second))
 	}
+	// The grid ends at most a step before to and starts at or before from, so
+	// that it spans no less than the window.
 	end := to.Truncate(step)
-	start := from.Truncate(step)
-	if start.Before(from) {
-		start = start.Add(step)
-	}
-	if start.After(end) {
-		start = end
-	}
+	start := end.Add(-to.Sub(from)).Truncate(step)
 
 	out := history.Series{Kinds: map[string]engine.MetricKind{}}
 	samples := map[int64]history.Sample{}

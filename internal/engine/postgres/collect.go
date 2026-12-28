@@ -150,6 +150,9 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		return engine.Snapshot{}, fmt.Errorf("read uptime: %w", err)
 	}
 	snap.Uptime = seconds(up["uptime_seconds"])
+	if snap.Server, err = a.identity(ctx); err != nil {
+		return engine.Snapshot{}, err
+	}
 
 	var moments []float64 // of the cluster-wide views
 	var momentAge time.Duration

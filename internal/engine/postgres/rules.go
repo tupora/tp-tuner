@@ -122,13 +122,7 @@ func statsWindow(in rules.Input, source string) string {
 		}
 		return "since statistics reset " + age.Round(time.Second).String() + " ago"
 	}
-	if w := in.Snapshot.Window; w > 0 && w < in.Snapshot.Uptime {
-		return "since statistics reset " + w.Round(time.Second).String() + " ago"
-	}
-	if in.Snapshot.Uptime <= 0 {
-		return "since statistics reset"
-	}
-	return "since server start " + in.Snapshot.Uptime.Round(time.Second).String() + " ago"
+	return in.Snapshot.WindowLabel()
 }
 
 // counter is evidence from the metric "<view>.<column>".

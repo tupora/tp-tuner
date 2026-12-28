@@ -31,6 +31,8 @@ type Target struct {
 	PasswordEnv  string  `yaml:"password_env,omitempty"`
 	PasswordFile string  `yaml:"password_file,omitempty"`
 	RAMRatio     float64 `yaml:"ram_ratio,omitempty"`
+	// Prometheus is where "recommend --source prometheus" reads history.
+	Prometheus *Prometheus `yaml:"prometheus,omitempty"`
 }
 
 // Config is the content of the config file.
@@ -66,6 +68,11 @@ func Load(path string) (*Config, error) {
 		if t.RAMRatio < 0 || t.RAMRatio > 1 {
 			return nil, fmt.Errorf("target %q: ram_ratio must be between 0 and 1", name)
 		}
+		if t.Prometheus != nil {
+			if err := t.Prometheus.Validate(); err != nil {
+				return nil, fmt.Errorf("target %q: prometheus: %w", name, err)
+			}
+		}
 	}
 	return &c, nil
 }
@@ -97,33 +104,39 @@ func (c *Config) Target(name string) (Target, error) {
 // ResolveSecret reads the password from the environment variable or file the
 // target names. It returns an empty string when neither is set.
 func (t Target) ResolveSecret() (string, error) {
+	return readSecret("password", t.PasswordEnv, t.PasswordFile)
+}
+
+// readSecret reads a secret from the environment variable env or the file at
+// path. key is the config key prefix used in errors, for example "password".
+func readSecret(key, env, path string) (string, error) {
 	switch {
-	case t.PasswordEnv != "" && t.PasswordFile != "":
-		return "", errors.New("set only one of password_env and password_file")
-	case t.PasswordEnv != "":
-		v, ok := os.LookupEnv(t.PasswordEnv)
+	case env != "" && path != "":
+		return "", fmt.Errorf("set only one of %s_env and %s_file", key, key)
+	case env != "":
+		v, ok := os.LookupEnv(env)
 		if !ok {
-			return "", fmt.Errorf("environment variable %s is not set", t.PasswordEnv)
+			return "", fmt.Errorf("environment variable %s is not set", env)
 		}
 		if v == "" {
-			return "", fmt.Errorf("environment variable %s is empty", t.PasswordEnv)
+			return "", fmt.Errorf("environment variable %s is empty", env)
 		}
 		return v, nil
-	case t.PasswordFile != "":
-		path := t.PasswordFile
-		if rest, ok := strings.CutPrefix(path, "~/"); ok {
+	case path != "":
+		file := path
+		if rest, ok := strings.CutPrefix(file, "~/"); ok {
 			home, err := os.UserHomeDir()
 			if err != nil {
 				return "", err
 			}
-			path = filepath.Join(home, rest)
+			file = filepath.Join(home, rest)
 		}
-		b, err := os.ReadFile(path)
+		b, err := os.ReadFile(file)
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("password_file %s does not exist", t.PasswordFile)
+			return "", fmt.Errorf("%s_file %s does not exist", key, path)
 		}
 		if err != nil {
-			return "", fmt.Errorf("read password_file: %w", err)
+			return "", fmt.Errorf("read %s_file: %w", key, err)
 		}
 		return strings.TrimRight(string(b), "\r\n"), nil
 	}

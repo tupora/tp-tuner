@@ -38,9 +38,10 @@ func sharedBuffers(in rules.Input) []recommend.Recommendation {
 		confidence: recommend.ConfidenceLow,
 		evidence:   []recommend.Evidence{ramFact(in)},
 	}
-	hit, _ := metric(in, "pg_stat_database.blks_hit")
-	read, _ := metric(in, "pg_stat_database.blks_read")
-	if hit+read > 0 {
+	// With one of the two unknown the ratio would read as 0% or 100%.
+	hit, okHit := metric(in, "pg_stat_database.blks_hit")
+	read, okRead := metric(in, "pg_stat_database.blks_read")
+	if okHit && okRead && hit+read > 0 {
 		ratio := hit / (hit + read)
 		p.evidence = append(p.evidence, counterFrom(in, "pg_stat_database", "cache_hit_ratio", math.Round(ratio*10_000)/10_000))
 		p.confidence = recommend.ConfidenceMedium
@@ -73,9 +74,9 @@ func workMem(in rules.Input) []recommend.Recommendation {
 	current, ok := settingIn(in, "work_mem", "kB")
 	connections, okConn := setting(in, "max_connections")
 	files, _ := metric(in, "pg_stat_database.temp_files")
-	bytes, _ := metric(in, "pg_stat_database.temp_bytes")
+	bytes, okBytes := metric(in, "pg_stat_database.temp_bytes")
 	ram := float64(in.HostInfo.RAMBytes)
-	if !ok || !okConn || connections <= 0 || ram <= 0 || files <= 0 {
+	if !ok || !okConn || connections <= 0 || ram <= 0 || files <= 0 || !okBytes {
 		return nil
 	}
 	// Leave room for every connection to use it at once.

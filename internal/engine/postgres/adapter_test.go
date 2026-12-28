@@ -469,6 +469,30 @@ func TestOpenLeadsWithTheRealCause(t *testing.T) {
 	}
 }
 
+func TestInspectRoleNotInherited(t *testing.T) {
+	for major, fix := range map[int]string{
+		15: "ALTER ROLE <tuning role> INHERIT",
+		16: "GRANT pg_monitor TO <tuning role> WITH INHERIT TRUE",
+		18: "GRANT pg_monitor TO <tuning role> WITH INHERIT TRUE",
+	} {
+		q := server(major)
+		q.results[rolesSQL] = rows{{
+			"pg_read_all_stats": false, "pg_read_all_stats_member": true,
+			"pg_read_all_settings": false, "pg_read_all_settings_member": false,
+		}}
+		got, err := adapter(q).Inspect(context.Background())
+		if err != nil || len(got.MissingPrivileges) != 2 {
+			t.Fatalf("Inspect = %+v, %v", got, err)
+		}
+		if d := got.MissingPrivileges[0].Detail; !strings.Contains(d, "does not inherit") || !strings.Contains(d, fix) {
+			t.Errorf("pg%d: member detail = %q, want %q", major, d, fix)
+		}
+		if d := got.MissingPrivileges[1].Detail; !strings.Contains(d, "GRANT pg_monitor to the tuning role") || strings.Contains(d, "inherit") {
+			t.Errorf("pg%d: plain role detail = %q", major, d)
+		}
+	}
+}
+
 type rejection struct{ code, message string }
 
 // splitServer offers TLS and rejects the startup of TLS and plaintext

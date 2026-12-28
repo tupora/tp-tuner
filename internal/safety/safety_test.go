@@ -225,3 +225,38 @@ func TestSourceWindowUnknownStart(t *testing.T) {
 		t.Errorf("warnings = %q, want %q", warnings, want)
 	}
 }
+
+// Autovacuum workers use autovacuum_work_mem instead of maintenance_work_mem
+// when it is set.
+func TestMemoryBudgetAutovacuumWorkMem(t *testing.T) {
+	withAutovacuumMem := func(kB string) Context {
+		c := testContext(t)
+		c.Current["autovacuum_work_mem"] = Setting{Value: kB, Unit: "kB"}
+		return c
+	}
+	workMem := func() []recommend.Recommendation {
+		return []recommend.Recommendation{rec("work_mem", "4096", "65536", "kB")}
+	}
+	// 8 GB * 0.75 = 6144 MB. With 1 GB per autovacuum worker:
+	// (6144 - 128 - 3*1024) MB / 100 = 30146 kB.
+	out, _ := guardMemory(workMem(), withAutovacuumMem("1048576"))
+	if len(out) != 1 || out[0].Recommended != "30146" {
+		t.Errorf("set: out = %+v", out)
+	}
+	// -1 means maintenance_work_mem: (6144 - 128 - 3*64) MB / 100 = 59637 kB.
+	out, _ = guardMemory(workMem(), withAutovacuumMem("-1"))
+	if len(out) != 1 || out[0].Recommended != "59637" {
+		t.Errorf("unset: out = %+v", out)
+	}
+	// maintenance_work_mem then no longer adds up once per worker.
+	c := withAutovacuumMem("65536")
+	out, warnings := guardMemory([]recommend.Recommendation{rec("maintenance_work_mem", "64", "2047", "MB")}, c)
+	if len(out) != 1 || out[0].Recommended != "2047" || len(warnings) != 0 {
+		t.Errorf("maintenance_work_mem: out = %+v, warnings = %v", out, warnings)
+	}
+	// More workers cost autovacuum_work_mem each.
+	out, _ = guardMemory([]recommend.Recommendation{rec("autovacuum_max_workers", "3", "10", "")}, withAutovacuumMem("1048576"))
+	if len(out) != 1 || out[0].Recommended != "5" {
+		t.Errorf("workers: out = %+v", out)
+	}
+}

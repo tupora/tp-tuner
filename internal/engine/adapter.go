@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+// Package engine defines the contract every database engine implements.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/recommend"
+)
+
+// ErrNotImplemented is returned for operations an adapter does not support yet.
+var ErrNotImplemented = errors.New("not implemented")
+
+// Adapter is one connection to one database server.
+type Adapter interface {
+	// Inspect checks connectivity and describes the server.
+	Inspect(ctx context.Context) (InspectResult, error)
+	// Collect reads the metrics the rules use as evidence.
+	Collect(ctx context.Context) (Snapshot, error)
+	// CurrentConfig reads the current settings.
+	CurrentConfig(ctx context.Context) (Config, error)
+	// Apply puts recommendations into effect.
+	Apply(ctx context.Context, recs []recommend.Recommendation) error
+}
+
+// Replication roles reported in Topology.Role.
+const (
+	RolePrimary = "primary"
+	RoleReplica = "replica"
+)
+
+// Topology describes the role of the server in replication.
+type Topology struct {
+	Role     string // RolePrimary or RoleReplica
+	Replicas int
+}
+
+// Privilege names a privilege or extension the adapter is missing.
+type Privilege struct {
+	Name   string
+	Detail string
+}
+
+// InspectResult describes a server.
+type InspectResult struct {
+	Version           string
+	Topology          Topology
+	ManagedService    string // empty when self-managed
+	MissingPrivileges []Privilege
+	Uptime            time.Duration
+}
+
+// Snapshot is a set of metrics read at one point in time.
+type Snapshot struct {
+	Metrics     map[string]float64
+	Collectors  []string // collectors that ran successfully
+	Warnings    []string
+	CollectedAt time.Time
+	Uptime      time.Duration
+	// Window is the age of the cumulative statistics when they were reset
+	// after server start; zero means they cover the whole uptime.
+	Window time.Duration
+}
+
+// Setting is one server setting as reported by the engine.
+type Setting struct {
+	Value   string
+	Unit    string
+	Context string
+	Min     string
+	Max     string
+}
+
+// Config holds the current settings keyed by name.
+type Config struct {
+	Settings map[string]Setting
+}
+
+// Params are the connection parameters for an adapter.
+type Params struct {
+	Host     string
+	Port     int
+	User     string
+	Database string
+	SSLMode  string
+	Password string
+}
+
+// Factory opens an adapter.
+type Factory func(ctx context.Context, p Params) (Adapter, error)
+
+var (
+	mu        sync.RWMutex
+	factories = map[string]Factory{}
+)
+
+// Register adds the factory for an engine. It panics on a duplicate name.
+func Register(name string, f Factory) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, ok := factories[name]; ok {
+		panic("engine registered twice: " + name)
+	}
+	factories[name] = f
+}
+
+// Open opens an adapter for the named engine.
+func Open(ctx context.Context, name string, p Params) (Adapter, error) {
+	mu.RLock()
+	f, ok := factories[name]
+	known := slices.Sorted(maps.Keys(factories))
+	mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unsupported engine %q (supported: %s)", name, strings.Join(known, ", "))
+	}
+	return f(ctx, p)
+}

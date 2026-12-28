@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+)
+
+const (
+	topologySQL = `SELECT pg_is_in_recovery() AS in_recovery,
+       (SELECT count(*) FROM pg_stat_replication)::float8 AS replicas`
+
+	rolesSQL = `SELECT pg_has_role(current_user, 'pg_read_all_stats', 'member') AS pg_read_all_stats,
+       pg_has_role(current_user, 'pg_read_all_settings', 'member') AS pg_read_all_settings`
+
+	managedSQL = `SELECT name FROM pg_settings
+WHERE name LIKE 'rds.%' OR name LIKE 'cloudsql.%' OR name LIKE 'azure.%'
+ORDER BY name`
+
+	// %s is the schema-qualified, quoted view name.
+	statementsProbeFormat = `SELECT 1 AS ok FROM %s LIMIT 1`
+)
+
+// Inspect describes the server and names missing privileges.
+func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
+	var res engine.InspectResult
+	v, err := a.version(ctx)
+	if err != nil {
+		return res, err
+	}
+	res.Version = v.text
+
+	up, err := a.one(ctx, uptimeSQL)
+	if err != nil {
+		return res, fmt.Errorf("read uptime: %w", err)
+	}
+	res.Uptime = seconds(up["uptime_seconds"])
+
+	topo, err := a.one(ctx, topologySQL)
+	if err != nil {
+		return res, fmt.Errorf("read topology: %w", err)
+	}
+	res.Topology.Role = engine.RolePrimary
+	if standby, _ := topo["in_recovery"].(bool); standby {
+		res.Topology.Role = engine.RoleReplica
+	}
+	replicas, _ := number(topo["replicas"])
+	res.Topology.Replicas = int(replicas)
+
+	roles, err := a.one(ctx, rolesSQL)
+	if err != nil {
+		return res, fmt.Errorf("read role membership: %w", err)
+	}
+	for _, p := range []engine.Privilege{
+		{Name: "pg_read_all_stats", Detail: "needed to read other users' statistics; GRANT pg_monitor to the tuning role"},
+		{Name: "pg_read_all_settings", Detail: "needed to read restricted settings; GRANT pg_monitor to the tuning role"},
+	} {
+		if member, _ := roles[p.Name].(bool); !member {
+			res.MissingPrivileges = append(res.MissingPrivileges, p)
+		}
+	}
+
+	missingStatements := func(detail string) {
+		res.MissingPrivileges = append(res.MissingPrivileges, engine.Privilege{Name: "pg_stat_statements", Detail: detail})
+	}
+	view, err := a.statementsView(ctx)
+	switch {
+	case err != nil:
+		return res, fmt.Errorf("check pg_stat_statements: %w", err)
+	case view == "":
+		missingStatements("extension is not installed; add it to shared_preload_libraries and run CREATE EXTENSION pg_stat_statements")
+	default:
+		if _, err := a.q.Query(ctx, fmt.Sprintf(statementsProbeFormat, view)); err != nil {
+			missingStatements("extension is installed but cannot be read: " + firstLine(err))
+		}
+	}
+
+	rows, err := a.q.Query(ctx, managedSQL)
+	if err != nil {
+		return res, fmt.Errorf("detect managed service: %w", err)
+	}
+	names := make([]string, 0, len(rows))
+	for _, r := range rows {
+		names = append(names, text(r["name"]))
+	}
+	res.ManagedService = detectManaged(names, a.host)
+	return res, nil
+}
+
+// detectManaged recognizes managed services from their setting prefixes and
+// host names.
+func detectManaged(settings []string, host string) string {
+	for _, m := range []struct{ prefix, service string }{
+		{"rds.", "Amazon RDS/Aurora"},
+		{"cloudsql.", "Google Cloud SQL"},
+		{"azure.", "Azure Database for PostgreSQL"},
+	} {
+		for _, name := range settings {
+			if strings.HasPrefix(name, m.prefix) {
+				return m.service
+			}
+		}
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	for _, m := range []struct{ suffix, service string }{
+		{".rds.amazonaws.com", "Amazon RDS/Aurora"},
+		{".rds.amazonaws.com.cn", "Amazon RDS/Aurora"},
+		{".sql.goog", "Google Cloud SQL"},
+		{".database.azure.com", "Azure Database for PostgreSQL"},
+	} {
+		if strings.HasSuffix(host, m.suffix) {
+			return m.service
+		}
+	}
+	return ""
+}

@@ -1,0 +1,44 @@
+{
+  "target": "fake",
+  "engine": "fake",
+  "version": "16.4",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "recommendations": [
+    {
+      "knob": "shared_buffers",
+      "current": "16384",
+      "recommended": "32768",
+      "unit": "8kB",
+      "reason": "fake rule fake.a",
+      "evidence": [
+        {
+          "metric": "pg_stat_database.blks_read",
+          "value": "100000",
+          "window": "72h0m0s"
+        }
+      ],
+      "confidence": "medium",
+      "risk": "safe",
+      "requires_restart": false,
+      "apply_method": "alter-system"
+    },
+    {
+      "knob": "work_mem",
+      "current": "4096",
+      "recommended": "32768",
+      "unit": "kB",
+      "reason": "fake rule fake.b",
+      "evidence": [
+        {
+          "metric": "pg_stat_database.blks_read",
+          "value": "100000",
+          "window": "72h0m0s"
+        }
+      ],
+      "confidence": "medium",
+      "risk": "safe",
+      "requires_restart": false,
+      "apply_method": "alter-system"
+    }
+  ]
+}

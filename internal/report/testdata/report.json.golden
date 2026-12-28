@@ -1,0 +1,50 @@
+{
+  "target": "prod",
+  "engine": "postgres",
+  "version": "16.4",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "warnings": [
+    "uptime is under 24h"
+  ],
+  "recommendations": [
+    {
+      "knob": "shared_buffers",
+      "current": "128",
+      "recommended": "256",
+      "unit": "MB",
+      "reason": "cache hit ratio is low",
+      "evidence": [
+        {
+          "metric": "cache_hit_ratio",
+          "value": "0.9",
+          "window": "72h0m0s"
+        }
+      ],
+      "confidence": "high",
+      "risk": "caution",
+      "requires_restart": true,
+      "apply_method": "alter-system",
+      "notes": [
+        "capped at 2x"
+      ]
+    },
+    {
+      "knob": "random_page_cost",
+      "current": "4",
+      "recommended": "2",
+      "unit": "",
+      "reason": "ssd | storage",
+      "evidence": [
+        {
+          "metric": "host.storage",
+          "value": "ssd",
+          "window": "static"
+        }
+      ],
+      "confidence": "medium",
+      "risk": "safe",
+      "requires_restart": false,
+      "apply_method": "advice-only"
+    }
+  ]
+}

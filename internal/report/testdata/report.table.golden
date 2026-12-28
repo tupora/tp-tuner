@@ -1,0 +1,16 @@
+Target: prod (postgres 16.4)
+Generated: 2026-01-01T00:00:00Z
+
+Warnings:
+  - uptime is under 24h
+
+KNOB              CURRENT  RECOMMENDED  UNIT  CONFIDENCE  RISK     RESTART  APPLY
+shared_buffers    128      256          MB    high        caution  yes      alter-system
+random_page_cost  4        2            -     medium      safe     no       advice-only
+
+Details:
+shared_buffers: cache hit ratio is low
+  evidence: cache_hit_ratio = 0.9 (72h0m0s)
+  note: capped at 2x
+random_page_cost: ssd | storage
+  evidence: host.storage = ssd (static)

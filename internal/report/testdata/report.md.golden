@@ -1,0 +1,28 @@
+# tp-tuner report: prod
+
+- Engine: postgres 16.4
+- Generated: 2026-01-01T00:00:00Z
+
+## Warnings
+
+- uptime is under 24h
+
+## Recommendations
+
+| Knob | Current | Recommended | Unit | Confidence | Risk | Restart | Apply |
+|---|---|---|---|---|---|---|---|
+| shared_buffers | 128 | 256 | MB | high | caution | yes | alter-system |
+| random_page_cost | 4 | 2 |  | medium | safe | no | advice-only |
+
+### shared_buffers
+
+cache hit ratio is low
+
+- Evidence: cache_hit_ratio = 0.9 (72h0m0s)
+- Note: capped at 2x
+
+### random_page_cost
+
+ssd \| storage
+
+- Evidence: host.storage = ssd (static)

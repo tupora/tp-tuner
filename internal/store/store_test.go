@@ -129,6 +129,29 @@ func TestReadWhileOpenTwice(t *testing.T) {
 	}
 }
 
+// Processes may open a new store at the same moment, for example "recommend"
+// while "collect" is starting.
+func TestConcurrentOpenOfNewStore(t *testing.T) {
+	for range 50 {
+		path := filepath.Join(t.TempDir(), "snapshots.db")
+		errs := make(chan error, 4)
+		for range cap(errs) {
+			go func() {
+				s, err := Open(path)
+				if err == nil {
+					err = s.Close()
+				}
+				errs <- err
+			}()
+		}
+		for range cap(errs) {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func userVersion(t *testing.T, db *sql.DB) int {
 	t.Helper()
 	var v int

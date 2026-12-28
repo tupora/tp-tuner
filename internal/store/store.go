@@ -16,7 +16,7 @@ import (
 	"path/filepath"
 	"time"
 
-	_ "modernc.org/sqlite" // pure-Go SQLite driver
+	"modernc.org/sqlite" // pure-Go SQLite driver
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/history"
@@ -24,6 +24,9 @@ import (
 
 // EnvPath overrides the location of the snapshot database.
 const EnvPath = "TP_TUNER_STORE"
+
+// busyWait is how long to wait for another process to release the database.
+const busyWait = 5 * time.Second
 
 // migrations bring the schema from user_version i to i+1. Append only.
 var migrations = []string{
@@ -88,7 +91,7 @@ func open(path string, steps []string) (*Store, error) {
 	}
 	// WAL and the busy timeout let one process read while another writes.
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: url.Values{
-		"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "foreign_keys(1)"},
+		"_pragma": {fmt.Sprintf("busy_timeout(%d)", busyWait.Milliseconds()), "journal_mode(WAL)", "foreign_keys(1)"},
 		"_txlock": {"immediate"},
 	}.Encode()}
 	db, err := sql.Open("sqlite", dsn.String())
@@ -118,14 +121,27 @@ func create(path string) error {
 	return f.Close()
 }
 
-// migrate applies the missing steps, each in its own transaction.
+// migrate applies the missing steps, each in its own transaction. Switching a
+// new database to WAL fails at once, ignoring the busy timeout, while another
+// process does the same, so a busy database is retried here.
 func migrate(db *sql.DB, steps []string) error {
+	deadline := time.Now().Add(busyWait)
 	for {
 		done, err := migrateOne(db, steps)
-		if err != nil || done {
+		switch {
+		case busy(err) && time.Now().Before(deadline):
+			time.Sleep(10 * time.Millisecond)
+		case err != nil || done:
 			return err
 		}
 	}
+}
+
+// busy reports whether err is SQLITE_BUSY or one of its extended codes.
+func busy(err error) bool {
+	const sqliteBusy = 5
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqliteBusy
 }
 
 func migrateOne(db *sql.DB, steps []string) (done bool, err error) {

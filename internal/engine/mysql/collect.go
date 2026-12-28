@@ -67,6 +67,9 @@ WHERE SET_TIME IS NOT NULL
 	changedMetric = "variables_info.changed_"
 
 	startupSlack = 5 * time.Second
+
+	// tmpLimitDefault is what tmp_table_size and max_heap_table_size start as.
+	tmpLimitDefault = "16777216"
 )
 
 const performanceSchemaOff = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; " +
@@ -202,14 +205,25 @@ func (a *Adapter) recentChanges(ctx context.Context, vars map[string]string, sna
 		if name == "max_heap_table_size" && !strings.EqualFold(vars["internal_tmp_mem_storage_engine"], "MEMORY") {
 			continue
 		}
+		tmpLimit := name == "tmp_table_size" || name == "max_heap_table_size"
+		// SET SESSION moves SET_TIME too, and any application may run it. A
+		// global value still at its default was not changed by it.
+		if tmpLimit && vars[name] == tmpLimitDefault {
+			continue
+		}
 		snap.Metrics[changedMetric+name] = n
 		what := name + " is"
-		if name == "tmp_table_size" || name == "max_heap_table_size" {
+		if tmpLimit {
 			what = "the temporary table limits are"
 		}
-		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: set %s ago, after the statistics began, so they "+
-			"mostly describe the previous value; %s not reassessed until the server restarts",
-			name, age.Round(time.Second), what))
+		since := ""
+		if tmpLimit {
+			// The server records GLOBAL and SESSION changes alike.
+			since = " (GLOBAL or SESSION)"
+		}
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: set%s %s ago, after the statistics began, so they "+
+			"may mostly describe a previous value; %s not reassessed until the server restarts",
+			name, since, age.Round(time.Second), what))
 	}
 }
 

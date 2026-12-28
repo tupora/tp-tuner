@@ -49,6 +49,10 @@ func testMySQLRecommend(t *testing.T, image string) {
 		`GRANT SELECT ON sys.* TO 'sysonly'@'%'`,
 	})
 
+	// The workload's SET SESSION must not silence the temporary table rule, so
+	// run late enough that it does not count as part of the startup.
+	waitUptimeAtLeast(ctx, t, server.root(ctx, t), 15)
+
 	target := server.loopbackTarget(ctx, t)
 	target.User, target.SSLMode = "tuner", "disable"
 	out, err := runRecommend(ctx, t, target, password)

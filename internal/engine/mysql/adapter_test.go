@@ -750,6 +750,8 @@ func TestRecommendApplyStops(t *testing.T) {
 func TestCollectRecentChanges(t *testing.T) {
 	collect := func(edit func(*canned)) (string, engine.Snapshot) {
 		q := server("8.4.3")
+		// Later rows win: a global value that is not the default.
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "33554432"))
 		edit(q)
 		snap, err := adapter(q).Collect(context.Background())
 		if err != nil {
@@ -760,7 +762,7 @@ func TestCollectRecentChanges(t *testing.T) {
 	aged := func(age int64) func(*canned) {
 		return func(q *canned) { q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": age}} }
 	}
-	if got, _ := collect(aged(7200)); !strings.Contains(got, "tmp_table_size: set 2h0m0s ago, after the statistics began") {
+	if got, _ := collect(aged(7200)); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 2h0m0s ago, after the statistics began") {
 		t.Errorf("warnings = %q", got)
 	}
 	// Loaded at startup from mysqld-auto.cnf, so set before the server started.
@@ -771,6 +773,20 @@ func TestCollectRecentChanges(t *testing.T) {
 	}
 	if got, _ := collect(func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") }); got != "" {
 		t.Errorf("unreadable: warnings = %q", got)
+	}
+}
+
+// SET SESSION from any connection moves SET_TIME, which must not silence the
+// rule while the global value is still the default.
+func TestCollectSessionSetIsNotAChange(t *testing.T) {
+	q := server("8.4.3")
+	q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": int64(1)}}
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil || len(snap.Warnings) != 0 {
+		t.Fatalf("warnings = %v, %v", snap.Warnings, err)
+	}
+	if _, ok := snap.Metrics[changedMetric+"tmp_table_size"]; ok {
+		t.Error("marked as changed")
 	}
 }
 

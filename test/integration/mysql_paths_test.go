@@ -360,7 +360,7 @@ func TestMySQLTmpTables(t *testing.T) {
 						t.Errorf("raised again after it was applied: %+v", r)
 					}
 				}
-				if !warned(report, c.knob+": set ") {
+				if !warned(report, c.knob+": set (GLOBAL or SESSION)") {
 					t.Errorf("no warning about the change: %q", report.Warnings)
 				}
 			})

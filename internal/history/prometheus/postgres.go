@@ -28,8 +28,12 @@ func (postgresMapping) Queries() []Query {
 	counter := func(metric string, required bool, series ...string) Query {
 		return Query{Metric: metric, Series: series, Aggregate: Sum, Kind: engine.MetricCounter, Required: required}
 	}
+	// pg_stat_database has one series per database. The other metrics have no
+	// labels of their own.
 	database := func(column string, required bool) Query {
-		return counter("pg_stat_database."+column, required, "pg_stat_database_"+column)
+		q := counter("pg_stat_database."+column, required, "pg_stat_database_"+column)
+		q.Drop = []string{"datid", "datname"}
+		return q
 	}
 	return []Query{
 		database("blks_hit", true),

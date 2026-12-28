@@ -118,7 +118,7 @@ func TestSeries(t *testing.T) {
 	if a.Covered != 3*time.Minute || a.Uptime != time.Hour+3*time.Minute || a.Restarts != 0 {
 		t.Errorf("analysis = %+v", a)
 	}
-	if first := queries[0]; first != `sum by (instance) (pg_stat_database_blks_hit{instance="db1"})` {
+	if first := queries[0]; first != `sum without (datid, datname) (pg_stat_database_blks_hit{instance="db1"})` {
 		t.Errorf("query = %s", first)
 	}
 	if w := s.Warnings(); len(w) != 1 || !strings.Contains(w[0], "optional metrics: ") ||
@@ -181,7 +181,7 @@ func TestSeveralInstances(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	_, err := newSource(t, config.Prometheus{URL: server.URL}).Series(context.Background(), from, to)
-	if err == nil || !strings.Contains(err.Error(), "matches 2 instances (a, b)") {
+	if err == nil || !strings.Contains(err.Error(), "matches 2 series of pg_stat_database_blks_hit, which differ in instance (a, b)") {
 		t.Fatalf("err = %v", err)
 	}
 }

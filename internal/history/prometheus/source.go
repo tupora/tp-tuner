@@ -3,6 +3,7 @@
 package prometheus
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -123,25 +124,52 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 // query returns the points of the first exporter metric that has data.
 func (s *Source) query(ctx context.Context, q Query, start, end time.Time, step time.Duration) ([]Point, error) {
 	for _, name := range q.Series {
-		// Grouping by instance reveals a selector that matches several servers,
-		// whose values must not be added up.
-		expr := fmt.Sprintf("%s by (instance) (%s{%s})", q.Aggregate, name, s.selector)
+		// Only the labels the mapping names are aggregated away. Series that
+		// differ in any other, such as job or instance, stay apart and reveal a
+		// selector that matches several servers, whose values must not be added
+		// up.
+		expr := fmt.Sprintf("%s without (%s) (%s{%s})", q.Aggregate, strings.Join(q.Drop, ", "), name, s.selector)
 		series, err := s.client.QueryRange(ctx, expr, start, end, step)
 		if err != nil {
 			return nil, fmt.Errorf("query %s: %w", name, err)
 		}
 		if len(series) > 1 {
-			var instances []string
-			for _, one := range series {
-				instances = append(instances, one.Labels["instance"])
-			}
-			slices.Sort(instances)
-			return nil, fmt.Errorf("selector {%s} matches %d instances (%s): narrow it to one server",
-				s.selector, len(series), strings.Join(instances, ", "))
+			return nil, s.client.scrub(fmt.Errorf("selector {%s} matches %d series of %s, which differ in %s: "+
+				"narrow it to one server", s.selector, len(series), name, differing(series)))
 		}
 		if len(series) == 1 {
 			return series[0].Points, nil
 		}
 	}
 	return nil, nil
+}
+
+// maxValues is how many values of a label an error lists.
+const maxValues = 5
+
+// differing names the labels whose values are not the same in every series,
+// with those values.
+func differing(series []Series) string {
+	names := map[string]bool{}
+	for _, one := range series {
+		for name := range one.Labels {
+			names[name] = true
+		}
+	}
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		seen := map[string]bool{}
+		for _, one := range series {
+			seen[cmp.Or(one.Labels[name], "(none)")] = true
+		}
+		if len(seen) < 2 {
+			continue
+		}
+		values := slices.Sorted(maps.Keys(seen))
+		if n := len(values); n > maxValues {
+			values = append(values[:maxValues], fmt.Sprintf("and %d more", n-maxValues))
+		}
+		out = append(out, fmt.Sprintf("%s (%s)", name, strings.Join(values, ", ")))
+	}
+	return strings.Join(out, ", ")
 }

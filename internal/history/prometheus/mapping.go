@@ -21,6 +21,9 @@ type Query struct {
 	Aggregate string   // Sum or Max
 	Kind      engine.MetricKind
 	Required  bool
+	// Drop names the labels that tell apart the series of one server. Only
+	// these are aggregated away.
+	Drop []string
 }
 
 // Mapping translates an engine's exporter metrics.

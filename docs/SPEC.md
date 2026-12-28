@@ -1,0 +1,70 @@
+# tp-tuner v1 spec
+
+## Goal
+`tp-tuner` is a single-binary CLI that connects to MySQL, PostgreSQL, Elasticsearch, MongoDB or ClickHouse and reads the engine's own performance schema plus metrics history. It outputs evidence-backed config recommendations and can optionally apply the ones that are safe to change at runtime.
+
+## Non-goals (v1)
+- Query rewriting or index advice.
+- ML or Bayesian auto-tuning loops.
+- OS or kernel changes; reported as advisories only.
+- A daemon or web UI.
+- Applying changes on managed services (RDS, Aurora, Cloud SQL, Atlas, Elastic Cloud, ClickHouse Cloud); advice only.
+- Parsing MongoDB FTDC binary files.
+
+## Commands
+| Command | Purpose |
+|---|---|
+| `tp-tuner inspect <target>` | Check connectivity, version, topology, managed-service detection and privileges |
+| `tp-tuner collect <target> [--interval 60s --duration 24h]` | Save metric snapshots to the local store |
+| `tp-tuner recommend <target>` | Analyze and print recommendations |
+| `tp-tuner diff <target>` | Show current against recommended values |
+| `tp-tuner apply <target>` | Apply dynamic knobs and write config fragments for static ones; dry-run unless `--yes` |
+| `tp-tuner rollback <change-id>` | Restore the values recorded before an apply |
+| `tp-tuner knobs list --engine <e>` | Show the knob catalog |
+
+`recommend` flags: `--source live|snapshots|prometheus`, `--window 7d`, `--profile auto|oltp|olap|mixed`, `--format table|json|md`, `--ram`, `--cpus`, `--storage ssd|nvme|hdd`.
+
+Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environment variable or a file, never from flags.
+
+## Evidence sources and knobs
+| Engine | Evidence read | Main knobs | Apply method |
+|---|---|---|---|
+| MySQL 8.0+ | `performance_schema` digests and waits, `sys`, `SHOW GLOBAL STATUS/VARIABLES`, `INNODB_METRICS` | `innodb_buffer_pool_size`, redo log capacity, `innodb_io_capacity`, `max_connections`, `table_open_cache`, `tmp_table_size`, thread cache | `SET PERSIST`; `my.cnf` fragment |
+| PostgreSQL 13+ | `pg_stat_statements`, `pg_stat_database`, `pg_stat_bgwriter`/`pg_stat_checkpointer`, `pg_stat_io`, `pg_stat_wal`, `pg_settings` | `shared_buffers`, `effective_cache_size`, `work_mem`, `maintenance_work_mem`, `max_wal_size`, `random_page_cost`, autovacuum, parallel workers | `ALTER SYSTEM` plus reload; restart flag from `pg_settings.context` |
+| Elasticsearch 7/8 | `_nodes/stats` (JVM, GC, breakers, thread-pool rejections), `_cluster/settings?include_defaults`, `_cat/shards` | Heap size, circuit breakers, recovery and allocation limits, `refresh_interval`, shard-size advisories | `PUT _cluster/settings`; index settings; `jvm.options` fragment |
+| MongoDB 5+ | `serverStatus` (WiredTiger cache, tickets, connections), `getParameter`, `getCmdLineOpts`, `system.profile` | WiredTiger cache size, connection limits, oplog size, `slowms`, journal and sync intervals | `setParameter`; `mongod.conf` fragment |
+| ClickHouse 23+ | `system.query_log`, `metric_log`, `asynchronous_metric_log`, `part_log`, `settings`, `server_settings`, `parts`, `merges` | Server and per-query memory limits, `max_threads`, `max_concurrent_queries`, background pools, mark and uncompressed caches, external sort/group-by thresholds, parts thresholds | `config.d`/`users.d` fragment; settings profile |
+
+## Metrics history
+Engine counters are cumulative since restart, so history comes from three sources behind one interface:
+- Local snapshots: `collect` writes to SQLite, and analysis uses deltas between snapshots.
+- Prometheus: range queries against the standard exporters for each engine.
+- Native logs: ClickHouse `*_log` tables are already time series.
+
+## Recommendation record
+Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.
+
+## Safety rules
+- Read-only by default, with least-privilege roles documented per engine.
+- Memory budget check: summed memory knobs must fit within the RAM ratio.
+- A change is capped at 2x per run.
+- Uptime or window under 24 hours lowers confidence to low and prints a warning.
+- Durability knobs (`innodb_flush_log_at_trx_commit`, `fsync`, `synchronous_commit`, translog durability) are never changed without `--allow-durability-tradeoffs`.
+- Every apply writes a rollback file first.
+- MySQL and PostgreSQL do not expose host RAM or CPU over SQL, so `--ram` and `--cpus` are required for remote targets.
+
+## Architecture choices
+- Go, single static binary, cobra CLI.
+- Rules as typed Go code with an embedded YAML knob catalog; no rule DSL in v1.
+- Heuristic, explainable rules; no ML.
+- Pure-Go SQLite (`modernc.org/sqlite`), no CGO.
+- PostgreSQL first, because `pg_settings` exposes context, units and bounds.
+
+## License
+FSL-1.1-ALv2, licensor Tupora. Free internal use; no competing product or service; each release converts to Apache-2.0 two years after publication.
+
+## Test commands
+- `go test ./...`
+- `go test -tags=integration ./test/integration/...` (needs Docker)
+- `golangci-lint run`
+

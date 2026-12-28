@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go test ./...
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+
+  licenses:
+    name: dependency licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go install github.com/google/go-licenses/v2@v2.0.1
+      # MPL-2.0 and other file-level ("reciprocal") copyleft licenses are allowed
+      # on purpose, e.g. for go-sql-driver/mysql. GPL, AGPL and LGPL are blocked.
+      # Check every release target, since build tags change the dependency set.
+      - run: |
+          GOOS=linux go-licenses check ./... --disallowed_types=forbidden,restricted --ignore github.com/tupora/tp-tuner
+          GOOS=darwin go-licenses check ./... --disallowed_types=forbidden,restricted --ignore github.com/tupora/tp-tuner

@@ -134,19 +134,28 @@ func connectError(err error) error {
 	return fmt.Errorf("connect to postgres: %w", err)
 }
 
-// finalCause returns the error of the last of several connection attempts, or
-// err itself. pgx joins the errors of all attempts in order, for example the
-// refused TLS attempt of sslmode=prefer before the plain one.
+// finalCause returns the error that ended several connection attempts, or err
+// itself. pgx joins the errors of all attempts in order, for example the
+// refused TLS attempt of sslmode=prefer before the plain one. A later address
+// that could not be dialled says nothing about the server, so the last attempt
+// that reached one wins.
 func finalCause(err error) error {
 	var connectErr *pgconn.ConnectError
 	var joined interface{ Unwrap() []error }
 	if !errors.As(err, &connectErr) || !errors.As(connectErr.Unwrap(), &joined) {
 		return err
 	}
-	if attempts := joined.Unwrap(); len(attempts) > 1 {
-		return attempts[len(attempts)-1]
+	attempts := joined.Unwrap()
+	if len(attempts) < 2 {
+		return err
 	}
-	return err
+	for _, attempt := range slices.Backward(attempts) {
+		// pgx has no type for a failed dial.
+		if !strings.Contains(attempt.Error(), "): dial error: ") {
+			return attempt
+		}
+	}
+	return attempts[len(attempts)-1]
 }
 
 // connString builds a keyword/value connection string without the password.

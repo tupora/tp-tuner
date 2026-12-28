@@ -67,7 +67,8 @@ type Snapshot struct {
 	Uptime      time.Duration
 	// Window is the age of the cumulative statistics when they were reset
 	// after server start; zero means they cover the whole uptime, unless
-	// Windows says the start is unknown.
+	// Windows says the start is unknown. It covers the whole snapshot; for
+	// PostgreSQL it is the current database's.
 	Window time.Duration
 	// Windows holds, per counter source such as "pg_stat_wal", how long its
 	// counters had been accumulating at collection. Zero means the start is

@@ -147,21 +147,37 @@ func checkCollectors(ctx context.Context, t *testing.T, image string, server *pg
 	}
 
 	// The counters are summed over all databases, so a reset of another
-	// database shortens the window.
-	other := server.Copy()
-	other.Database = "postgres"
-	conn, err := pgx.ConnectConfig(ctx, other)
-	if err != nil {
-		t.Fatal(err)
+	// database shortens their window. Until 15 that is enough to know it. Since
+	// 15 the start stays unknown while any database with activity was never
+	// reset. The snapshot window follows the current database alone.
+	reset := func(database string) engine.Snapshot {
+		cfg := server.Copy()
+		cfg.Database = database
+		conn, err := pgx.ConnectConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close(ctx) }()
+		if _, err := conn.Exec(ctx, `SELECT pg_stat_reset()`); err != nil {
+			t.Fatal(err)
+		}
+		// Statistics views may be served from a cache for up to a second.
+		time.Sleep(2 * time.Second)
+		return collect()
 	}
-	defer func() { _ = conn.Close(ctx) }()
-	if _, err := conn.Exec(ctx, `SELECT pg_stat_reset()`); err != nil {
-		t.Fatal(err)
-	}
-	// Statistics views may be served from a cache for up to a second.
-	time.Sleep(2 * time.Second)
-	if w := collect().Windows["pg_stat_database"]; w <= 0 || w > time.Minute {
+	young := func(w time.Duration) bool { return w > 0 && w < time.Minute }
+
+	after := reset("postgres")
+	if w := after.Windows["pg_stat_database"]; major < 15 && !young(w) || major >= 15 && w != 0 {
 		t.Errorf("database window = %v after resetting another database", w)
+	}
+	if major >= 15 && after.Window != 0 {
+		t.Errorf("snapshot window = %v after resetting another database", after.Window)
+	}
+	reset("template1")
+	after = reset("app")
+	if w := after.Windows["pg_stat_database"]; !young(w) || !young(after.Window) {
+		t.Errorf("windows = %v and %v after resetting every database", w, after.Window)
 	}
 }
 

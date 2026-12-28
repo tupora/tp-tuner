@@ -28,7 +28,12 @@ const (
        coalesce(sum(tup_updated), 0)::float8 AS tup_updated,
        coalesce(sum(tup_deleted), 0)::float8 AS tup_deleted,
        coalesce(sum(deadlocks), 0)::float8 AS deadlocks,
-       coalesce(extract(epoch FROM now() - max(stats_reset)), 0)::float8 AS stats_age_seconds
+       CASE WHEN bool_or(stats_reset IS NULL AND datid <> 0
+                         AND xact_commit + xact_rollback + blks_hit + blks_read > 0) THEN 0
+            ELSE coalesce(extract(epoch FROM now() - max(stats_reset)), 0)
+       END::float8 AS stats_age_seconds,
+       coalesce(extract(epoch FROM now() - max(stats_reset)
+           FILTER (WHERE datname = current_database())), 0)::float8 AS current_age_seconds
 FROM pg_stat_database`
 
 	// Before PostgreSQL 17 checkpoint counters live in pg_stat_bgwriter.
@@ -76,7 +81,15 @@ FROM %s`
 )
 
 // ageColumn is the age of a view's statistics. It becomes Snapshot.Windows.
+// For pg_stat_database it is zero, meaning unknown, when any database with
+// activity has no stats_reset. datid 0, the shared catalogs, is ignored: no
+// ordinary reset gives it one.
 const ageColumn = "stats_age_seconds"
+
+// currentAgeColumn is the age of the current database's statistics. It becomes
+// Snapshot.Window, so that a reset of another database only affects what rests
+// on the summed counters.
+const currentAgeColumn = "current_age_seconds"
 
 type collector struct {
 	name     string
@@ -115,9 +128,12 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		if age, ok := row[ageColumn]; ok {
 			snap.Windows[name] = seconds(age)
 		}
+		if age, ok := row[currentAgeColumn]; ok {
+			snap.Window = seconds(age)
+		}
 		for column, value := range row {
 			// Only the database age was ever a metric.
-			if column == ageColumn && name != "pg_stat_database" {
+			if column == currentAgeColumn || column == ageColumn && name != "pg_stat_database" {
 				continue
 			}
 			if n, ok := number(value); ok {
@@ -134,7 +150,6 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	if err := add("pg_stat_database", databaseSQL); err != nil {
 		return engine.Snapshot{}, fmt.Errorf("read pg_stat_database: %w", err)
 	}
-	snap.Window = snap.Windows["pg_stat_database"]
 
 	view, err := a.statementsView(ctx)
 	switch {

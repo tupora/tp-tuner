@@ -52,7 +52,7 @@ func server(major int) *canned {
 		uptimeSQL:  {{"uptime_seconds": float64(3 * 24 * 3600)}},
 		databaseSQL: {{
 			"blks_hit": 900.0, "blks_read": 100.0, "temp_files": 2.0, "temp_bytes": 2048.0,
-			"xact_commit": 10.0, "stats_age_seconds": 3600.0,
+			"xact_commit": 10.0, "stats_age_seconds": 3600.0, "current_age_seconds": 3600.0,
 		}},
 		statementsSchemaSQL: {{"schema": "public"}},
 		fmt.Sprintf(statementsSQLFormat, statementsView):   {{"statements": 5.0, "calls": 50.0}},
@@ -377,9 +377,23 @@ func TestCollectSourceWindows(t *testing.T) {
 			}
 		}
 	}
-	// The database counters are summed over all databases.
-	if strings.Contains(databaseSQL, "current_database") {
-		t.Error("the database window must cover every database that is summed")
+}
+
+// The database counters are summed over all databases, so their window is not
+// the current database's. Only the latter covers the whole snapshot.
+func TestCollectDatabaseWindows(t *testing.T) {
+	q := server(17)
+	q.results[databaseSQL][0]["stats_age_seconds"] = 0.0
+	q.results[databaseSQL][0]["current_age_seconds"] = (90 * time.Hour).Seconds()
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if age, ok := snap.Windows["pg_stat_database"]; !ok || age != 0 || snap.Window != 90*time.Hour {
+		t.Errorf("window = %v, database window = %v (%v)", snap.Window, age, ok)
+	}
+	if _, ok := snap.Metrics["pg_stat_database.current_age_seconds"]; ok {
+		t.Error("the current database window is reported as a metric")
 	}
 }
 
@@ -447,5 +461,21 @@ func TestOpenLeadsWithTheRealCause(t *testing.T) {
 		if !errors.As(err, &pgErr) || pgErr.Code != code {
 			t.Errorf("PgError = %v", pgErr)
 		}
+	}
+}
+
+// A later address that cannot be reached says nothing about the server that
+// refused TLS.
+func TestOpenKeepsTLSHintWhenALaterHostIsUnreachable(t *testing.T) {
+	isolatePGEnv(t)
+	_, err := Open(context.Background(), engine.Params{
+		Host: "127.0.0.1,/nonexistent", Port: rejectingServer(t, "28P01", "unused"), User: "u", SSLMode: "require",
+	})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	headline, _, _ := strings.Cut(err.Error(), "\n")
+	if !strings.Contains(headline, "does not offer TLS") {
+		t.Errorf("headline = %q, want the TLS hint", headline)
 	}
 }

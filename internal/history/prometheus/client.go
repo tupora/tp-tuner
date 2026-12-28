@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -47,11 +48,45 @@ func NewClient(cfg config.Prometheus) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prometheus: %w", err)
 	}
-	return &Client{
+	c := &Client{
 		base:  strings.TrimRight(cfg.URL, "/"),
 		token: token, username: cfg.Username, password: password,
 		http: &http.Client{Timeout: 30 * time.Second},
-	}, nil
+	}
+	if c.token != "" || c.username != "" {
+		c.http.CheckRedirect = sameOrigin
+	}
+	return c, nil
+}
+
+// maxRedirects is the limit net/http applies by default.
+const maxRedirects = 10
+
+// sameOrigin refuses a redirect to another scheme, host or port. net/http keeps
+// the Authorization header while the host name stays the same, so a redirect
+// from https to http would send the credentials in clear text.
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	if to := origin(req.URL); to != origin(via[0].URL) {
+		return fmt.Errorf("refused a redirect to %s: credentials are sent to the configured server only; "+
+			"set the final URL in the prometheus block", to)
+	}
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	return nil
+}
+
+// origin is the scheme, host and port of a URL, with the default port filled
+// in.
+func origin(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }
 
 // Point is one value of a series.

@@ -94,14 +94,20 @@ var collectors = []collector{
 }
 
 // Collect reads the statistics available on the server's version. Metrics are
-// keyed "<source>.<name>". SHOW GLOBAL STATUS is required; a failure in any
-// other source is reported as a warning.
+// keyed "<source>.<name>", and only those in metricKinds are kept. SHOW GLOBAL
+// STATUS and the server's identity are required; a failure in any other source
+// is reported as a warning.
 func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	v, err := a.version(ctx)
 	if err != nil {
 		return engine.Snapshot{}, err
 	}
 	snap := engine.Snapshot{Metrics: map[string]float64{}, CollectedAt: a.now().UTC()}
+	vars, err := a.variables(ctx)
+	if err != nil {
+		return engine.Snapshot{}, err
+	}
+	snap.Server, _ = a.identity(ctx, v, vars)
 	warn := func(name string, err error) {
 		snap.Warnings = append(snap.Warnings, fmt.Sprintf("could not read %s: %s", name, firstLine(err)))
 	}
@@ -111,9 +117,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		return engine.Snapshot{}, fmt.Errorf("read status: %w", err)
 	}
 	for _, r := range status {
-		if n, ok := number(r["Value"]); ok {
-			snap.Metrics["status."+text(r["Variable_name"])] = n
-		}
+		keep(snap.Metrics, "status."+text(r["Variable_name"]), r["Value"])
 	}
 	snap.Uptime = seconds(snap.Metrics["status.Uptime"])
 	// FLUSH STATUS starts a few counters again, and only those. Zero seconds
@@ -147,12 +151,10 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 		snap.Collectors = append(snap.Collectors, c.name)
 	}
-	if vars, err := a.variables(ctx); err == nil {
-		if w := openFilesWarning(vars, snap.Metrics["status.Max_used_connections"]); w != "" {
-			snap.Warnings = append(snap.Warnings, w)
-		}
-		a.recentChanges(ctx, v, vars, &snap)
+	if w := openFilesWarning(vars, snap.Metrics["status.Max_used_connections"]); w != "" {
+		snap.Warnings = append(snap.Warnings, w)
 	}
+	a.recentChanges(ctx, v, vars, &snap)
 	return snap, ctx.Err()
 }
 
@@ -257,9 +259,7 @@ func (a *Adapter) collect(ctx context.Context, c collector, metrics map[string]f
 			return err
 		}
 		for _, r := range rows {
-			if n, ok := number(r["count"]); ok {
-				metrics[c.name+"."+text(r["name"])] = n
-			}
+			keep(metrics, c.name+"."+text(r["name"]), r["count"])
 		}
 		return nil
 	}
@@ -268,11 +268,16 @@ func (a *Adapter) collect(ctx context.Context, c collector, metrics map[string]f
 		return err
 	}
 	for column, value := range row {
-		if n, ok := number(value); ok {
-			metrics[c.name+"."+column] = n
-		}
+		keep(metrics, c.name+"."+column, value)
 	}
 	return nil
+}
+
+// keep records a numeric value of a metric that is in metricKinds.
+func keep(metrics map[string]float64, name string, value any) {
+	if n, ok := number(value); ok && metricKinds[name] != "" {
+		metrics[name] = n
+	}
 }
 
 func seconds(n float64) time.Duration {

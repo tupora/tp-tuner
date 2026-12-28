@@ -86,10 +86,11 @@ func (q sqlQuerier) Query(ctx context.Context, query string, args ...any) ([]map
 
 // Adapter reads one MySQL server.
 type Adapter struct {
-	q     querier
-	host  string
-	now   func() time.Time
-	close func() error
+	q        querier
+	host     string
+	endpoint string // the address dialled
+	now      func() time.Time
+	close    func() error
 
 	// performanceSchemaReported is set once Inspect has named
 	// performance_schema as missing.
@@ -120,16 +121,19 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 		_ = db.Close()
 		return nil, connectError(err)
 	}
-	closer := func() error { return errors.Join(conn.Close(), db.Close()) }
+	a := &Adapter{
+		q: sqlQuerier{conn}, host: p.Host, endpoint: endpoint(cfg.Net, cfg.Addr), now: time.Now,
+		close: func() error { return errors.Join(conn.Close(), db.Close()) },
+	}
 	if err := conn.PingContext(ctx); err != nil {
-		_ = closer()
+		_ = a.close()
 		return nil, connectError(err)
 	}
 	if _, err := conn.ExecContext(ctx, readOnlySQL); err != nil {
-		_ = closer()
+		_ = a.close()
 		return nil, fmt.Errorf("connect to mysql: make the session read-only: %w", err)
 	}
-	return &Adapter{q: sqlQuerier{conn}, host: p.Host, now: time.Now, close: closer}, nil
+	return a, nil
 }
 
 // connConfig builds the driver settings. The password is set on the struct, so

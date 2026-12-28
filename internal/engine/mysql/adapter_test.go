@@ -41,6 +41,8 @@ func (c *canned) Query(_ context.Context, sql string, _ ...any) ([]map[string]an
 	return r, nil
 }
 
+const serverUUID = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+
 func variable(name, value string) map[string]any {
 	return map[string]any{"Variable_name": name, "Value": value}
 }
@@ -55,6 +57,7 @@ func server(version string) *canned {
 			variable("innodb_buffer_pool_size", "134217728"),
 			variable("max_connections", "151"),
 			variable("performance_schema", "ON"),
+			variable("server_uuid", serverUUID),
 			variable("temptable_max_ram", "1073741824"),
 			variable("tmp_table_size", "16777216"),
 			variable("max_heap_table_size", "16777216"),
@@ -908,5 +911,69 @@ func TestConnectErrorHintsOnlyForTLSRefusal(t *testing.T) {
 	}
 	if err := connectError(mysqldriver.ErrNoTLS); !strings.Contains(err.Error(), "does not offer TLS") {
 		t.Errorf("no TLS: %v", err)
+	}
+}
+
+func TestEndpoint(t *testing.T) {
+	for _, c := range []struct {
+		host string
+		port int
+		want string
+	}{
+		{want: "127.0.0.1:3306"},
+		{host: "DB.Example.com.", port: 3307, want: "db.example.com:3307"},
+		{host: "[FE80::1]", want: "[fe80::1]:3306"},
+		{host: "/tmp/MySQL.sock", want: "/tmp/MySQL.sock"},
+	} {
+		cfg, err := connConfig(engine.Params{Host: c.host, Port: c.port, User: "u", Password: "hunter2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := endpoint(cfg.Net, cfg.Addr); got != c.want {
+			t.Errorf("endpoint of %q = %q, want %q", c.host, got, c.want)
+		}
+	}
+}
+
+// Inspect and Collect must name the server alike, or every snapshot would be
+// left out as another server's.
+func TestIdentity(t *testing.T) {
+	denied := errors.New("command denied")
+	for name, c := range map[string]struct {
+		edit func(*canned)
+		role string
+	}{
+		"primary": {func(*canned) {}, engine.RolePrimary},
+		"replica": {func(q *canned) { q.results[replicationSQL] = rows{{"ok": int64(1)}} }, engine.RoleReplica},
+		"group member with an unreadable role": {func(q *canned) {
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", "g"))
+			q.errs[memberRoleSQL] = denied
+		}, roleUnknown},
+	} {
+		q := server("8.4.3")
+		c.edit(q)
+		a := adapter(q)
+		a.endpoint = "db.internal:3306"
+		want := engine.Identity{ID: serverUUID, Endpoint: "db.internal:3306", Role: c.role}
+		res, err := a.Inspect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := a.Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Server != want || snap.Server != want || res.Topology.Role != c.role {
+			t.Errorf("%s: Inspect = %+v, Collect = %+v, want %+v", name, res.Server, snap.Server, want)
+		}
+	}
+}
+
+// Without the variables a snapshot could not say which server it is from.
+func TestCollectRequiresVariables(t *testing.T) {
+	q := server("8.4.3")
+	q.errs[variablesSQL] = errors.New("boom")
+	if _, err := adapter(q).Collect(context.Background()); err == nil {
+		t.Fatal("want error")
 	}
 }

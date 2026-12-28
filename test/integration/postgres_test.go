@@ -81,6 +81,7 @@ func testRecommend(t *testing.T, image string) {
 	}
 	// Runs after recommend because it resets statistics.
 	checkCollectors(ctx, t, image, server, password)
+	checkDatabaseWindow(ctx, t, server, password)
 	// At least one recommendation must rest on what the server measured, not
 	// only on the host flags. cache_hit_ratio comes from pg_stat_database.
 	for _, r := range report.Recommendations {
@@ -147,9 +148,8 @@ func checkCollectors(ctx context.Context, t *testing.T, image string, server *pg
 	}
 
 	// The counters are summed over all databases, so a reset of another
-	// database shortens their window. Until 15 that is enough to know it. Since
-	// 15 the start stays unknown while any database with activity was never
-	// reset. The snapshot window follows the current database alone.
+	// database shortens their window, even while others were never reset. The
+	// snapshot window follows the current database alone.
 	reset := func(database string) engine.Snapshot {
 		cfg := server.Copy()
 		cfg.Database = database
@@ -168,7 +168,7 @@ func checkCollectors(ctx context.Context, t *testing.T, image string, server *pg
 	young := func(w time.Duration) bool { return w > 0 && w < time.Minute }
 
 	after := reset("postgres")
-	if w := after.Windows["pg_stat_database"]; major < 15 && !young(w) || major >= 15 && w != 0 {
+	if w := after.Windows["pg_stat_database"]; !young(w) {
 		t.Errorf("database window = %v after resetting another database", w)
 	}
 	if major >= 15 && after.Window != 0 {
@@ -178,6 +178,63 @@ func checkCollectors(ctx context.Context, t *testing.T, image string, server *pg
 	after = reset("app")
 	if w := after.Windows["pg_stat_database"]; !young(w) || !young(after.Window) {
 		t.Errorf("windows = %v and %v after resetting every database", w, after.Window)
+	}
+}
+
+// checkDatabaseWindow runs the pg_stat_database collector against chosen
+// stats_reset values, which a real server cannot be given: a view found ahead
+// of the catalog's stands in for it. It changes the search_path of "app".
+func checkDatabaseWindow(ctx context.Context, t *testing.T, server *pgx.ConnConfig, password string) {
+	t.Helper()
+	admin, err := pgx.ConnectConfig(ctx, server.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admin.Close(ctx) }()
+	exec := func(sql string) {
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	exec(`CREATE SCHEMA shadow`)
+	exec(`ALTER DATABASE app SET search_path = shadow, pg_catalog`)
+
+	const day = 24 * time.Hour
+	for _, c := range []struct {
+		name, current, other string
+		want                 time.Duration // zero means unknown
+	}{
+		{"old and never reset", "now() - interval '48 hours'", "NULL", 0},
+		{"never reset and old", "NULL", "now() - interval '48 hours'", 0},
+		{"never reset and young", "NULL", "now() - interval '1 hour'", time.Hour},
+		{"all old", "now() - interval '72 hours'", "now() - interval '48 hours'", 2 * day},
+		{"all never reset", "NULL", "NULL", 0},
+	} {
+		exec(`CREATE OR REPLACE VIEW shadow.pg_stat_database AS
+SELECT datid::oid, datname::name, stats_reset::timestamptz,
+       1::bigint AS blks_hit, 1::bigint AS blks_read, 0::bigint AS temp_files,
+       0::bigint AS temp_bytes, 1::bigint AS xact_commit, 0::bigint AS xact_rollback,
+       0::bigint AS tup_returned, 0::bigint AS tup_fetched, 0::bigint AS tup_inserted,
+       0::bigint AS tup_updated, 0::bigint AS tup_deleted, 0::bigint AS deadlocks
+FROM (VALUES (1, current_database(), (` + c.current + `)::timestamptz),
+             (2, 'other', (` + c.other + `)::timestamptz)) AS v(datid, datname, stats_reset)`)
+		a, err := engine.Open(ctx, "postgres", engine.Params{
+			Host: server.Host, Port: int(server.Port),
+			User: "tuner", Database: "app", SSLMode: "disable", Password: password,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := a.Collect(ctx)
+		if closer, ok := a.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Windows["pg_stat_database"]; got < c.want || got > c.want+time.Minute {
+			t.Errorf("%s: database window = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

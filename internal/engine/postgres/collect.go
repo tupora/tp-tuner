@@ -29,7 +29,8 @@ const (
        coalesce(sum(tup_deleted), 0)::float8 AS tup_deleted,
        coalesce(sum(deadlocks), 0)::float8 AS deadlocks,
        CASE WHEN bool_or(stats_reset IS NULL AND datid <> 0
-                         AND xact_commit + xact_rollback + blks_hit + blks_read > 0) THEN 0
+                         AND xact_commit + xact_rollback + blks_hit + blks_read > 0)
+                 AND coalesce(max(stats_reset) <= now() - interval '24 hours', true) THEN 0
             ELSE coalesce(extract(epoch FROM now() - max(stats_reset)), 0)
        END::float8 AS stats_age_seconds,
        coalesce(extract(epoch FROM now() - max(stats_reset)
@@ -82,8 +83,9 @@ FROM %s`
 
 // ageColumn is the age of a view's statistics. It becomes Snapshot.Windows.
 // For pg_stat_database it is zero, meaning unknown, when any database with
-// activity has no stats_reset. datid 0, the shared catalogs, is ignored: no
-// ordinary reset gives it one.
+// activity has no stats_reset, unless another was reset under 24h ago: that
+// age is known to be young and must not be hidden. datid 0, the shared
+// catalogs, is ignored: no ordinary reset gives it one.
 const ageColumn = "stats_age_seconds"
 
 // currentAgeColumn is the age of the current database's statistics. It becomes

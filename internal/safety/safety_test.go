@@ -263,6 +263,25 @@ func TestYoungServerWithUnknownStart(t *testing.T) {
 	}
 }
 
+// The warning names whichever of the two periods is the short one.
+func TestWindowWarningNamesTheLimit(t *testing.T) {
+	for _, tc := range []struct {
+		c    Context
+		want string
+	}{
+		{Context{Uptime: time.Hour}, "server uptime is 1h0m0s, under 24h: confidence lowered to low"},
+		{Context{Uptime: time.Hour, Window: 2 * time.Hour}, "server uptime is 1h0m0s, under 24h: confidence lowered to low"},
+		{Context{Uptime: 100 * time.Hour, Window: time.Hour}, "observation window is 1h0m0s, under 24h: confidence lowered to low"},
+		{Context{}, "server uptime is unknown, treated as under 24h: confidence lowered to low"},
+		{Context{Window: time.Hour}, "server uptime is unknown, treated as under 24h: confidence lowered to low"},
+	} {
+		_, warnings := guardWindow(nil, tc.c)
+		if !slices.Equal(warnings, []string{tc.want}) {
+			t.Errorf("%+v: warnings = %q, want %q", tc.c, warnings, tc.want)
+		}
+	}
+}
+
 // Autovacuum workers use autovacuum_work_mem instead of maintenance_work_mem
 // when it is set.
 func TestMemoryBudgetAutovacuumWorkMem(t *testing.T) {

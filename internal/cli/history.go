@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/config"
@@ -33,6 +34,9 @@ type historyInput struct {
 	text   string // the window as the user wrote it
 	hint   string // what to do when there is too little data
 	close  func()
+	// identified says that the samples name their server, so that only those
+	// of the connected one are used.
+	identified bool
 }
 
 // openHistory opens the history source of a target.
@@ -44,6 +48,11 @@ func openHistory(source, name string, t config.Target, window string) (*historyI
 	h := &historyInput{window: d, text: window, close: func() {}}
 	switch source {
 	case sourceSnapshots:
+		if len(engine.MetricKinds(t.Engine)) == 0 {
+			return nil, fmt.Errorf("--source %s does not support engine %q yet: it declares no metric kinds, "+
+				"so snapshots cannot be turned into deltas; use --source %s", sourceSnapshots, t.Engine, sourceLive)
+		}
+		h.identified = true
 		path, err := store.DefaultPath()
 		if err != nil {
 			return nil, err
@@ -70,14 +79,32 @@ func openHistory(source, name string, t config.Target, window string) (*historyI
 
 // read returns the history as the metrics view the rules use, with the
 // warnings of the source and the analysis.
-func (h *historyInput) read(ctx context.Context) (engine.Snapshot, error) {
+func (h *historyInput) read(ctx context.Context, connected engine.Identity) (engine.Snapshot, error) {
 	to := now()
 	series, err := h.source.Series(ctx, to.Add(-h.window), to)
 	if err != nil {
 		return engine.Snapshot{}, err
 	}
+	var left string // why samples were left out, when any were
+	if h.identified {
+		total := len(series.Samples)
+		kept, excluded, reasons := history.FilterServer(series, connected)
+		if excluded > 0 {
+			why := strings.Join(reasons, ", ")
+			if excluded == total {
+				return engine.Snapshot{}, fmt.Errorf("all %d snapshot(s) of the last %s belong to another server "+
+					"than the connected one (%s); %s", total, h.text, why, h.hint)
+			}
+			left = fmt.Sprintf("left out %d of %d snapshot(s) that belong to another server than the "+
+				"connected one (%s)", excluded, total, why)
+		}
+		series = kept
+	}
 	analysis, err := history.Analyze(series)
 	if errors.Is(err, history.ErrNeedTwoSamples) {
+		if left != "" {
+			err = fmt.Errorf("%w; %s", err, left)
+		}
 		return engine.Snapshot{}, fmt.Errorf("%w; %s", err, h.hint)
 	}
 	if err != nil {
@@ -89,6 +116,9 @@ func (h *historyInput) read(ctx context.Context) (engine.Snapshot, error) {
 			"or a statistics reset; %s", h.text, h.hint)
 	}
 	snap := analysis.View()
+	if left != "" {
+		snap.Warnings = append(snap.Warnings, left)
+	}
 	if s, ok := h.source.(interface{ Warnings() []string }); ok {
 		snap.Warnings = append(snap.Warnings, s.Warnings()...)
 	}

@@ -126,7 +126,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	// The settings are always read live; the metrics may come from history.
 	read := a.Collect
 	if hist != nil {
-		read = hist.read
+		read = func(ctx context.Context) (engine.Snapshot, error) { return hist.read(ctx, info.Server) }
 	}
 	snap, err := read(ctx)
 	if err != nil {

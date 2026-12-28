@@ -181,6 +181,90 @@ func TestRecommendSnapshotsAllDropped(t *testing.T) {
 	}
 }
 
+// Snapshots of another server are left out of a recommendation, and "snapshots"
+// shows that a target holds them.
+func TestRecommendSnapshotsOfAnotherServer(t *testing.T) {
+	connected := engine.Identity{ID: "7", Endpoint: "db:5432", Role: engine.RolePrimary, Instance: "start-1"}
+	clone := engine.Identity{ID: "7", Endpoint: "copy:5432", Role: engine.RolePrimary, Instance: "start-2"}
+	a := fake.New()
+	a.Info.Server = connected
+	useFake(t, a)
+
+	// Each server is given the snapshots taken that many hours ago.
+	fill := func(hours map[engine.Identity][]int) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "snapshots.db")
+		t.Setenv(store.EnvPath, path)
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		for server, ages := range hours {
+			for _, age := range ages {
+				metrics := map[string]float64{}
+				for name, delta := range fake.New().Snapshot.Metrics {
+					metrics[name] = delta * float64(100-age)
+				}
+				snap := engine.Snapshot{
+					Metrics: metrics, Server: server,
+					CollectedAt: now().Add(-time.Duration(age) * time.Hour),
+				}
+				if err := s.Save(context.Background(), "prod", "postgres", snap, engine.MetricKinds("postgres")); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	args := slices.Concat([]string{"recommend", "prod", "--source", "snapshots"}, hostArgs)
+
+	fill(map[engine.Identity][]int{connected: {3, 1}, clone: {30, 2}})
+	r := recommendJSON(t, "--source", "snapshots")
+	warnings := strings.Join(r.Warnings, "\n")
+	for _, want := range []string{
+		"left out 2 of 4 snapshot(s) that belong to another server than the connected one " +
+			"(different endpoint and server process)",
+		"data covers 2h0m0s",
+	} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("warnings miss %q: %v", want, r.Warnings)
+		}
+	}
+
+	out, err := run(t, "snapshots", "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"from 2 servers or addresses", "primary copy:5432, server ID 7: 2 snapshot(s)",
+		"primary db:5432, server ID 7: 2 snapshot(s)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output misses %q:\n%s", want, out)
+		}
+	}
+
+	fill(map[engine.Identity][]int{connected: {1}, clone: {30, 2}})
+	_, err = run(t, args...)
+	if err == nil || !strings.Contains(err.Error(), "from 1 sample(s)") ||
+		!strings.Contains(err.Error(), "left out 2 of 3 snapshot(s)") {
+		t.Errorf("one matching: err = %v", err)
+	}
+
+	fill(map[engine.Identity][]int{clone: {30, 2}})
+	_, err = run(t, args...)
+	if err == nil || !strings.Contains(err.Error(), "all 2 snapshot(s) of the last 7d belong to another server") {
+		t.Errorf("none matching: err = %v", err)
+	}
+}
+
+func TestSnapshotSourceNeedsMetricKinds(t *testing.T) {
+	_, err := openHistory(sourceSnapshots, "prod", config.Target{Engine: "nokinds"}, "7d")
+	if err == nil || !strings.Contains(err.Error(), `engine "nokinds"`) || !strings.Contains(err.Error(), "metric kinds") {
+		t.Errorf("err = %v", err)
+	}
+}
+
 // promServer answers every range query on a grid: the value of an exporter
 // metric grows by its step size at each point.
 func promServer(t *testing.T, growth map[string]float64) string {

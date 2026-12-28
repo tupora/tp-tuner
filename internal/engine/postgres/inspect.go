@@ -4,8 +4,13 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -20,6 +25,14 @@ const (
 	managedSQL = `SELECT name FROM pg_settings
 WHERE name LIKE 'rds.%' OR name LIKE 'cloudsql.%' OR name LIKE 'azure.%'
 ORDER BY name`
+
+	// The start time is formatted here so that it does not depend on the
+	// session's time zone or date style.
+	processSQL = `SELECT pg_is_in_recovery() AS in_recovery,
+       to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS started`
+
+	// Any role may run this on PostgreSQL 13 to 17 unless EXECUTE was revoked.
+	systemSQL = `SELECT system_identifier::text AS system_identifier FROM pg_control_system()`
 
 	// %s is the schema-qualified, quoted view name.
 	statementsProbeFormat = `SELECT 1 AS ok FROM %s LIMIT 1`
@@ -39,6 +52,10 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		return res, fmt.Errorf("read uptime: %w", err)
 	}
 	res.Uptime = seconds(up["uptime_seconds"])
+
+	if res.Server, err = a.identity(ctx); err != nil {
+		return res, err
+	}
 
 	topo, err := a.one(ctx, topologySQL)
 	if err != nil {
@@ -89,6 +106,37 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	}
 	res.ManagedService = detectManaged(names, a.host)
 	return res, nil
+}
+
+// identity says which server the adapter is connected to. The ID stays empty
+// when the server refuses to give it, as some managed services do.
+func (a *Adapter) identity(ctx context.Context) (engine.Identity, error) {
+	row, err := a.one(ctx, processSQL)
+	if err != nil {
+		return engine.Identity{}, fmt.Errorf("read server identity: %w", err)
+	}
+	id := engine.Identity{Endpoint: a.endpoint, Role: engine.RolePrimary, Instance: text(row["started"])}
+	if standby, _ := row["in_recovery"].(bool); standby {
+		id.Role = engine.RoleReplica
+	}
+	system, err := a.one(ctx, systemSQL)
+	var refused *pgconn.PgError
+	switch {
+	case err == nil:
+		id.ID = text(system["system_identifier"])
+	case !errors.As(err, &refused):
+		return engine.Identity{}, fmt.Errorf("read server identifier: %w", err)
+	}
+	return id, nil
+}
+
+// endpoint formats the host and port of a connection. A Unix socket keeps its
+// directory as the host.
+func endpoint(host string, port uint16) string {
+	if !strings.HasPrefix(host, "/") {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(port)))
 }
 
 // detectManaged recognizes managed services from their setting prefixes and

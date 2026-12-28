@@ -109,7 +109,7 @@ func TestAnalyze(t *testing.T) {
 				at(1, 0, map[string]float64{"c": 60, "z": 0, "a": 2}),
 			},
 			totals: c(60), rates: c(1), covered: time.Minute,
-			warnings: []string{"ignored metrics of unknown kind: a, z"},
+			warnings: []string{"ignored 2 metric(s) of unknown kind: a, z"},
 		},
 	}
 	for _, tc := range cases {
@@ -161,6 +161,73 @@ func TestAnalyzeTooFewSamples(t *testing.T) {
 		if want := fmt.Sprintf("from %d sample(s)", n); !strings.Contains(err.Error(), want) {
 			t.Errorf("err = %v, want %q", err, want)
 		}
+	}
+}
+
+func TestAnalyzeInstance(t *testing.T) {
+	with := func(s Sample, instance string) Sample {
+		s.Server.Instance = instance
+		return s
+	}
+	for name, tc := range map[string]struct {
+		prev, cur string
+		uptime    time.Duration // of the second sample; the first has one hour
+		restarts  int
+	}{
+		"other process, same uptime":   {"a", "b", time.Hour + time.Minute, 1},
+		"a microsecond apart":          {"10:00:00.000001", "10:00:00.000002", time.Hour + time.Minute, 1},
+		"same process, clock stepped":  {"a", "a", time.Second, 0},
+		"one missing, uptime moved":    {"a", "", time.Second, 1},
+		"one missing, uptime in step":  {"", "b", time.Hour + time.Minute, 0},
+		"both missing, uptime in step": {"", "", time.Hour + time.Minute, 0},
+	} {
+		a, err := Analyze(Series{Kinds: kinds, Samples: []Sample{
+			with(at(0, time.Hour, c(0)), tc.prev), with(at(1, tc.uptime, c(60)), tc.cur),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Restarts != tc.restarts {
+			t.Errorf("%s: restarts = %d, want %d", name, a.Restarts, tc.restarts)
+		}
+	}
+}
+
+func TestFilterServer(t *testing.T) {
+	connected := engine.Identity{ID: "7", Endpoint: "db:5432", Role: engine.RolePrimary, Instance: "now"}
+	of := func(m int, change func(*engine.Identity)) Sample {
+		s := at(m, 0, c(float64(m)))
+		s.Server = connected
+		change(&s.Server)
+		return s
+	}
+	kept, excluded, reasons := FilterServer(Series{Kinds: kinds, Samples: []Sample{
+		of(0, func(*engine.Identity) {}),
+		of(1, func(i *engine.Identity) { i.ID = "8" }),
+		of(2, func(i *engine.Identity) { i.Role = engine.RoleReplica }),
+		of(3, func(i *engine.Identity) { i.ID = "9" }),
+		of(4, func(i *engine.Identity) { i.Instance = "before" }),
+	}}, connected)
+	if len(kept.Samples) != 2 || kept.Samples[1].Metrics["c"] != 4 || excluded != 3 || len(kept.Kinds) != len(kinds) {
+		t.Errorf("kept %+v, excluded %d", kept, excluded)
+	}
+	if got := strings.Join(reasons, ", "); got != "different role, different server ID" {
+		t.Errorf("reasons = %s", got)
+	}
+}
+
+func TestUnknownKindWarningIsCapped(t *testing.T) {
+	metrics := map[string]float64{}
+	for i := range 40 {
+		metrics[fmt.Sprintf("m%02d", i)] = 1
+	}
+	a, err := Analyze(Series{Samples: []Sample{at(0, 0, metrics), at(1, 0, metrics)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ignored 40 metric(s) of unknown kind: m00, m01, m02, m03, m04, and 35 more"
+	if len(a.Warnings) != 1 || a.Warnings[0] != want {
+		t.Errorf("warnings = %q", a.Warnings)
 	}
 }
 

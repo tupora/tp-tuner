@@ -44,10 +44,11 @@ func (q pgxQuerier) Query(ctx context.Context, sql string, args ...any) ([]map[s
 
 // Adapter reads one PostgreSQL server.
 type Adapter struct {
-	q     querier
-	host  string
-	now   func() time.Time
-	close func(context.Context) error
+	q        querier
+	host     string
+	endpoint string // host:port connected to
+	now      func() time.Time
+	close    func(context.Context) error
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -72,7 +73,11 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	if err != nil {
 		return nil, connectError(err)
 	}
-	return &Adapter{q: pgxQuerier{conn}, host: cfg.Host, now: time.Now, close: conn.Close}, nil
+	info := conn.PgConn().ConnectionInfo()
+	return &Adapter{
+		q: pgxQuerier{conn}, host: cfg.Host, endpoint: endpoint(info.Host, info.Port),
+		now: time.Now, close: conn.Close,
+	}, nil
 }
 
 // connConfig parses the connection settings. When the target sets no sslmode,

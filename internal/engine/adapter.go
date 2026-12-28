@@ -56,6 +56,7 @@ type InspectResult struct {
 	ManagedService    string // empty when self-managed
 	MissingPrivileges []Privilege
 	Uptime            time.Duration
+	Server            Identity // the connected server
 }
 
 // Snapshot is a set of metrics read at one point in time.
@@ -65,6 +66,7 @@ type Snapshot struct {
 	Warnings    []string
 	CollectedAt time.Time
 	Uptime      time.Duration
+	Server      Identity // the server a live read came from
 	// Window is the age of the cumulative statistics when they were reset
 	// after server start; zero means they cover the whole uptime.
 	Window time.Duration

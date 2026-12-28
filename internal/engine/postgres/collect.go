@@ -98,6 +98,9 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		return engine.Snapshot{}, fmt.Errorf("read uptime: %w", err)
 	}
 	snap.Uptime = seconds(up["uptime_seconds"])
+	if snap.Server, err = a.identity(ctx); err != nil {
+		return engine.Snapshot{}, err
+	}
 
 	add := func(name, sql string) error {
 		row, err := a.one(ctx, sql)

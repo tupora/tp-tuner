@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,13 +23,43 @@ type snapshotList struct {
 	Target         string         `json:"target"`
 	Count          int            `json:"count"`
 	CoveredSeconds float64        `json:"covered_seconds"`
+	Servers        []serverInfo   `json:"servers"`
 	Snapshots      []snapshotInfo `json:"snapshots"`
+}
+
+// serverInfo is one server, or one address of it, that a target's snapshots
+// were taken from.
+type serverInfo struct {
+	ID       string `json:"server_id"`
+	Endpoint string `json:"endpoint"`
+	Role     string `json:"role"`
+	Count    int    `json:"count"`
 }
 
 type snapshotInfo struct {
 	CollectedAt   time.Time `json:"collected_at"`
 	UptimeSeconds float64   `json:"uptime_seconds"`
 	Metrics       int       `json:"metrics"`
+	ServerID      string    `json:"server_id"`
+	Endpoint      string    `json:"endpoint"`
+	Role          string    `json:"role"`
+	Instance      string    `json:"instance"`
+}
+
+// servers counts the snapshots per server, in the order they first appear.
+func servers(infos []store.Info) []serverInfo {
+	out := []serverInfo{}
+	at := map[serverInfo]int{}
+	for _, i := range infos {
+		key := serverInfo{ID: i.Server.ID, Endpoint: i.Server.Endpoint, Role: i.Server.Role}
+		n, ok := at[key]
+		if !ok {
+			n = len(out)
+			at[key], out = n, append(out, key)
+		}
+		out[n].Count++
+	}
+	return out
 }
 
 func newSnapshotsCmd() *cobra.Command {
@@ -63,7 +94,7 @@ func newSnapshotsCmd() *cobra.Command {
 				return err
 			}
 
-			list := snapshotList{Target: args[0], Count: len(infos), Snapshots: []snapshotInfo{}}
+			list := snapshotList{Target: args[0], Count: len(infos), Servers: servers(infos), Snapshots: []snapshotInfo{}}
 			var covered time.Duration
 			if len(infos) > 0 {
 				covered = infos[len(infos)-1].CollectedAt.Sub(infos[0].CollectedAt)
@@ -72,6 +103,7 @@ func newSnapshotsCmd() *cobra.Command {
 			for _, i := range infos {
 				list.Snapshots = append(list.Snapshots, snapshotInfo{
 					CollectedAt: i.CollectedAt, UptimeSeconds: i.Uptime.Seconds(), Metrics: i.Metrics,
+					ServerID: i.Server.ID, Endpoint: i.Server.Endpoint, Role: i.Server.Role, Instance: i.Server.Instance,
 				})
 			}
 			if format == report.FormatJSON {
@@ -91,13 +123,13 @@ func newSnapshotsCmd() *cobra.Command {
 func writeSnapshotTable(out io.Writer, list snapshotList, covered time.Duration) error {
 	if list.Count > 0 {
 		w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-		if _, err := fmt.Fprintln(w, "COLLECTED AT\tUPTIME\tMETRICS"); err != nil {
+		if _, err := fmt.Fprintln(w, "COLLECTED AT\tUPTIME\tMETRICS\tROLE\tENDPOINT"); err != nil {
 			return err
 		}
 		for _, s := range list.Snapshots {
 			uptime := time.Duration(s.UptimeSeconds * float64(time.Second)).Round(time.Second)
-			if _, err := fmt.Fprintf(w, "%s\t%s\t%d\n",
-				s.CollectedAt.Format(time.RFC3339), uptime, s.Metrics); err != nil {
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n",
+				s.CollectedAt.Format(time.RFC3339), uptime, s.Metrics, s.Role, s.Endpoint); err != nil {
 				return err
 			}
 		}
@@ -105,6 +137,22 @@ func writeSnapshotTable(out io.Writer, list snapshotList, covered time.Duration)
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(out, "%d snapshot(s) of %s covering %s\n", list.Count, list.Target, covered.Round(time.Second))
-	return err
+	if _, err := fmt.Fprintf(out, "%d snapshot(s) of %s covering %s\n",
+		list.Count, list.Target, covered.Round(time.Second)); err != nil {
+		return err
+	}
+	if len(list.Servers) < 2 {
+		return nil
+	}
+	if _, err := fmt.Fprintf(out, "warning: these snapshots come from %d servers or addresses; "+
+		"recommend uses only those of the server it connects to:\n", len(list.Servers)); err != nil {
+		return err
+	}
+	for _, s := range list.Servers {
+		if _, err := fmt.Fprintf(out, "  %s %s, server ID %s: %d snapshot(s)\n",
+			s.Role, s.Endpoint, cmp.Or(s.ID, "unknown"), s.Count); err != nil {
+			return err
+		}
+	}
+	return nil
 }

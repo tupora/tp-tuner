@@ -111,6 +111,35 @@ func TestSnapshotWithoutMetrics(t *testing.T) {
 	}
 }
 
+// Two snapshots in one millisecond are both kept, in the order they were saved.
+func TestSameMillisecondAndServerIdentity(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t)
+	servers := []engine.Identity{
+		{ID: "7", Endpoint: "db:5432", Role: engine.RolePrimary, Instance: "start-1"},
+		{ID: "8", Endpoint: "other:5432", Role: engine.RoleReplica, Instance: "start-2"},
+	}
+	for i, server := range servers {
+		snap := engine.Snapshot{CollectedAt: t0, Metrics: map[string]float64{"c": float64(i), "g": 7}, Server: server}
+		if err := s.Save(ctx, "a", "postgres", snap, kinds); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := s.List(ctx, "a", time.Time{}, time.Time{})
+	if err != nil || len(list) != 2 || list[0].Server != servers[0] || list[1].Server != servers[1] {
+		t.Fatalf("List = %+v, %v", list, err)
+	}
+	series, err := s.Source("a").Series(ctx, time.Time{}, time.Time{})
+	if err != nil || len(series.Samples) != 2 {
+		t.Fatalf("Series = %+v, %v", series, err)
+	}
+	for i, sample := range series.Samples {
+		if sample.Server != servers[i] || sample.Metrics["c"] != float64(i) || len(sample.Metrics) != 2 {
+			t.Errorf("sample %d = %+v", i, sample)
+		}
+	}
+}
+
 func TestReadWhileOpenTwice(t *testing.T) {
 	s, path := newStore(t)
 	other, err := Open(path)

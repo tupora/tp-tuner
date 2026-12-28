@@ -23,6 +23,9 @@ const restartTolerance = 5 * time.Second
 // gapFactor is how many median intervals make an interval a gap.
 const gapFactor = 3
 
+// maxNamed is how many metric names a warning lists.
+const maxNamed = 5
+
 // ErrNeedTwoSamples is returned when there are too few samples for a delta.
 var ErrNeedTwoSamples = errors.New("at least two samples are needed")
 
@@ -31,6 +34,23 @@ type Sample struct {
 	At      time.Time
 	Uptime  time.Duration // zero means unknown
 	Metrics map[string]float64
+	Server  engine.Identity // zero when the source cannot tell
+}
+
+// FilterServer keeps the samples of the connected server. It also says why the
+// others were left out, and how many of them there are.
+func FilterServer(s Series, connected engine.Identity) (kept Series, excluded int, reasons []string) {
+	kept = Series{Kinds: s.Kinds}
+	seen := map[string]bool{}
+	for _, sample := range s.Samples {
+		if why := sample.Server.Mismatch(connected); why != "" {
+			excluded++
+			seen[why] = true
+			continue
+		}
+		kept.Samples = append(kept.Samples, sample)
+	}
+	return kept, excluded, slices.Sorted(maps.Keys(seen))
 }
 
 // Series is a set of samples of one server.
@@ -147,9 +167,13 @@ func Analyze(s Series) (Analysis, error) {
 		a.Warnings = append(a.Warnings, fmt.Sprintf(
 			"%d interval(s) are gaps longer than %d times the usual sampling interval", a.Gaps, gapFactor))
 	}
-	if len(undeclared) > 0 {
-		a.Warnings = append(a.Warnings, "ignored metrics of unknown kind: "+
-			strings.Join(slices.Sorted(maps.Keys(undeclared)), ", "))
+	if n := len(undeclared); n > 0 {
+		names := slices.Sorted(maps.Keys(undeclared))
+		if n > maxNamed {
+			names = append(names[:maxNamed], fmt.Sprintf("and %d more", n-maxNamed))
+		}
+		a.Warnings = append(a.Warnings, fmt.Sprintf("ignored %d metric(s) of unknown kind: %s",
+			n, strings.Join(names, ", ")))
 	}
 	return a, nil
 }
@@ -179,8 +203,12 @@ func medianInterval(samples []Sample) time.Duration {
 	return (lengths[mid-1] + lengths[mid]) / 2
 }
 
-// restarted compares the server start times seen by two samples.
+// restarted reports whether the two samples saw different server processes.
+// Without both instances it compares the server start times they imply.
 func restarted(prev, cur Sample) bool {
+	if prev.Server.Instance != "" && cur.Server.Instance != "" {
+		return prev.Server.Instance != cur.Server.Instance
+	}
 	if prev.Uptime <= 0 || cur.Uptime <= 0 {
 		return false
 	}

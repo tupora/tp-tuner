@@ -36,8 +36,13 @@ var migrations = []string{
     engine TEXT NOT NULL,
     collected_at INTEGER NOT NULL, -- unix ms UTC
     uptime_ms INTEGER NOT NULL,
-    UNIQUE(target, collected_at)
+    server_id TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    role TEXT NOT NULL,
+    instance TEXT NOT NULL
 );
+-- Not unique: two snapshots may fall in the same millisecond.
+CREATE INDEX snapshots_target_time ON snapshots(target, collected_at);
 CREATE TABLE metrics (
     snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
@@ -56,6 +61,7 @@ type Info struct {
 	CollectedAt time.Time
 	Uptime      time.Duration
 	Metrics     int // number of metrics
+	Server      engine.Identity
 }
 
 // DefaultPath returns $TP_TUNER_STORE, or snapshots.db under
@@ -184,8 +190,10 @@ func (s *Store) Save(ctx context.Context, target, engineName string, snap engine
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO snapshots (target, engine, collected_at, uptime_ms) VALUES (?, ?, ?, ?)`,
-		target, engineName, snap.CollectedAt.UnixMilli(), snap.Uptime.Milliseconds())
+		`INSERT INTO snapshots (target, engine, collected_at, uptime_ms, server_id, endpoint, role, instance)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		target, engineName, snap.CollectedAt.UnixMilli(), snap.Uptime.Milliseconds(),
+		snap.Server.ID, snap.Server.Endpoint, snap.Server.Role, snap.Server.Instance)
 	if err != nil {
 		return fmt.Errorf("save snapshot: %w", err)
 	}
@@ -225,10 +233,11 @@ func bounds(from, to time.Time) (low, high int64) {
 // inclusive, oldest first. A zero time leaves that side open.
 func (s *Store) List(ctx context.Context, target string, from, to time.Time) ([]Info, error) {
 	low, high := bounds(from, to)
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.collected_at, s.uptime_ms, count(m.name)
+	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.collected_at, s.uptime_ms,
+       s.server_id, s.endpoint, s.role, s.instance, count(m.name)
 FROM snapshots s LEFT JOIN metrics m ON m.snapshot_id = s.id
 WHERE s.target = ? AND s.collected_at BETWEEN ? AND ?
-GROUP BY s.id ORDER BY s.collected_at`, target, low, high)
+GROUP BY s.id ORDER BY s.collected_at, s.id`, target, low, high)
 	if err != nil {
 		return nil, fmt.Errorf("list snapshots: %w", err)
 	}
@@ -237,7 +246,8 @@ GROUP BY s.id ORDER BY s.collected_at`, target, low, high)
 	for rows.Next() {
 		var i Info
 		var at, uptime int64
-		if err := rows.Scan(&i.ID, &at, &uptime, &i.Metrics); err != nil {
+		if err := rows.Scan(&i.ID, &at, &uptime,
+			&i.Server.ID, &i.Server.Endpoint, &i.Server.Role, &i.Server.Instance, &i.Metrics); err != nil {
 			return nil, fmt.Errorf("list snapshots: %w", err)
 		}
 		i.CollectedAt = time.UnixMilli(at).UTC()
@@ -271,10 +281,11 @@ type source struct {
 
 func (s source) Series(ctx context.Context, from, to time.Time) (history.Series, error) {
 	low, high := bounds(from, to)
-	rows, err := s.store.db.QueryContext(ctx, `SELECT s.id, s.collected_at, s.uptime_ms, m.name, m.kind, m.value
+	rows, err := s.store.db.QueryContext(ctx, `SELECT s.id, s.collected_at, s.uptime_ms,
+       s.server_id, s.endpoint, s.role, s.instance, m.name, m.kind, m.value
 FROM snapshots s LEFT JOIN metrics m ON m.snapshot_id = s.id
 WHERE s.target = ? AND s.collected_at BETWEEN ? AND ?
-ORDER BY s.collected_at`, s.target, low, high)
+ORDER BY s.collected_at, s.id`, s.target, low, high)
 	if err != nil {
 		return history.Series{}, fmt.Errorf("read snapshots: %w", err)
 	}
@@ -285,7 +296,9 @@ ORDER BY s.collected_at`, s.target, low, high)
 		var id, at, uptime int64
 		var name, kind sql.NullString
 		var value sql.NullFloat64
-		if err := rows.Scan(&id, &at, &uptime, &name, &kind, &value); err != nil {
+		var server engine.Identity
+		if err := rows.Scan(&id, &at, &uptime,
+			&server.ID, &server.Endpoint, &server.Role, &server.Instance, &name, &kind, &value); err != nil {
 			return history.Series{}, fmt.Errorf("read snapshots: %w", err)
 		}
 		if len(series.Samples) == 0 || id != last {
@@ -294,6 +307,7 @@ ORDER BY s.collected_at`, s.target, low, high)
 				At:      time.UnixMilli(at).UTC(),
 				Uptime:  time.Duration(uptime) * time.Millisecond,
 				Metrics: map[string]float64{},
+				Server:  server,
 			})
 		}
 		if !name.Valid {

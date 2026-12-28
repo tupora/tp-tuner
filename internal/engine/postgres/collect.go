@@ -5,12 +5,14 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 const (
@@ -30,8 +32,9 @@ const (
        coalesce(sum(deadlocks), 0)::float8 AS deadlocks,
        CASE WHEN bool_or(stats_reset IS NULL AND datid <> 0
                          AND xact_commit + xact_rollback + blks_hit + blks_read > 0)
-                 AND coalesce(max(stats_reset) <= now() - interval '24 hours', true) THEN 0
-            ELSE coalesce(extract(epoch FROM now() - max(stats_reset)), 0)
+                 AND coalesce(max(stats_reset) FILTER (WHERE datid <> 0)
+                              <= now() - interval '24 hours', true) THEN 0
+            ELSE coalesce(extract(epoch FROM now() - max(stats_reset) FILTER (WHERE datid <> 0)), 0)
        END::float8 AS stats_age_seconds,
        coalesce(extract(epoch FROM now() - max(stats_reset)
            FILTER (WHERE datname = current_database())), 0)::float8 AS current_age_seconds
@@ -43,13 +46,15 @@ FROM pg_stat_database`
        buffers_checkpoint::float8 AS buffers_checkpoint,
        buffers_clean::float8 AS buffers_clean,
        buffers_backend::float8 AS buffers_backend,
-       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds
+       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds,
+       coalesce(extract(epoch FROM stats_reset), 0)::float8 AS reset_at
 FROM pg_stat_bgwriter`
 
 	checkpointerSQL = `SELECT num_timed::float8 AS num_timed,
        num_requested::float8 AS num_requested,
        buffers_written::float8 AS buffers_written,
-       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds
+       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds,
+       coalesce(extract(epoch FROM stats_reset), 0)::float8 AS reset_at
 FROM pg_stat_checkpointer`
 
 	// Only columns present in every version from 14 on.
@@ -57,7 +62,8 @@ FROM pg_stat_checkpointer`
        wal_fpi::float8 AS wal_fpi,
        wal_bytes::float8 AS wal_bytes,
        wal_buffers_full::float8 AS wal_buffers_full,
-       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds
+       coalesce(extract(epoch FROM now() - stats_reset), 0)::float8 AS stats_age_seconds,
+       coalesce(extract(epoch FROM stats_reset), 0)::float8 AS reset_at
 FROM pg_stat_wal`
 
 	ioSQL = `SELECT coalesce(sum(reads), 0)::float8 AS reads,
@@ -65,7 +71,8 @@ FROM pg_stat_wal`
        coalesce(sum(extends), 0)::float8 AS extends,
        coalesce(sum(hits), 0)::float8 AS hits,
        coalesce(sum(evictions), 0)::float8 AS evictions,
-       coalesce(extract(epoch FROM now() - max(stats_reset)), 0)::float8 AS stats_age_seconds
+       coalesce(extract(epoch FROM now() - max(stats_reset)), 0)::float8 AS stats_age_seconds,
+       coalesce(extract(epoch FROM max(stats_reset)), 0)::float8 AS reset_at
 FROM pg_stat_io`
 
 	statementsSchemaSQL = `SELECT n.nspname AS schema
@@ -85,8 +92,13 @@ FROM %s`
 // For pg_stat_database it is zero, meaning unknown, when any database with
 // activity has no stats_reset, unless another was reset under 24h ago: that
 // age is known to be young and must not be hidden. datid 0, the shared
-// catalogs, is ignored: no ordinary reset gives it one.
+// catalogs, takes no part: it is not a database, and a reset of one of its
+// tables' counters stamps it while the databases keep their age.
 const ageColumn = "stats_age_seconds"
+
+// resetColumn is when a cluster-wide view was reset, in seconds since the
+// epoch. It is what recognizes crash recovery; see crashAge.
+const resetColumn = "reset_at"
 
 // currentAgeColumn is the age of the current database's statistics. It becomes
 // Snapshot.Window, so that a reset of another database only affects what rests
@@ -107,6 +119,23 @@ var collectors = []collector{
 	{name: "pg_stat_io", sql: ioSQL, minMajor: 16},
 }
 
+// crashAge returns the age of statistics that all began at one moment under
+// 24h ago. Since PostgreSQL 15 a crash discards every statistic and leaves the
+// databases without a stats_reset, while the postmaster start time does not
+// change. What shows it is that crash recovery, like initdb, stamps the
+// cluster-wide views with one timestamp.
+//
+// A view reset by hand has its own moment. pg_stat_reset_shared() without an
+// argument (17 and later) takes a timestamp per kind, usually microseconds
+// apart; should they all agree, low confidence for 24h is acceptable. The
+// limit: after a view is reset by hand, an earlier crash is no longer seen.
+func crashAge(moments []float64, age time.Duration) (time.Duration, bool) {
+	if len(moments) < 2 || slices.Min(moments) != slices.Max(moments) {
+		return 0, false
+	}
+	return age, age > 0 && age < safety.MinWindow
+}
+
 // Collect reads the statistics views available on the server's version.
 // Metrics are keyed "<view>.<column>". pg_stat_database is required; a
 // failure in any other view is reported as a warning.
@@ -122,6 +151,9 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	}
 	snap.Uptime = seconds(up["uptime_seconds"])
 
+	var moments []float64 // of the cluster-wide views
+	var momentAge time.Duration
+
 	add := func(name, sql string) error {
 		row, err := a.one(ctx, sql)
 		if err != nil {
@@ -133,9 +165,13 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		if age, ok := row[currentAgeColumn]; ok {
 			snap.Window = seconds(age)
 		}
+		if at, ok := number(row[resetColumn]); ok {
+			moments = append(moments, at)
+			momentAge = seconds(row[ageColumn])
+		}
 		for column, value := range row {
 			// Only the database age was ever a metric.
-			if column == currentAgeColumn || column == ageColumn && name != "pg_stat_database" {
+			if column == currentAgeColumn || column == resetColumn || column == ageColumn && name != "pg_stat_database" {
 				continue
 			}
 			if n, ok := number(value); ok {
@@ -169,6 +205,16 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 		if err := add(c.name, c.sql); err != nil {
 			warn(c.name, err)
+		}
+	}
+
+	// A database whose start is unknown is as young as what a crash left.
+	if age, ok := crashAge(moments, momentAge); ok && v.major >= 15 {
+		if snap.Windows["pg_stat_database"] == 0 {
+			snap.Windows["pg_stat_database"] = age
+		}
+		if snap.Window == 0 {
+			snap.Window = age
 		}
 	}
 	return snap, ctx.Err()

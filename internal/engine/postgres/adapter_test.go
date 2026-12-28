@@ -469,6 +469,59 @@ func TestOpenLeadsWithTheRealCause(t *testing.T) {
 	}
 }
 
+// Crash recovery stamps every cluster-wide view at one moment and leaves the
+// databases without stats_reset.
+func TestCollectAfterCrashRecovery(t *testing.T) {
+	const moment = 1.7e9
+	young, old := time.Minute, 48*time.Hour
+	for _, tc := range []struct {
+		name             string
+		age              time.Duration
+		walMoment        float64
+		database         time.Duration
+		wantDB, wantThis time.Duration
+	}{
+		{name: "one young moment", age: young, walMoment: moment, wantDB: young, wantThis: young},
+		{name: "one view reset by hand", age: young, walMoment: moment + 0.000002},
+		{name: "one old moment", age: old, walMoment: moment},
+		{name: "database starts known", age: young, walMoment: moment, database: time.Second,
+			wantDB: time.Second, wantThis: time.Second},
+	} {
+		q := server(17)
+		q.results[databaseSQL][0]["stats_age_seconds"] = tc.database.Seconds()
+		q.results[databaseSQL][0]["current_age_seconds"] = tc.database.Seconds()
+		for sql, at := range map[string]float64{checkpointerSQL: moment, walSQL: tc.walMoment, ioSQL: moment} {
+			q.results[sql][0]["stats_age_seconds"] = tc.age.Seconds()
+			q.results[sql][0]["reset_at"] = at
+		}
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Windows["pg_stat_database"]; got != tc.wantDB || snap.Window != tc.wantThis {
+			t.Errorf("%s: database window = %v and %v, want %v and %v", tc.name, got, snap.Window, tc.wantDB, tc.wantThis)
+		}
+		if _, ok := snap.Metrics["pg_stat_wal.reset_at"]; ok {
+			t.Errorf("%s: the reset moment is reported as a metric", tc.name)
+		}
+	}
+	for _, sql := range []string{bgwriterSQL, checkpointerSQL, walSQL, ioSQL} {
+		if !strings.Contains(sql, "AS reset_at") {
+			t.Errorf("query does not read the reset moment: %s", sql)
+		}
+	}
+
+	// One view says nothing about what the others share.
+	q := server(15)
+	q.results[bgwriterSQL][0]["stats_age_seconds"] = young.Seconds()
+	q.results[bgwriterSQL][0]["reset_at"] = moment
+	q.results[databaseSQL][0]["stats_age_seconds"] = 0.0
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil || snap.Windows["pg_stat_database"] != 0 {
+		t.Errorf("single view: database window = %v, %v", snap.Windows["pg_stat_database"], err)
+	}
+}
+
 func TestInspectRoleNotInherited(t *testing.T) {
 	for major, fix := range map[int]string{
 		15: "ALTER ROLE <tuning role> INHERIT",

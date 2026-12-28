@@ -520,7 +520,7 @@ WHERE VARIABLE_NAME = 'innodb_buffer_pool_size'`)
 			defer cancel()
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=1G", "--innodb-buffer-pool-instances=4")
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4)
-			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "SET PERSIST_ONLY") {
+			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "gives finer steps: SET PERSIST_ONLY") {
 				t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
 			}
 			execAll(ctx, t, server.root(ctx, t), "SET PERSIST_ONLY innodb_buffer_pool_size = 640 * 1048576")
@@ -547,7 +547,7 @@ func TestMySQLBufferPoolCutConfiguredChunk(t *testing.T) {
 			}
 			fillPool(ctx, t, conn, 9)
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
-			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "innodb_buffer_pool_chunk_size") {
+			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "next start's innodb_buffer_pool_chunk_size cannot be told") {
 				t.Errorf("record = %+v, warnings %q", r, report.Warnings)
 			}
 			// Control: a multiple of the running chunk does not survive a restart.
@@ -642,7 +642,6 @@ func TestMySQLBufferPoolTruncatedChunk(t *testing.T) {
 	}
 }
 
-// The rules bound max_connections by what open_files_limit leaves.
 // The server counts the host's CPUs, whatever its container is limited to.
 func TestMySQLBufferPoolLimitedContainer(t *testing.T) {
 	t.Parallel()
@@ -671,7 +670,8 @@ func TestMySQLBufferPoolLimitedContainer(t *testing.T) {
 	}
 }
 
-// A change waiting for a restart would move the sizes a restart keeps.
+// The next start takes a persisted value, so a pending change is sized for.
+// After RESET PERSIST that value cannot be told until a restart.
 func TestMySQLBufferPoolPendingChange(t *testing.T) {
 	t.Parallel()
 	for _, image := range mysqlImages {
@@ -684,18 +684,23 @@ func TestMySQLBufferPoolPendingChange(t *testing.T) {
 			fillPool(ctx, t, conn, 10)
 			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_instances = 4")
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
-			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "restart first") {
-				t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
+			pool, ok := find(report, "innodb_buffer_pool_size")
+			if !ok || pool.Recommended != "1536" {
+				t.Fatalf("record = %+v, warnings %q", pool, report.Warnings)
 			}
-			restart(ctx, t, server)
-			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
-			if warned(report, "restart first") {
-				t.Errorf("warnings %q", report.Warnings)
+			persistPool(ctx, t, server, pool.Recommended)
+			execAll(ctx, t, server.root(ctx, t), "RESET PERSIST")
+			// A pool too large for the host: a reduction does not depend on how full
+			// the pool is, which is empty after the restart.
+			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1536MB", 4)
+			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "RESET PERSIST") {
+				t.Errorf("record = %+v, warnings %q", r, report.Warnings)
 			}
 		})
 	}
 }
 
+// The rules bound max_connections by what open_files_limit leaves.
 func TestMySQLOpenFilesLimit(t *testing.T) {
 	t.Parallel()
 	for _, image := range mysqlImages {

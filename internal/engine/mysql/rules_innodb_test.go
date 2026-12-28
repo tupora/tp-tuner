@@ -46,6 +46,14 @@ func fixture(t *testing.T) rules.Input {
 	for _, source := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource} {
 		settings[source] = engine.Setting{Value: "COMPILED"}
 	}
+	// The thread counts of a server with up to 9 CPUs.
+	for name, source := range map[string]string{
+		"innodb_read_io_threads":       safety.MySQLReadIOSource,
+		"innodb_parallel_read_threads": safety.MySQLParallelSource,
+	} {
+		settings[name], settings[source] = engine.Setting{Value: "4"}, engine.Setting{Value: "COMPILED"}
+	}
+	settings[safety.MySQLPersistedRead] = engine.Setting{Value: "yes"}
 	for _, name := range byteVariables {
 		if s, ok := settings[name]; ok {
 			s.Unit = "B"

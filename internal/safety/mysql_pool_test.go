@@ -15,7 +15,6 @@ func poolContext(t *testing.T, version string, ramMB, sizeMB, chunkMB, instances
 	c := mysqlContext(t)
 	c.Version = version
 	c.Host.RAMBytes = int64(ramMB) << 20
-	c.Host.CPUs = 8
 	for name, v := range map[string]int{
 		"innodb_buffer_pool_size": sizeMB << 20, "innodb_buffer_pool_chunk_size": chunkMB << 20,
 		"innodb_buffer_pool_instances": instances,
@@ -49,7 +48,7 @@ func TestMySQLPoolNoOnlineReductionBelow1GB(t *testing.T) {
 		// Nothing from 1 GB up is below the current size.
 		c = poolContext(t, version, 1024, 1024, 128, 4, file, compiled, file)
 		out, warnings := guardPool(c, 1024, 640)
-		if len(out) != 0 || !contains(warnings, "refuses a size below 1 GB with 4") || !contains(warnings, "SET PERSIST_ONLY") {
+		if len(out) != 0 || !contains(warnings, "fewer innodb_buffer_pool_instances or a smaller") || !contains(warnings, "SET PERSIST_ONLY") {
 			t.Errorf("%s: %+v %v", version, out, warnings)
 		}
 		// One instance can shrink below 1 GB.
@@ -76,7 +75,7 @@ func TestMySQLPoolConfiguredChunkMayBeCut(t *testing.T) {
 	} {
 		ctx := poolContext(t, "8.0.46", 3584, c.size, c.chunk, c.instances, c.source, file, file)
 		out, warnings := guardPool(ctx, c.size, 2*c.size)
-		if c.raise != (len(out) == 1) || c.raise == contains(warnings, "innodb_buffer_pool_chunk_size may have been configured") {
+		if c.raise != (len(out) == 1) || c.raise == contains(warnings, "innodb_buffer_pool_chunk_size cannot be told") {
 			t.Errorf("%s: %+v %v", c.name, out, warnings)
 		}
 	}
@@ -95,7 +94,7 @@ func TestMySQLPoolInstancesAmbiguousAbove1GB(t *testing.T) {
 	} {
 		ctx := poolContext(t, "8.0.46", 8192, c.size, 128, 1, c.source, compiled, file)
 		out, warnings := guardPool(ctx, c.size, 2*c.size)
-		if len(out) != 0 || !contains(warnings, "innodb_buffer_pool_instances") || !contains(warnings, "configured 1") {
+		if len(out) != 0 || !contains(warnings, "innodb_buffer_pool_instances") || !contains(warnings, "cannot be told") {
 			t.Errorf("%s: %+v %v", c.name, out, warnings)
 		}
 	}
@@ -149,92 +148,143 @@ func notes(recs []recommend.Recommendation) []string {
 	return recs[0].Notes
 }
 
-// Q1: the server counts the host's CPUs, whatever a container is limited to.
+// Q1: the server counts the host's CPUs, whatever a container is limited to;
+// its thread counts show them.
 func TestMySQLPoolServerCPUs(t *testing.T) {
 	for _, c := range []struct {
-		name                    string
-		cpus, readers, parallel int
-		want                    string
+		name              string
+		readers, parallel int
+		want              string
 	}{
-		// An 8 CPU host: 1 or 2 instances, so multiples of 256 MB.
-		{"cpuset of 4", 4, 4, 4, "1536"},
-		{"quota of 2", 2, 4, 4, "1536"},
+		// Up to 9 CPUs: 1 or 2 instances, so multiples of 256 MB.
+		{"8 CPUs", 4, 4, "1536"},
 		// 16 CPUs: 4 instances, multiples of 512 MB.
-		{"16 CPUs", 4, 8, 4, "1536"},
+		{"16 CPUs", 8, 4, "1536"},
 		// 24 CPUs: 6 instances, multiples of 768 MB.
-		{"24 CPUs", 4, 12, 4, "1536"},
+		{"24 CPUs", 12, 4, "1536"},
 		// 40 CPUs: 10 instances, or the 6 that 1536 MB has chunks for.
-		{"40 CPUs", 4, 20, 5, "1536"},
-		{"CPUs unknown", 0, 4, 4, "1536"},
+		{"40 CPUs", 20, 5, "1536"},
 	} {
 		ctx := threads(poolContext(t, "8.4.13", 4096, 896, 128, 1, file, compiled, compiled), c.readers, c.parallel)
-		ctx.Host.CPUs = c.cpus
-		out, warnings := guardPool(ctx, 896, 1664)
-		if len(out) != 1 || out[0].Recommended != c.want || contains(notes(out), "CPU count") {
+		if out, warnings := guardPool(ctx, 896, 1664); len(out) != 1 || out[0].Recommended != c.want {
 			t.Errorf("%s: %+v %v", c.name, out, warnings)
 		}
 	}
-	// Configured threads say nothing: the tool's count and the running number
-	// of instances are all there is.
-	for _, cpus := range []int{0, 8} {
-		ctx := threads(poolContext(t, "8.4.13", 4096, 896, 128, 1, file, compiled, compiled), 4, 4)
-		ctx.Current[MySQLReadIOSource] = Setting{Value: file}
-		ctx.Host.CPUs = cpus
-		if out, warnings := guardPool(ctx, 896, 1664); len(out) != 1 || !contains(notes(out), "CPU count") {
-			t.Errorf("configured, %d CPUs: %+v %v", cpus, out, warnings)
+	// Configured read threads say nothing, and a parallel count of 4 only that
+	// there are at most 39 CPUs.
+	ctx := threads(poolContext(t, "8.4.13", 4096, 896, 128, 1, file, compiled, compiled), 4, 4)
+	ctx.Current[MySQLReadIOSource] = Setting{Value: file}
+	if out, warnings := guardPool(ctx, 896, 1664); len(out) != 0 ||
+		!contains(warnings, "next start's innodb_buffer_pool_instances cannot be told") {
+		t.Errorf("configured: %+v %v", out, warnings)
+	}
+}
+
+// R1: a persisted value is what the next start takes, pending or applied.
+func TestMySQLPoolPersistedValues(t *testing.T) {
+	const instances, chunk = "innodb_buffer_pool_instances", "innodb_buffer_pool_chunk_size"
+	for _, c := range []struct {
+		name                           string
+		version                        string
+		size, chunk, running, proposed int
+		settings                       map[string]string
+		want, warning                  string
+	}{
+		// A pending 4 makes 512 MB steps.
+		{"pending", "8.0.46", 1024, 128, 2, 1792, map[string]string{instances + MySQLPersisted: "4"}, "1536", ""},
+		// A pending default is 8 instances on 8.0: 1536 MB would become 2048.
+		{"pending default", "8.0.46", 1024, 128, 2, 2048, map[string]string{instances + MySQLPersisted: "0"}, "2048", ""},
+		{"pending default, none", "8.0.46", 1024, 128, 2, 1792,
+			map[string]string{instances + MySQLPersisted: "0"}, "", "dropped"},
+		{"applied", "8.0.46", 1520, 190, 4, 3040, map[string]string{
+			chunk + MySQLPersisted: "200000000", instances + MySQLPersisted: "4",
+			MySQLChunkSource: "PERSISTED", MySQLInstancesSource: "PERSISTED"}, "3040", ""},
+		// Below 1 GB one instance runs whatever is persisted: nothing is unknown.
+		{"below 1 GB", "8.0.46", 512, 128, 1, 1024, map[string]string{
+			instances + MySQLPersisted: "8", MySQLInstancesSource: "PERSISTED"}, "1024", ""},
+		{"not loaded", "8.0.46", 1024, 128, 2, 1792, map[string]string{
+			instances + MySQLPersisted: "0", "persisted_globals_load": "OFF"}, "1792", ""},
+		{"reset", "8.0.46", 1024, 128, 2, 2048,
+			map[string]string{MySQLInstancesSource: "PERSISTED"}, "", "RESET PERSIST), so its value at the next start"},
+		{"rows unread", "8.0.46", 1024, 128, 2, 1792,
+			map[string]string{MySQLPersistedRead: ""}, "", "could not be read"},
+		{"8.4 crashes on 0", "8.4.13", 1024, 128, 2, 2048,
+			map[string]string{instances + MySQLPersisted: "0"}, "", "crashes at startup"},
+	} {
+		ctx := poolContext(t, c.version, 8192, c.size, c.chunk, c.running, file, compiled, compiled)
+		if c.running > 1 {
+			ctx.Current[MySQLInstancesSource] = Setting{Value: file}
+		}
+		for name, v := range c.settings {
+			ctx.Current[name] = Setting{Value: v}
+		}
+		out, warnings := guardPool(ctx, c.size, c.proposed)
+		var got string
+		if len(out) == 1 {
+			got = out[0].Recommended
+		}
+		if got != c.want || c.warning != "" && !contains(warnings, c.warning) || c.warning == "" && len(warnings) != 0 {
+			t.Errorf("%s: %q %q", c.name, got, warnings)
 		}
 	}
 }
 
-// Q2: a change waiting for a restart moves every size.
-func TestMySQLPoolPendingChange(t *testing.T) {
-	for name, value := range map[string]string{
-		"innodb_buffer_pool_instances": "4", "innodb_buffer_pool_chunk_size": "268435456",
+// R2: each piece of CPU evidence counts, whatever the others.
+func TestMySQLPoolCPUEvidence(t *testing.T) {
+	// 48 CPUs with configured read threads: the parallel ones say 12 or 13.
+	ctx := threads(poolContext(t, "8.4.13", 16384, 1024, 128, 4, file, compiled, compiled), 8, 6)
+	ctx.Current[MySQLReadIOSource] = Setting{Value: file}
+	if out, warnings := guardPool(ctx, 1024, 4096); len(out) != 1 || out[0].Recommended != "3072" {
+		t.Errorf("parallel threads: %+v %v", out, warnings)
+	}
+	// 32 instances are far fewer than half of 512 chunks: a quarter of the
+	// CPUs is 32 exactly, though 64 read threads only say 32 or more.
+	ctx = threads(poolContext(t, "8.4.13", 524288, 65536, 128, 32, file, compiled, compiled), 64, 16)
+	ctx.Current[MySQLParallelSource] = Setting{Value: file}
+	if out, warnings := guardPool(ctx, 65536, 131072); len(out) != 1 || out[0].Recommended != "131072" {
+		t.Errorf("instances: %+v %v", out, warnings)
+	}
+	// Set online, the running number only bounds it from below.
+	ctx.Current[MySQLSizeSource] = Setting{Value: "DYNAMIC"}
+	if low, high := mysqlPool(ctx).quarters(); low != 32 || high != 64 {
+		t.Errorf("quarters = %d to %d", low, high)
+	}
+}
+
+// R3: a chunk that startup cannot have cut is as configured.
+func TestMySQLPoolChunkNeverCut(t *testing.T) {
+	for name, ctx := range map[string]Context{
+		"8.4 default instances": poolContext(t, "8.4.13", 16384, 2048, 128, 4, "DYNAMIC", file, compiled),
+		"product below 1 GB":    poolContext(t, "8.0.46", 16384, 2048, 64, 8, "DYNAMIC", file, file),
 	} {
-		ctx := poolContext(t, "8.0.46", 4096, 1024, 128, 2, file, compiled, file)
-		ctx.Current[name+MySQLPersisted] = Setting{Value: value}
-		out, warnings := guardPool(ctx, 1024, 1792)
-		if len(out) != 0 || !contains(warnings, "restart first") || !contains(warnings, name+" = "+value) {
+		if out, warnings := guardPool(threads(ctx, 8, 4), 2048, 4096); len(out) != 1 || out[0].Recommended != "4096" {
 			t.Errorf("%s: %+v %v", name, out, warnings)
 		}
-	}
-	// Persisted and running: nothing is pending. Startup takes a chunk size
-	// down to whole megabytes.
-	ctx := poolContext(t, "8.0.46", 4096, 1520, 190, 4, file, "PERSISTED", "PERSISTED")
-	ctx.Current["innodb_buffer_pool_chunk_size"+MySQLPersisted] = Setting{Value: "200000000"}
-	ctx.Current["innodb_buffer_pool_instances"+MySQLPersisted] = Setting{Value: "4"}
-	if out, warnings := guardPool(ctx, 1520, 3040); len(out) != 1 || len(warnings) != 0 {
-		t.Errorf("applied: %+v %v", out, warnings)
 	}
 }
 
 // Q3: the reason given is the one that applies, with a next step.
 func TestMySQLPoolWithheldReasons(t *testing.T) {
+	const finer = "a smaller innodb_buffer_pool_chunk_size gives finer steps: SET PERSIST_ONLY one and restart"
 	for _, c := range []struct {
 		name              string
 		ctx               Context
 		current, proposed int
 		want              []string
 	}{
-		{"steps of 8 GB", poolContext(t, "8.0.46", 8192, 8192, 1024, 8, file, file, file), 8192, 5248,
-			[]string{"5248 MB would be kept after a restart", "SET PERSIST_ONLY"}},
-		{"steps of 4 GB", poolContext(t, "8.0.46", 4096, 4096, 64, 64, file, compiled, file), 4096, 2560,
-			[]string{"2560 MB would be kept after a restart"}},
+		{"steps of 8 GB", poolContext(t, "8.0.46", 8192, 8192, 1024, 8, file, compiled, file), 8192, 5248,
+			[]string{"fewer innodb_buffer_pool_instances or " + finer}},
 		{"100 MB pool", poolContext(t, "8.0.46", 4096, 100, 100, 1, file, compiled, compiled), 100, 128,
-			[]string{"128 MB would be kept after a restart"}},
-		{"refusal and unknown chunk", poolContext(t, "8.0.46", 1024, 1024, 128, 8, file, file, file), 1024, 640,
-			[]string{"refuses a size below 1 GB with 8", "check innodb_buffer_pool_chunk_size in my.cnf"}},
-		{"over budget", poolContext(t, "8.0.46", 1536, 1024, 128, 8, file, compiled, compiled), 1024, 1280,
-			[]string{"the memory budget leaves no room above the current size"}},
+			[]string{"; " + finer}},
+		{"unknown chunk", poolContext(t, "8.0.46", 1024, 1024, 128, 8, file, file, file), 1024, 640,
+			[]string{"next start's innodb_buffer_pool_chunk_size cannot be told"}},
 		{"instances", poolContext(t, "8.0.46", 4096, 1024, 128, 1, file, compiled, file), 1024, 2048,
-			[]string{"innodb_buffer_pool_instances may have been configured", "check innodb_buffer_pool_instances in my.cnf",
-				"choose the size by hand"}},
-		{"instances, grown online", poolContext(t, "8.0.46", 4096, 1024, 128, 1, "DYNAMIC", compiled, file), 1024, 2048,
-			[]string{"check innodb_buffer_pool_instances in my.cnf", "restarting and running again may settle it"}},
+			[]string{"next start's innodb_buffer_pool_instances cannot be told",
+				"SET PERSIST_ONLY innodb_buffer_pool_instances to the value you mean"}},
 	} {
 		out, warnings := guardPool(c.ctx, c.current, c.proposed)
-		if len(out) != 0 {
-			t.Errorf("%s: %+v", c.name, out)
+		if len(out) != 0 || len(warnings) != 1 {
+			t.Errorf("%s: %+v %q", c.name, out, warnings)
 		}
 		for _, want := range c.want {
 			if !contains(warnings, want) {
@@ -249,40 +299,28 @@ func TestMySQLPoolUnknownDoesNotOverCut(t *testing.T) {
 	for _, size := range []int{1792, 1920} {
 		ctx := poolContext(t, "8.0.46", 2048, size, 128, 1, "DYNAMIC", compiled, file)
 		out, warnings := guardPool(ctx, size, 1280)
-		if len(out) != 0 || !contains(warnings, "check innodb_buffer_pool_instances in my.cnf") {
+		if len(out) != 0 || !contains(warnings, "SET PERSIST_ONLY innodb_buffer_pool_instances") {
 			t.Errorf("%d: %+v %v", size, out, warnings)
 		}
 	}
 }
 
-// Q5: a source that could not be read may be either. Each case depends on one.
+// Q5: with an unread source no size is given, whatever it would have been.
 func TestMySQLPoolMissingSources(t *testing.T) {
 	for _, c := range []struct {
 		name              string
 		ctx               Context
 		current, proposed int
-		want, warning     string
 	}{
-		// Only the default of 8 instances would turn 3584 MB into 4096.
-		{"instances may be default", poolContext(t, "8.0.46", 8192, 2048, 128, 4, file, compiled, ""),
-			2048, 3584, "3072", "could not be read"},
-		// 2048 MB would be kept by the default but not by 12 instances.
-		{"instances may be configured", poolContext(t, "8.0.46", 8192, 1536, 128, 12, file, compiled, ""),
-			1536, 2560, "", "where innodb_buffer_pool_instances comes from could not be read"},
-		// Only the default chunk would turn 576 MB into 640.
-		{"chunk may be default", poolContext(t, "8.0.46", 1024, 384, 64, 1, file, "", compiled),
-			384, 576, "512", "could not be read"},
-		// Only a configured chunk that startup cut would move 2048 MB.
-		{"chunk may be configured", poolContext(t, "8.0.46", 8192, 1024, 128, 8, file, "", compiled),
-			1024, 2048, "", "innodb_buffer_pool_chunk_size may have been configured"},
+		{"instances may be default", poolContext(t, "8.0.46", 8192, 2048, 128, 4, file, compiled, ""), 2048, 3584},
+		{"instances may be configured", poolContext(t, "8.0.46", 8192, 1536, 128, 12, file, compiled, ""), 1536, 2560},
+		{"chunk may be default", poolContext(t, "8.0.46", 1024, 384, 64, 1, file, "", compiled), 384, 576},
+		{"chunk may be configured", poolContext(t, "8.0.46", 8192, 1024, 128, 8, file, "", compiled), 1024, 2048},
+		{"size", poolContext(t, "8.0.46", 8192, 1024, 128, 8, "", compiled, compiled), 1024, 2048},
 	} {
-		out, warnings := guardPool(c.ctx, c.current, c.proposed)
-		var got string
-		if len(out) == 1 {
-			got = out[0].Recommended
-		}
-		if got != c.want || !contains(warnings, c.warning) || !contains(warnings, "could not be read") {
-			t.Errorf("%s: %q %q", c.name, got, warnings)
+		if out, warnings := guardPool(c.ctx, c.current, c.proposed); len(out) != 0 || len(warnings) != 1 ||
+			!contains(warnings, "could not be read") || !contains(warnings, "make both readable") {
+			t.Errorf("%s: %+v %q", c.name, out, warnings)
 		}
 	}
 }
@@ -297,24 +335,43 @@ func TestMySQLPoolParallelThreadsNarrowCPUs(t *testing.T) {
 	}
 }
 
-// A budget that cannot be checked does not rule a restart size out.
-func TestMySQLPoolNamedSizeWithoutBudget(t *testing.T) {
-	ctx := poolContext(t, "8.0.46", 4096, 100, 100, 1, file, compiled, compiled)
-	delete(ctx.Current, "join_buffer_size")
-	if _, warnings := guardPool(ctx, 100, 128); !contains(warnings, "128 MB would be kept after a restart") {
-		t.Errorf("%v", warnings)
+// R4: nothing is named for a restart that the rest of the report could take
+// away, and the budget's own reason stands.
+func TestMySQLPoolSettledWithTheReport(t *testing.T) {
+	pool := func(current, proposed string) recommend.Recommendation {
+		return rec("innodb_buffer_pool_size", current, proposed, "MB")
+	}
+	// 32 instances grow by 1 GB, past the budget.
+	ctx := poolContext(t, "8.0.46", 4096, 1024, 32, 32, file, compiled, file)
+	ctx.RAMRatio = 0.445
+	out, warnings := guardMemoryMySQL([]recommend.Recommendation{pool("1024", "2048"),
+		rec("max_connections", "151", "300", "")}, ctx)
+	if len(out) != 1 || !contains(warnings, "innodb_buffer_pool_size: increase dropped to keep memory within") ||
+		contains(warnings, "after a restart") {
+		t.Errorf("over budget: %+v %v", out, warnings)
 	}
 }
 
-// Q3: a size the memory budget allows only after a restart is named too.
-func TestMySQLPoolNamedSizeUnderBudget(t *testing.T) {
-	// 32 instances grow by 1 GB, past the budget; a restart can cut the chunk.
-	// 0.445 of 4 GB leaves 1539 MB beside the connections.
-	ctx := poolContext(t, "8.0.46", 4096, 1024, 32, 32, file, compiled, file)
-	ctx.RAMRatio = 0.445
-	out, warnings := guardMemoryMySQL([]recommend.Recommendation{
-		rec("innodb_buffer_pool_size", "1024", "2048", "MB")}, ctx)
-	if len(out) != 0 || !contains(warnings, "of RAM; 1536 MB would be kept after a restart") {
+// R6: the way to set a setting is SET PERSIST_ONLY, which overrides the files
+// and the command line, unless persisted values are not loaded.
+func TestMySQLPoolRestartHint(t *testing.T) {
+	ctx := poolContext(t, "8.0.46", 4096, 100, 100, 1, file, compiled, compiled)
+	_, warnings := guardPool(ctx, 100, 128)
+	if !contains(warnings, "SET PERSIST_ONLY one and restart") || contains(warnings, "my.cnf") {
+		t.Errorf("%v", warnings)
+	}
+	ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+	_, warnings = guardPool(ctx, 100, 128)
+	if !contains(warnings, "startup options (persisted_globals_load is OFF)") || contains(warnings, "PERSIST_ONLY") {
+		t.Errorf("not loaded: %v", warnings)
+	}
+}
+
+// R7: rather than below half of RAM, the next size above the target.
+func TestMySQLPoolNextSizeAboveTarget(t *testing.T) {
+	ctx := poolContext(t, "8.0.46", 1100, 1024, 256, 1, file, file, compiled)
+	if out, warnings := guardPool(ctx, 1024, 640); len(out) != 1 || out[0].Recommended != "768" ||
+		!contains(out[0].Notes, "above 640 MB") {
 		t.Errorf("%+v %v", out, warnings)
 	}
 }

@@ -13,41 +13,29 @@ import (
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
-// MySQLInstancesSource is the name under which the MySQL adapter reports where
-// innodb_buffer_pool_instances got its value, as performance_schema's
-// variables_info names it. It is missing when that could not be read.
-const MySQLInstancesSource = "innodb_buffer_pool_instances.source"
-
-// MySQLChunkSource is the same for innodb_buffer_pool_chunk_size.
-const MySQLChunkSource = "innodb_buffer_pool_chunk_size.source"
-
-// MySQLReadIOSource and MySQLParallelSource are the same for the two thread
-// counts whose defaults 8.4 derives from the CPUs it sees.
-const (
-	MySQLReadIOSource   = "innodb_read_io_threads.source"
-	MySQLParallelSource = "innodb_parallel_read_threads.source"
-)
-
+// The sources are the names under which the MySQL adapter reports where a
+// variable got its value, as performance_schema's variables_info names it.
 // MySQLPersisted follows a variable's name to name its value in
-// performance_schema.persisted_variables, which the next start applies.
-const MySQLPersisted = ".persisted"
-
-// MySQLSizeSource is the same for innodb_buffer_pool_size. DYNAMIC means it
-// was set while the server was running.
-const MySQLSizeSource = poolKnob + ".source"
-
+// persisted_variables, which the next start takes over every other source.
 const (
-	poolKnob  = "innodb_buffer_pool_size"
-	poolChunk = 128 << 20 // innodb_buffer_pool_chunk_size by default
-	// Below this size the server starts with one instance, whatever was
-	// configured, and refuses to shrink to it online with more than one.
-	poolOneInstance = 1 << 30
-	// poolChunkStep is what a chunk size cut at startup is rounded up to.
-	poolChunkStep = 1 << 20
+	poolKnob          = "innodb_buffer_pool_size"
+	chunkVariable     = "innodb_buffer_pool_chunk_size"
+	instancesVariable = "innodb_buffer_pool_instances"
+
+	MySQLSizeSource      = poolKnob + ".source" // DYNAMIC once set online
+	MySQLChunkSource     = chunkVariable + ".source"
+	MySQLInstancesSource = instancesVariable + ".source"
+	MySQLReadIOSource    = "innodb_read_io_threads.source"
+	MySQLParallelSource  = "innodb_parallel_read_threads.source"
+	MySQLPersisted       = ".persisted"
+	MySQLPersistedRead   = "persisted_variables.read"
+
+	poolChunk       = 128 << 20 // innodb_buffer_pool_chunk_size by default
+	poolOneInstance = 1 << 30   // below it a server starts with one instance
+	poolChunkStep   = 1 << 20   // what a cut chunk size is rounded up to
 )
 
-// MySQLPool is a model of how a MySQL server sizes its buffer pool, as seen on
-// 8.0 and 8.4.
+// MySQLPool models how MySQL 8.0 and 8.4 size the buffer pool.
 //
 // Set online, the size is rounded up to a multiple of the running chunk size
 // times the running number of instances. With more than one instance a size
@@ -57,14 +45,19 @@ const (
 // instances: one below 1 GB, otherwise the configured number or the default.
 // The default is 8 before 8.4. From 8.4 it is half the number of chunks in the
 // pool, at most a quarter of the CPUs of the host, which ignores the cpuset
-// and quota of a container.
-// A chunk size whose product with that number exceeds the size is cut to the
-// size divided by the number. The size is then rounded up to a multiple of the
-// two.
+// and quota of a container. A chunk size whose product with that number
+// exceeds the size is cut to the size divided by the number. The size is then
+// rounded up to a multiple of the two.
+//
+// A size is given only when what the next start takes can be told from what the
+// server reports, and a server started with that keeps the size.
 type MySQLPool struct {
 	Version string
-	CPUs    int                      // of the database host; zero when unknown
 	Setting func(name string) string // server variables, in bytes where they are sizes
+}
+
+func mysqlPool(c Context) MySQLPool {
+	return MySQLPool{Version: c.Version, Setting: func(name string) string { return c.Current[name].Value }}
 }
 
 func (p MySQLPool) number(name string, fallback int64) int64 {
@@ -74,24 +67,45 @@ func (p MySQLPool) number(name string, fallback int64) int64 {
 	return fallback
 }
 
-// A source that could not be read may be either.
-func (p MySQLPool) maybeConfigured(source string) bool { return p.Setting(source) != "COMPILED" }
+func (p MySQLPool) size() int64          { return p.number(poolKnob, 0) }
+func (p MySQLPool) chunk() int64         { return p.number(chunkVariable, poolChunk) }
+func (p MySQLPool) instances() int64     { return p.number(instancesVariable, 1) }
+func (p MySQLPool) from84() bool         { return knobs.CompareVersion(p.Version, "8.4") >= 0 }
+func (p MySQLPool) loadsPersisted() bool { return p.Setting("persisted_globals_load") != "OFF" }
 
-func (p MySQLPool) maybeDefault(source string) bool {
-	v := p.Setting(source)
-	return v == "" || v == "COMPILED"
+// persisted is the value the next start takes from mysqld-auto.cnf, applied
+// already or not.
+func (p MySQLPool) persisted(name string) (int64, bool) {
+	v, err := strconv.ParseInt(p.Setting(name+MySQLPersisted), 10, 64)
+	return v, err == nil && p.loadsPersisted()
+}
+
+// next is what the next start has configured for a variable, zero for nothing:
+// the persisted value, or else the running one unless that is the default. It
+// cannot be told after RESET PERSIST took away the value the server started
+// with.
+func (p MySQLPool) next(name string, running int64) (int64, bool) {
+	if v, ok := p.persisted(name); ok {
+		return v, true
+	}
+	switch p.Setting(name + ".source") {
+	case "COMPILED":
+		return 0, true
+	case "PERSISTED":
+		return 0, false
+	}
+	return running, true
+}
+
+// unreadable reports that the adapter could not read what the next start takes.
+func (p MySQLPool) unreadable() bool {
+	return p.Setting(MySQLPersistedRead) == "" || p.Setting(MySQLSizeSource) == "" ||
+		p.Setting(MySQLChunkSource) == "" || p.Setting(MySQLInstancesSource) == ""
 }
 
 // changedOnline reports whether the running size may differ from the one the
 // server started with.
-func (p MySQLPool) changedOnline() bool {
-	v := p.Setting(MySQLSizeSource)
-	return v == "" || v == "DYNAMIC"
-}
-
-func (p MySQLPool) size() int64      { return p.number(poolKnob, 0) }
-func (p MySQLPool) chunk() int64     { return p.number("innodb_buffer_pool_chunk_size", poolChunk) }
-func (p MySQLPool) instances() int64 { return p.number("innodb_buffer_pool_instances", 1) }
+func (p MySQLPool) changedOnline() bool { return p.Setting(MySQLSizeSource) == "DYNAMIC" }
 
 func roundUp(v, unit int64) int64 { return (v + unit - 1) / unit * unit }
 
@@ -111,7 +125,7 @@ func (p MySQLPool) atStart(size, chunk, instances, quarter int64) int64 {
 	case size < poolOneInstance:
 		instances = 1
 	case instances > 0:
-	case knobs.CompareVersion(p.Version, "8.4") < 0:
+	case !p.from84():
 		instances = 8
 	default:
 		instances = max(min(size/chunk/2, quarter, 64), 1)
@@ -122,54 +136,51 @@ func (p MySQLPool) atStart(size, chunk, instances, quarter int64) int64 {
 	return roundUp(size, chunk*instances)
 }
 
-// quarters lists what a quarter of the server's CPUs can be. The default of
-// innodb_read_io_threads is half the CPUs, from 4 to 64, and that of
-// innodb_parallel_read_threads an eighth, at least 4. Without such evidence
-// the count the tool was given and the running number of instances are taken,
-// and guessed reports it.
-func (p MySQLPool) quarters() (quarters []int64, guessed bool) {
-	// A default number of instances above one is at most the quarter.
-	var least int64
-	if p.Setting(MySQLInstancesSource) == "COMPILED" && p.instances() > 1 {
-		least = p.instances()
-	}
-	if readers := p.number("innodb_read_io_threads", 0); p.Setting(MySQLReadIOSource) == "COMPILED" && readers >= 4 {
-		low, high := readers/2, readers/2
-		switch {
-		case readers == 4:
+// quarters is the range a quarter of the server's CPUs is in, from what the
+// server derives from them: innodb_read_io_threads is half the CPUs, from 4 to
+// 64, innodb_parallel_read_threads an eighth, at least 4, and the default
+// number of instances at most a quarter. The --cpus of this tool says nothing
+// about what the server sees.
+func (p MySQLPool) quarters() (low, high int64) {
+	low, high = 1, 64
+	if r := p.number("innodb_read_io_threads", 0); p.Setting(MySQLReadIOSource) == "COMPILED" && r >= 4 {
+		low, high = r/2, r/2
+		if r == 4 {
 			low, high = 1, 2
-		case readers >= 64:
-			low, high = 32, 64
-		}
-		if n := p.number("innodb_parallel_read_threads", 0); p.Setting(MySQLParallelSource) == "COMPILED" && n > 4 {
-			low, high = max(low, min(2*n, 64)), min(high, 2*n+1)
-		}
-		for q := max(low, least); q <= high; q++ {
-			quarters = append(quarters, q)
-		}
-		if len(quarters) > 0 {
-			return quarters, false
+		} else if r >= 64 {
+			high = 64
 		}
 	}
-	quarters = []int64{max(p.instances(), least)}
-	if p.CPUs > 0 {
-		quarters = append(quarters, max(int64(p.CPUs/4), least, 1))
+	if t := p.number("innodb_parallel_read_threads", 0); p.Setting(MySQLParallelSource) == "COMPILED" {
+		switch {
+		case t == 4:
+			high = min(high, 9)
+		case t > 4:
+			low, high = max(low, min(2*t, 64)), min(high, 2*t+1)
+		}
 	}
-	return quarters, true
-}
-
-// startedSmall reports whether the server may have started below 1 GB, and so
-// with one instance whatever was configured.
-func (p MySQLPool) startedSmall() bool {
-	size := p.size()
-	// Rounding up to a chunk adds less than one.
-	return size > 0 && (p.changedOnline() || size-p.chunk() < poolOneInstance)
+	if n := p.instances(); p.Setting(MySQLInstancesSource) == "COMPILED" {
+		low = max(low, n)
+		// Fewer than half the chunks the pool started with, whatever its size
+		// before rounding: the quarter set the number.
+		rest := p.size() - p.chunk()*n
+		if !p.changedOnline() && (n > 1 || rest >= poolOneInstance) && rest/p.chunk()/2 > n {
+			high = min(high, n)
+		}
+	}
+	if low > high {
+		return 1, 64
+	}
+	return low, high
 }
 
 // instancesAmbiguous reports that the one running instance may stand for a
-// configured number: a small pool is given one whatever it is.
+// configured number: a pool that may have started below 1 GB is given one
+// whatever it is. Rounding up to a chunk adds less than one.
 func (p MySQLPool) instancesAmbiguous() bool {
-	return p.maybeConfigured(MySQLInstancesSource) && p.instances() == 1 && p.startedSmall()
+	_, persisted := p.persisted(instancesVariable)
+	return !persisted && p.Setting(MySQLInstancesSource) != "COMPILED" && p.instances() == 1 &&
+		p.size() > 0 && (p.changedOnline() || p.size()-p.chunk() < poolOneInstance)
 }
 
 // InstancesUnknown reports whether a pool of want bytes would start with a
@@ -179,60 +190,58 @@ func (p MySQLPool) InstancesUnknown(want float64) bool {
 }
 
 // chunkUnknown reports whether the configured chunk size may be larger than
-// the running one, which startup cuts to fit a smaller pool. It cannot be read
-// back. A startup size above chunk times instances rules that out.
+// the running one, which startup cuts to fit a smaller pool. A cut leaves
+// chunk times instances at the size the server started with. Several instances
+// mean a start from 1 GB up, and 8.4 never picks a number that needs a cut.
 func (p MySQLPool) chunkUnknown() bool {
-	return p.maybeConfigured(MySQLChunkSource) &&
-		(p.changedOnline() || p.chunk()*p.instances() == p.size())
+	_, persisted := p.persisted(chunkVariable)
+	n, unit := p.instances(), p.chunk()*p.instances()
+	if persisted || p.Setting(MySQLChunkSource) == "COMPILED" ||
+		n > 1 && (unit < poolOneInstance || p.from84() && p.Setting(MySQLInstancesSource) == "COMPILED") {
+		return false
+	}
+	return p.changedOnline() || unit == p.size()
+}
+
+// crashesAtStart reports that 0 instances are persisted, with which 8.4.13
+// crashes when it starts from 1 GB up.
+func (p MySQLPool) crashesAtStart() bool {
+	v, ok := p.persisted(instancesVariable)
+	return ok && v == 0 && p.from84()
 }
 
 // keptAtStart reports whether a restart gives a pool of exactly size bytes,
 // for every configuration that fits what the server reports.
 func (p MySQLPool) keptAtStart(size int64) bool {
-	if p.InstancesUnknown(float64(size)) {
+	instances, toldInstances := p.next(instancesVariable, p.instances())
+	chunk, toldChunk := p.next(chunkVariable, p.chunk())
+	if p.unreadable() || !toldInstances || !toldChunk || p.InstancesUnknown(float64(size)) ||
+		size >= poolOneInstance && p.crashesAtStart() {
 		return false
 	}
-	var instances []int64
-	if p.maybeDefault(MySQLInstancesSource) {
-		instances = append(instances, 0)
+	if chunk == 0 {
+		chunk = poolChunk
 	}
-	if p.maybeConfigured(MySQLInstancesSource) {
-		instances = append(instances, p.instances())
+	// Startup takes whole megabytes, at least one.
+	first := max(chunk-chunk%poolChunkStep, poolChunkStep)
+	last := first
+	if chunk == p.chunk() && p.chunkUnknown() {
+		// Any size from the running one up. Sizes past the pool act alike.
+		last = max(first, size)
 	}
-	var chunks [][2]int64 // first and last of a range
-	if p.maybeDefault(MySQLChunkSource) {
-		chunks = append(chunks, [2]int64{poolChunk, poolChunk})
-	}
-	if p.maybeConfigured(MySQLChunkSource) {
-		last := p.chunk()
-		if p.chunkUnknown() {
-			// Any size from the running one up. Sizes past the pool act alike.
-			last = max(last, size)
-		}
-		chunks = append(chunks, [2]int64{p.chunk(), last})
-	}
-	quarters, _ := p.quarters()
-	for _, n := range instances {
-		for _, r := range chunks {
-			for chunk := r[0]; chunk <= r[1]; chunk += poolChunkStep {
-				for _, q := range quarters {
-					if p.atStart(size, chunk, n, q) != size {
-						return false
-					}
-				}
+	low, high := p.quarters()
+	for c := first; c <= last; c += poolChunkStep {
+		for q := low; q <= high; q++ {
+			if p.atStart(size, c, instances, q) != size {
+				return false
 			}
 		}
 	}
 	return true
 }
 
-// kept reports whether size can be set online and is still the size after a
-// restart.
-func (p MySQLPool) kept(size int64) bool {
-	return p.setOnline(size) == size && p.keptAtStart(size)
-}
-
-// fit searches from want for a size the server keeps.
+// fit searches from want for a size that can be set online and is still the
+// size after a restart.
 func (p MySQLPool) fit(want float64, step int64) float64 {
 	// The running server rounds to a multiple of this.
 	unit := p.chunk() * p.instances()
@@ -241,196 +250,94 @@ func (p MySQLPool) fit(want float64, step int64) float64 {
 		k = int64(math.Ceil(want / float64(unit)))
 	}
 	// A valid size is never more than this many steps away.
-	for range 64 * 64 {
-		if k <= 0 {
-			break
-		}
-		if p.kept(k * unit) {
+	for i := 0; i < 64*64 && k > 0; i, k = i+1, k+step {
+		if p.setOnline(k*unit) == k*unit && p.keptAtStart(k*unit) {
 			return float64(k * unit)
 		}
-		k += step
 	}
 	return 0
 }
 
 // Floor is the largest size in bytes, at most want, that the server keeps as
-// it is, or zero when there is none.
+// it is, and Ceil the smallest, at least want; zero when there is none.
 func (p MySQLPool) Floor(want float64) float64 { return p.fit(want, -1) }
+func (p MySQLPool) Ceil(want float64) float64  { return p.fit(want, 1) }
 
-// Ceil is the smallest size in bytes, at least want, that the server keeps as
-// it is, or zero when there is none.
-func (p MySQLPool) Ceil(want float64) float64 { return p.fit(want, 1) }
-
-// poolRange is the sizes one run may move to, and the one it aims at.
-type poolRange struct{ low, high, want int64 }
-
-// reach is the range for a change from current towards want: a raise up to
-// want and the memory budget, a reduction to no less than half of current, and
-// not below half of RAM unless the aim is.
-func reach(current, want, budget, ram float64) poolRange {
+// choose is the size to move to from current towards want, or zero. A
+// reduction goes to no less than half of current and, rather than below half
+// of RAM, to the next size the server keeps above want.
+func (p MySQLPool) choose(current, want, ram float64) float64 {
+	fitted := p.Floor(want)
 	if want > current {
-		return poolRange{low: int64(current) + poolChunkStep, high: int64(min(want, budget)), want: int64(want)}
+		if fitted > current {
+			return fitted
+		}
+		return 0
 	}
-	low := current / 2
+	floor := current / 2
 	if want >= ram/2 {
-		low = max(low, ram/2)
+		floor = max(floor, ram/2)
 	}
-	return poolRange{low: int64(low), high: int64(current) - poolChunkStep, want: int64(want)}
-}
-
-// afterRestart is a size in the range that a restart keeps and the running
-// server does not, the nearest below the aim first, or zero.
-func (p MySQLPool) afterRestart(r poolRange) int64 {
-	fits := func(size int64) bool { return p.setOnline(size) != size && p.keptAtStart(size) }
-	low := roundUp(r.low, poolChunkStep)
-	for size := min(r.want, r.high) / poolChunkStep * poolChunkStep; size >= low; size -= poolChunkStep {
-		if fits(size) {
-			return size
+	if fitted < floor {
+		switch above := p.Ceil(floor); {
+		case above > 0 && above < current:
+			return above
+		// A deeper cut is taken only when every setting is known.
+		case fitted < current/2 || p.chunkUnknown() || p.instancesAmbiguous():
+			return 0
 		}
 	}
-	for size := roundUp(max(r.want, low), poolChunkStep); size <= r.high; size += poolChunkStep {
-		if fits(size) {
-			return size
+	return fitted
+}
+
+// atStartup says how to give a variable a value for the next start.
+func (p MySQLPool) atStartup(assignment string) string {
+	if !p.loadsPersisted() {
+		return "set " + assignment + " in the server's startup options (persisted_globals_load is OFF) and restart"
+	}
+	return "SET PERSIST_ONLY " + assignment + " and restart"
+}
+
+// held says why a change that reaches largest bytes may have no size, as far
+// as the settings tell, and what to do about it.
+func (p MySQLPool) held(largest float64) string {
+	if p.unreadable() {
+		return "what the next start takes could not be read (performance_schema.variables_info and " +
+			"persisted_variables): make both readable to the tp-tuner user and run again"
+	}
+	var unknown []string
+	for _, name := range []string{chunkVariable, instancesVariable} {
+		if _, told := p.next(name, 0); !told {
+			return name + " was removed from the persisted settings (RESET PERSIST), so its value at the next " +
+				"start is unknown: restart first and run again"
 		}
 	}
-	return 0
+	if largest >= poolOneInstance && p.crashesAtStart() {
+		return instancesVariable + " = 0 is persisted, with which MySQL 8.4.13 crashes at startup from 1 GB: " +
+			p.atStartup(instancesVariable+" to a number")
+	}
+	if p.chunkUnknown() {
+		unknown = append(unknown, chunkVariable)
+	}
+	instances, _ := p.next(instancesVariable, p.instances())
+	low, high := p.quarters()
+	if p.InstancesUnknown(largest) || largest >= poolOneInstance && p.from84() && instances == 0 && low < high {
+		unknown = append(unknown, instancesVariable)
+	}
+	if len(unknown) > 0 {
+		settings := strings.Join(unknown, " and ")
+		return "the next start's " + settings + " cannot be told from what the server reports: " +
+			p.atStartup(settings+" to the value you mean") + ", then run again"
+	}
+	finer := "a smaller " + chunkVariable
+	if p.instances() > 1 {
+		finer = "fewer " + instancesVariable + " or " + finer
+	}
+	return finer + " gives finer steps: " + p.atStartup("one") + ", then run again"
 }
 
-// Unknown reports whether a setting that cannot be read back limits which
-// sizes a restart keeps.
-func (p MySQLPool) Unknown() bool { return p.chunkUnknown() || p.instancesAmbiguous() }
-
-// guessedCPUs reports that a pool of size bytes starts with a number of
-// instances that depends on a CPU count the server's settings do not show.
-func (p MySQLPool) guessedCPUs(size int64) bool {
-	_, guessed := p.quarters()
-	return guessed && size >= poolOneInstance && p.maybeDefault(MySQLInstancesSource) &&
-		knobs.CompareVersion(p.Version, "8.4") >= 0
-}
-
-const poolGuessedCPUs = "the server's CPU count could not be told from its settings: " +
-	"a restart may round the size up if the server sees a different number of CPUs"
-
-// restartHint names a size only a restart can give.
-func (p MySQLPool) restartHint(size int64) string {
-	hint := fmt.Sprintf("%d MB would be kept after a restart: set it in my.cnf (or with SET PERSIST_ONLY) and restart",
-		size>>20)
-	if p.guessedCPUs(size) {
-		hint += "; " + poolGuessedCPUs
-	}
-	return hint
-}
-
-// pending names a setting whose persisted value is not the running one.
-func (p MySQLPool) pending() string {
-	for _, name := range []string{"innodb_buffer_pool_chunk_size", "innodb_buffer_pool_instances"} {
-		persisted := p.number(name+MySQLPersisted, 0)
-		if name == "innodb_buffer_pool_chunk_size" {
-			// The server rounds a chunk size down to whole megabytes.
-			persisted -= persisted % poolChunkStep
-		}
-		if persisted > 0 && persisted != p.number(name, 0) {
-			return fmt.Sprintf("performance_schema.persisted_variables holds %s = %s and the running value is %s: "+
-				"a change waiting for a restart, or one that startup adjusted; restart first if it is pending, "+
-				"and otherwise choose the size by hand", name, p.Setting(name+MySQLPersisted), p.Setting(name))
-		}
-	}
-	return ""
-}
-
-func mysqlPool(c Context) MySQLPool {
-	return MySQLPool{Version: c.Version, CPUs: c.Host.CPUs, Setting: func(name string) string { return c.Current[name].Value }}
-}
-
-const poolInstancesWhy = "innodb_buffer_pool_instances may have been configured while one instance is running, " +
-	"which a pool that started below 1 GB gets whatever the number (a configured 1 cannot be told apart), " +
-	"so the number a pool of 1 GB or more would start with is unknown"
-
-// byHand is the next step when a setting cannot be known.
-func (p MySQLPool) byHand(setting string) string {
-	step := "; check " + setting + " in my.cnf and choose the size by hand"
-	if p.Setting(MySQLSizeSource) == "DYNAMIC" {
-		step += "; the pool was resized online, so restarting and running again may settle it"
-	}
-	return step
-}
-
-// refusal says that the running server will not take a reduction below 1 GB,
-// or nothing when that is not what stands in the way.
-func (p MySQLPool) refusal(r poolRange) string {
-	if r.high >= p.size() || r.want >= poolOneInstance || p.instances() <= 1 {
-		return ""
-	}
-	return fmt.Sprintf("the running server refuses a size below 1 GB with %d buffer pool instances", p.instances())
-}
-
-// unsettled lists why more than one configuration fits what the server
-// reports, so far as that matters to the sizes in the range.
-func (p MySQLPool) unsettled(r poolRange) []string {
-	var why []string
-	switch {
-	case p.chunkUnknown():
-		why = append(why, "innodb_buffer_pool_chunk_size may have been configured and startup may have cut "+
-			"the running value, so the size a restart would give is unknown"+p.byHand("innodb_buffer_pool_chunk_size"))
-	case p.Setting(MySQLChunkSource) == "" && p.chunk() != poolChunk:
-		why = append(why, "where innodb_buffer_pool_chunk_size comes from could not be read, so it may or may not "+
-			"be configured"+p.byHand("innodb_buffer_pool_chunk_size"))
-	}
-	// Below 1 GB a pool has one instance, whatever else is so.
-	if r.high < poolOneInstance {
-		return why
-	}
-	quarters, guessed := p.quarters()
-	switch {
-	case p.instancesAmbiguous():
-		why = append(why, poolInstancesWhy+p.byHand("innodb_buffer_pool_instances"))
-	case p.Setting(MySQLInstancesSource) == "":
-		why = append(why, "where innodb_buffer_pool_instances comes from could not be read, so it may or may not "+
-			"be configured"+p.byHand("innodb_buffer_pool_instances"))
-	case p.maybeDefault(MySQLInstancesSource) && knobs.CompareVersion(p.Version, "8.4") >= 0 &&
-		(guessed || len(quarters) > 1):
-		why = append(why, "the number of instances a pool of 1 GB or more starts with depends on the server's "+
-			"CPU count, which its settings do not fix"+p.byHand("innodb_buffer_pool_instances"))
-	}
-	return why
-}
-
-// withheld says why no size in the range can be set, and what to do.
-func (p MySQLPool) withheld(r poolRange) string {
-	if size := p.afterRestart(r); size > 0 {
-		cause := fmt.Sprintf("the running server would round it to %d MB", p.setOnline(size)>>20)
-		if size < poolOneInstance && p.instances() > 1 {
-			cause = p.refusal(poolRange{high: size, want: size})
-		}
-		return cause + "; " + p.restartHint(size)
-	}
-	if r.want > int64(p.size()) && r.high < r.low {
-		return "the memory budget leaves no room above the current size"
-	}
-	why := p.unsettled(r)
-	if len(why) == 0 {
-		why = []string{"the server would round it and no size it keeps improves on the current one, " +
-			"set online or after a restart, within this run's limits"}
-	}
-	if refused := p.refusal(r); refused != "" {
-		why = append([]string{refused}, why...)
-	}
-	return strings.Join(why, "; ")
-}
-
-// unreadSources warns that some setting's origin could not be read.
-func (p MySQLPool) unreadSources() string {
-	for _, source := range []string{MySQLSizeSource, MySQLChunkSource, MySQLInstancesSource} {
-		if p.Setting(source) == "" {
-			return poolKnob + ": where the buffer pool settings come from could not be read " +
-				"(performance_schema.variables_info), so they are taken as possibly configured"
-		}
-	}
-	return ""
-}
-
-// guardMySQLPoolSize rounds a buffer pool recommendation that an earlier guard
-// left at a size the server would not keep.
+// guardMySQLPoolSize moves a buffer pool recommendation to a size the server
+// keeps, or takes it out and says why.
 func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
 	i := slices.IndexFunc(recs, func(r recommend.Recommendation) bool { return r.Knob == poolKnob })
 	if i < 0 {
@@ -443,40 +350,25 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 		return recs, nil
 	}
 	pool := mysqlPool(c)
-	var warnings []string
-	if w := pool.unreadSources(); w != "" {
-		warnings = append(warnings, w)
-	}
-	drop := func(why string) ([]recommend.Recommendation, []string) {
-		warnings = append(warnings, fmt.Sprintf("%s: change to %s dropped, %s", poolKnob, recs[i].Recommended, why))
-		return slices.Delete(recs, i, i+1), warnings
-	}
-	if why := pool.pending(); why != "" {
-		return drop(why)
-	}
-	fitted := pool.Floor(want)
-	// Rounding a reduction down must not take it past the 2x cap. Below 1 GB
-	// there may be no size at all, and the next one up still helps.
-	if want < current && fitted < current/2 {
-		fitted = pool.Ceil(current / 2)
-	}
-	ram := float64(c.Host.RAMBytes)
-	// An unknown setting must not push a reduction below half of RAM, which
-	// the next run would want to raise again.
-	overCut := want < current && want >= ram/2 && fitted < ram/2 && pool.Unknown()
-	if fitted <= 0 || overCut || (want > current && fitted <= current) || (want < current && fitted >= current) {
-		return drop(pool.withheld(reach(current, want, mysqlPoolBudget(c), ram)))
-	}
-	if pool.InstancesUnknown(want) {
-		recs[i].Notes = append(recs[i].Notes, "kept below 1 GB: "+poolInstancesWhy+
-			pool.byHand("innodb_buffer_pool_instances"))
+	fitted := pool.choose(current, want, float64(c.Host.RAMBytes))
+	if fitted <= 0 {
+		warning := fmt.Sprintf("%s: change to %s dropped, no size within this run's limits is certain to be kept "+
+			"both when set online and after a restart; %s", poolKnob, recs[i].Recommended, pool.held(max(current, want)))
+		return slices.Delete(recs, i, i+1), []string{warning}
 	}
 	if fitted != want {
 		recs[i].Recommended = recommend.FormatNumber(fitted / float64(unit))
+	}
+	if fitted < poolOneInstance && pool.InstancesUnknown(want) {
+		recs[i].Notes = append(recs[i].Notes, "kept below 1 GB: a pool that starts from 1 GB up takes the "+
+			"configured "+instancesVariable+", which cannot be read back while one instance is running")
+	}
+	switch {
+	case fitted > want:
+		recs[i].Notes = append(recs[i].Notes, fmt.Sprintf(
+			"the next size the server keeps, both set online and after a restart, above %d MB", int64(want)>>20))
+	case fitted < want:
 		recs[i].Notes = append(recs[i].Notes, "rounded to a size the server keeps, both set online and after a restart")
 	}
-	if pool.guessedCPUs(int64(fitted)) {
-		recs[i].Notes = append(recs[i].Notes, poolGuessedCPUs)
-	}
-	return recs, warnings
+	return recs, nil
 }

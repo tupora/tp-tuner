@@ -3,8 +3,11 @@
 package mysql
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 // The rule must not turn a reduction that an unknown number of instances
@@ -14,8 +17,8 @@ func TestBufferPoolRuleDoesNotOverCutOnUnknown(t *testing.T) {
 		s := poolServer{old: true, cpus: 8, toolCPUs: 8, cfgInstances: 1}.start(512 * testMiB)
 		s.size = s.online(grown * testMiB)
 		recs, warnings := poolAdvice(fixture(t), s, 2048, true)
-		if len(recs) != 0 || !strings.Contains(strings.Join(warnings, "\n"),
-			"check innodb_buffer_pool_instances in my.cnf") {
+		if poolRec(recs) != nil || !strings.Contains(strings.Join(warnings, "\n"),
+			"SET PERSIST_ONLY innodb_buffer_pool_instances") {
 			t.Errorf("%d MB: %+v %q", grown, recs, warnings)
 		}
 	}
@@ -28,7 +31,39 @@ func TestBufferPoolSmallStepTowardsTarget(t *testing.T) {
 	s := poolServer{cpus: 20, toolCPUs: 20}.start(128 * testMiB)
 	s.size = s.online(2432 * testMiB)
 	recs, warnings := poolAdvice(fixture(t), s, 4900, true)
-	if len(recs) != 1 || recs[0].Recommended != "2560" {
+	if r := poolRec(recs); r == nil || r.Recommended != "2560" {
 		t.Errorf("%+v %q", recs, warnings)
+	}
+}
+
+// A pool larger than RAM on a tiny host whose largest kept size is below
+// 128 MB is still told of it.
+func TestBufferPoolTinyHostIsNotSilent(t *testing.T) {
+	s := poolServer{old: true, cpus: 8, toolCPUs: 8, cfgChunk: 100 * testMiB}.start(200 * testMiB)
+	recs, warnings := poolAdvice(fixture(t), s, 200, false)
+	if msg := checkAdvice(s, 200, recs, warnings); msg != "" {
+		t.Error(msg)
+	}
+}
+
+// The buffer pool sizing holds back unless it knows the persisted values were
+// read.
+func TestCurrentConfigPersistedPoolValues(t *testing.T) {
+	const name = "innodb_buffer_pool_instances"
+	q := server("8.0.36")
+	c, err := adapter(q).CurrentConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.Settings[safety.MySQLPersistedRead]; ok {
+		t.Errorf("unreadable, yet read = %+v", got)
+	}
+	q.results[poolPersistedSQL] = rows{{"name": name, "value": "4"}}
+	if c, err = adapter(q).CurrentConfig(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.Settings[safety.MySQLPersistedRead].Value != "yes" || c.Settings[name+safety.MySQLPersisted].Value != "4" {
+		t.Errorf("read = %+v, persisted = %+v",
+			c.Settings[safety.MySQLPersistedRead], c.Settings[name+safety.MySQLPersisted])
 	}
 }

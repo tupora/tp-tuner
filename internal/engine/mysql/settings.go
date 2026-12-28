@@ -72,8 +72,8 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 		c.Settings[name] = s
 	}
-	// Without a source the buffer pool sizing takes the setting as possibly
-	// configured, and says so.
+	// Without the sources or the persisted values, the buffer pool sizing gives
+	// no size and says so.
 	if rows, err := a.q.Query(ctx, poolSourcesSQL); err == nil {
 		for _, r := range rows {
 			if source := text(r["source"]); source != "" {
@@ -81,8 +81,8 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 			}
 		}
 	}
-	// Unreadable persisted values leave the running ones to stand.
 	if rows, err := a.q.Query(ctx, poolPersistedSQL); err == nil {
+		c.Settings[safety.MySQLPersistedRead] = engine.Setting{Value: "yes"}
 		for _, r := range rows {
 			if value := text(r["value"]); value != "" {
 				c.Settings[text(r["name"])+safety.MySQLPersisted] = engine.Setting{Value: value}

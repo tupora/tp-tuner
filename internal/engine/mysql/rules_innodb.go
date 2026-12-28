@@ -30,7 +30,7 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	target := max(math.Floor(0.65*ram/128)*128, 128)
-	pool := safety.MySQLPool{Version: in.Version, CPUs: in.HostInfo.CPUs,
+	pool := safety.MySQLPool{Version: in.Version,
 		Setting: func(name string) string { return in.Config.Settings[name].Value }}
 	// The server rounds the size up, so round down to one it keeps.
 	want := pool.Floor(target*mib) / mib
@@ -39,14 +39,10 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		// The guardrails fit it to a size the server keeps, or say why none
 		// will do.
 		want = target
-	case current > 0.8*ram && want < 0.5*ram && pool.Unknown():
-		// So deep a cut must not come from an unknown setting; the
-		// guardrails judge it from the target.
-		want = target
-	case current > 0.8*ram && want < 128:
-		// Nothing is kept below the target; the smallest kept size still
-		// shrinks a pool that is too large. Without one the guardrails say so.
-		if want = pool.Ceil(128*mib) / mib; want < 128 || want >= current {
+	case current > 0.8*ram && want < max(0.5*ram, 128):
+		// Rather than below half of RAM, the next size above that. Without one
+		// the guardrails judge the change from the target.
+		if want = pool.Ceil(max(0.5*ram, 128)*mib) / mib; want <= 0 || want >= current {
 			want = target
 		}
 	}
@@ -76,7 +72,7 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		evidence:   []recommend.Evidence{ramFact(in)},
 	}
 	if want > target {
-		p.notes = []string{fmt.Sprintf("the server keeps no size up to %.0f MB; this is the smallest it keeps", target)}
+		p.notes = []string{fmt.Sprintf("the server keeps no size from half of RAM up to %.0f MB; this is the smallest it keeps above that", target)}
 	}
 	if want < target {
 		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+

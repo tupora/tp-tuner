@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,19 +26,31 @@ import (
 type poolServer struct {
 	old                    bool // before 8.4
 	cpus                   int64
-	cfgChunk, cfgInstances int64
-	cfgReaders             int64 // innodb_read_io_threads, zero for the default
-	toolCPUs               int   // what the tool was told, apart from cpus
-	unread                 int   // bit per source that could not be read
-	pendInstances          int64 // persisted for the next start
-	pendChunk              int64
-	connections            int64 // max_connections with session buffers, zero for unknown
+	cfgChunk, cfgInstances int64 // what it started with
 	size, chunk, instances int64 // running
+
+	cfgReaders, cfgParallel int64 // thread counts, zero for the default
+	toolCPUs                int   // what the tool was told, apart from cpus
+	unread                  int   // bit per source that could not be read
+
+	// mysqld-auto.cnf: a row per variable, applied or pending, and where
+	// RESET PERSIST removed the row the server started from, what the other
+	// places configure.
+	rowChunk, rowInstances     bool
+	persistChunk, persistInst  int64
+	resetChunk, resetInstances bool
+	underChunk, underInstances int64
+	loadOff, rowsUnread        bool
+
+	connections int64 // max_connections with session buffers, zero for unknown
+	peak        int64 // Max_used_connections
+	memory      bool  // the MEMORY engine for temporary tables
 }
 
 const (
 	testMiB = int64(1) << 20
 	testGiB = int64(1) << 30
+	testTmp = 16 * testMiB
 )
 
 func up(v, unit int64) int64 {
@@ -47,29 +60,13 @@ func up(v, unit int64) int64 {
 	return v
 }
 
-var sessionBuffers = map[string]int64{
-	"sort_buffer_size": testMiB / 4, "join_buffer_size": testMiB / 4, "read_buffer_size": testMiB / 8,
-	"read_rnd_buffer_size": testMiB / 4, "thread_stack": testMiB,
-}
-
-// budget is the largest pool the memory budget leaves room for.
-func (s poolServer) budget(ramMB int64) int64 {
-	if s.connections == 0 {
-		return math.MaxInt64
-	}
-	var per int64
-	for _, v := range sessionBuffers {
-		per += v
-	}
-	return ramMB*testMiB*3/4 - s.connections*per - testGiB
-}
-
-// start returns what a restart with size stored would give.
+// start returns what a start with size stored and these settings gives.
 func (s poolServer) start(size int64) poolServer {
 	chunk := s.cfgChunk
 	if chunk == 0 {
 		chunk = 128 * testMiB
 	}
+	chunk = max(chunk-chunk%testMiB, testMiB)
 	n := s.cfgInstances
 	switch {
 	case size < testGiB:
@@ -87,6 +84,30 @@ func (s poolServer) start(size int64) poolServer {
 	return s
 }
 
+// restart is the pool size after a restart with size stored, or -1 when the
+// server would not come up.
+func (s poolServer) restart(size int64) int64 {
+	if !s.loadOff {
+		if s.rowChunk {
+			s.cfgChunk = s.persistChunk
+		}
+		if s.rowInstances {
+			s.cfgInstances = s.persistInst
+			// 8.4.13 crashes on a persisted 0 from 1 GB up.
+			if !s.old && s.persistInst == 0 && size >= testGiB {
+				return -1
+			}
+		}
+	}
+	if s.resetChunk {
+		s.cfgChunk = s.underChunk
+	}
+	if s.resetInstances {
+		s.cfgInstances = s.underInstances
+	}
+	return s.start(size).size
+}
+
 func (s poolServer) online(size int64) int64 {
 	if s.instances > 1 && size < testGiB {
 		return s.size
@@ -95,56 +116,114 @@ func (s poolServer) online(size int64) int64 {
 }
 
 func (s poolServer) settings(changed bool) map[string]engine.Setting {
-	source := func(configured int64) string {
-		if configured == 0 {
-			return "COMPILED"
+	number := func(v int64) engine.Setting { return engine.Setting{Value: strconv.FormatInt(v, 10)} }
+	text := func(v string) engine.Setting { return engine.Setting{Value: v} }
+	bytes := func(v int64) engine.Setting { return engine.Setting{Value: strconv.FormatInt(v, 10), Unit: "B"} }
+	source := func(configured int64, row, reset bool) engine.Setting {
+		switch {
+		case reset:
+			return text("PERSISTED")
+		case row && !s.loadOff && configured == 0:
+			return text("COMPILED")
+		case configured == 0:
+			return text("COMPILED")
 		}
-		return "COMMAND_LINE"
+		return text("COMMAND_LINE")
 	}
-	size := "COMMAND_LINE"
-	if changed {
-		size = "DYNAMIC"
-	}
-	readers, parallel := s.cfgReaders, max(s.cpus/8, 4)
+	readers, parallel := s.cfgReaders, s.cfgParallel
 	if readers == 0 {
 		readers = max(min(s.cpus/2, 64), 4)
 	}
-	number := func(v int64) engine.Setting { return engine.Setting{Value: strconv.FormatInt(v, 10)} }
+	if parallel == 0 {
+		parallel = max(s.cpus/8, 4)
+	}
 	settings := map[string]engine.Setting{
 		"innodb_read_io_threads":        number(readers),
 		"innodb_parallel_read_threads":  number(parallel),
-		safety.MySQLReadIOSource:        {Value: source(s.cfgReaders)},
-		safety.MySQLParallelSource:      {Value: "COMPILED"},
-		"innodb_buffer_pool_size":       {Value: strconv.FormatInt(s.size, 10), Unit: "B"},
-		"innodb_buffer_pool_chunk_size": {Value: strconv.FormatInt(s.chunk, 10), Unit: "B"},
-		"innodb_buffer_pool_instances":  {Value: strconv.FormatInt(s.instances, 10)},
-		safety.MySQLSizeSource:          {Value: size},
-		safety.MySQLChunkSource:         {Value: source(s.cfgChunk)},
-		safety.MySQLInstancesSource:     {Value: source(s.cfgInstances)},
+		safety.MySQLReadIOSource:        source(s.cfgReaders, false, false),
+		safety.MySQLParallelSource:      source(s.cfgParallel, false, false),
+		"innodb_buffer_pool_size":       bytes(s.size),
+		"innodb_buffer_pool_chunk_size": bytes(s.chunk),
+		"innodb_buffer_pool_instances":  number(s.instances),
+		safety.MySQLSizeSource:          text("COMMAND_LINE"),
+		safety.MySQLChunkSource:         source(s.cfgChunk, s.rowChunk, s.resetChunk),
+		safety.MySQLInstancesSource:     source(s.cfgInstances, s.rowInstances, s.resetInstances),
+		"persisted_globals_load":        text("ON"),
+	}
+	if changed {
+		settings[safety.MySQLSizeSource] = text("DYNAMIC")
+	}
+	if s.loadOff {
+		settings["persisted_globals_load"] = text("OFF")
 	}
 	for i, name := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource} {
 		if s.unread&(1<<i) != 0 {
 			delete(settings, name)
 		}
 	}
-	if s.pendInstances != 0 {
-		settings["innodb_buffer_pool_instances"+safety.MySQLPersisted] = number(s.pendInstances)
-	}
-	if s.pendChunk != 0 {
-		settings["innodb_buffer_pool_chunk_size"+safety.MySQLPersisted] = number(s.pendChunk)
+	if !s.rowsUnread {
+		settings[safety.MySQLPersistedRead] = text("yes")
+		if s.rowChunk {
+			settings["innodb_buffer_pool_chunk_size"+safety.MySQLPersisted] = number(s.persistChunk)
+		}
+		if s.rowInstances {
+			settings["innodb_buffer_pool_instances"+safety.MySQLPersisted] = number(s.persistInst)
+		}
 	}
 	if s.connections != 0 {
 		settings["max_connections"] = number(s.connections)
 		for name, v := range sessionBuffers {
-			settings[name] = engine.Setting{Value: strconv.FormatInt(v, 10), Unit: "B"}
+			settings[name] = bytes(v)
 		}
-		settings["internal_tmp_mem_storage_engine"] = engine.Setting{Value: "TempTable"}
-		settings["temptable_max_ram"] = engine.Setting{Value: strconv.FormatInt(testGiB, 10), Unit: "B"}
+		engineName := "TempTable"
+		if s.memory {
+			engineName = "MEMORY"
+		}
+		settings["internal_tmp_mem_storage_engine"] = text(engineName)
+		settings["temptable_max_ram"] = bytes(testGiB)
+		settings["tmp_table_size"] = bytes(testTmp)
+		settings["max_heap_table_size"] = bytes(testTmp)
 	}
 	return settings
 }
 
-// poolAdvice runs the pool rule and the guardrails on the server's report.
+var sessionBuffers = map[string]int64{
+	"sort_buffer_size": testMiB / 4, "join_buffer_size": testMiB / 4, "read_buffer_size": testMiB / 8,
+	"read_rnd_buffer_size": testMiB / 4, "thread_stack": testMiB,
+}
+
+// room is the largest pool the memory budget leaves beside the other values
+// of the report.
+func (s poolServer) room(ramMB int64, recs []recommend.Recommendation) int64 {
+	if s.connections == 0 {
+		return math.MaxInt64 / 4
+	}
+	value := func(knob string, fallback int64) int64 {
+		for _, r := range recs {
+			if r.Knob == knob {
+				v, _ := strconv.ParseFloat(r.Recommended, 64)
+				if unit, ok := recommend.UnitBytes(r.Unit); ok {
+					v *= float64(unit)
+				}
+				return int64(v)
+			}
+		}
+		return fallback
+	}
+	var per int64
+	for _, v := range sessionBuffers {
+		per += v
+	}
+	temporary := int64(0)
+	if s.memory {
+		per += min(value("tmp_table_size", testTmp), value("max_heap_table_size", testTmp))
+	} else {
+		temporary = value("temptable_max_ram", testGiB)
+	}
+	return ramMB*testMiB*3/4 - value("max_connections", s.connections)*per - temporary
+}
+
+// poolAdvice runs every rule and the guardrails on the server's report.
 func poolAdvice(in rules.Input, s poolServer, ramMB int64, changed bool) ([]recommend.Recommendation, []string) {
 	in.HostInfo.RAMBytes = ramMB * testMiB
 	in.HostInfo.CPUs = s.toolCPUs
@@ -153,110 +232,135 @@ func poolAdvice(in rules.Input, s poolServer, ramMB int64, changed bool) ([]reco
 	}
 	in.Config.Settings = maps.Clone(in.Config.Settings)
 	// The fixture's sources must not stand in for unread ones.
-	for _, name := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource} {
+	for _, name := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource, safety.MySQLPersistedRead} {
 		delete(in.Config.Settings, name)
 	}
 	maps.Copy(in.Config.Settings, s.settings(changed))
+	if s.peak != 0 {
+		in.Snapshot.Metrics = maps.Clone(in.Snapshot.Metrics)
+		in.Snapshot.Metrics["status.Max_used_connections"] = float64(s.peak)
+	}
 	current := map[string]safety.Setting{}
 	for name, setting := range in.Config.Settings {
 		current[name] = safety.Setting{Value: setting.Value, Unit: setting.Unit}
 	}
-	return safety.Apply(bufferPoolSize(in), safety.Context{
+	return safety.Apply(rules.Run(Name, in), safety.Context{
 		Catalog: in.Catalog, Version: in.Version, Host: in.HostInfo, Current: current, Uptime: in.Snapshot.Uptime,
 	})
 }
 
-var (
-	restartSize = regexp.MustCompile(`(\d+) MB would be kept after a restart`)
-	refusedWith = regexp.MustCompile(`refuses a size below 1 GB with (\d+)`)
-)
+func poolRec(recs []recommend.Recommendation) *recommend.Recommendation {
+	i := slices.IndexFunc(recs, func(r recommend.Recommendation) bool { return r.Knob == "innodb_buffer_pool_size" })
+	if i < 0 {
+		return nil
+	}
+	return &recs[i]
+}
 
-// checkAdvice reports a size that would not do what it says, a reason that is
-// not true of the server, or advice that is withheld without a word.
+var aboveNote = regexp.MustCompile(`both set online and after a restart, above (\d+) MB|half of RAM up to (\d+) MB`)
+
+// checkAdvice reports a size that would not do what it says, a reason or note
+// that is not true of the server, or advice that is withheld without a word.
 func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, warnings []string) string {
 	current, ram := float64(s.size/testMiB), float64(ramMB)
 	var pool []string
 	for _, w := range warnings {
-		if strings.HasPrefix(w, "innodb_buffer_pool_size:") && !strings.Contains(w, "could not be read (") {
+		if strings.HasPrefix(w, "innodb_buffer_pool_size:") {
 			pool = append(pool, w)
 		}
 	}
 	all := strings.Join(pool, "\n")
+	rec := poolRec(recs)
 	target := max(math.Floor(0.65*ram/128)*128, 128)
 	tooLarge := current > 0.8*ram && target < current
 	tooSmall := current < 0.5*ram && target > current && differs(current, target)
-	if (tooLarge || tooSmall) && len(recs) == 0 && all == "" {
-		return fmt.Sprintf("no advice and no reason, warnings %q", warnings)
-	}
-	if !tooLarge && !tooSmall && (len(recs) > 0 || all != "") {
-		return fmt.Sprintf("a healthy server gets %v %q", recs, warnings)
-	}
-	pending := s.pendInstances != 0 && s.pendInstances != s.instances || s.pendChunk != 0 && s.pendChunk != s.chunk
-	if pending {
-		if len(recs) > 0 || (tooLarge || tooSmall) && !strings.Contains(all, "persisted_variables holds") {
-			return fmt.Sprintf("pending change: %v %q", recs, warnings)
+	fail := func(format string, args ...any) string {
+		var got string
+		if rec != nil {
+			got = rec.Recommended + fmt.Sprint(rec.Notes)
 		}
+		return fmt.Sprintf(format, args...) + fmt.Sprintf("; size %q warnings %q", got, warnings)
+	}
+	switch {
+	case (tooLarge || tooSmall) && rec == nil && all == "":
+		return fail("no advice and no reason")
+	case !tooLarge && !tooSmall && (rec != nil || all != ""):
+		return fail("a healthy server is advised")
+	case rec != nil && all != "" || len(pool) > 1:
+		return fail("two answers")
+	case !tooLarge && !tooSmall:
 		return ""
 	}
 	// The range open to this run.
+	room := s.room(ramMB, recs)
 	low, high := (s.size+1)/2, s.size-testMiB
 	if tooSmall {
-		low, high = s.size+testMiB, min(2*s.size, int64(target)*testMiB, s.budget(ramMB))
-	} else if target >= ram/2 {
+		low, high = s.size+testMiB, min(2*s.size, int64(target)*testMiB, room)
+	} else if 2*int64(target) >= ramMB {
 		low = max(low, ramMB*testMiB/2)
 	}
-	if m := restartSize.FindStringSubmatch(all); m != nil {
-		mb, _ := strconv.ParseInt(m[1], 10, 64)
-		size := mb * testMiB
-		// A restart size may go past the target, within the cap and budget.
-		top := high
-		if tooSmall {
-			top = min(2*s.size, s.budget(ramMB))
+	unreadable := s.unread != 0 || s.rowsUnread
+	if strings.Contains(all, "my.cnf") {
+		return fail("my.cnf is named")
+	}
+	if strings.Contains(all, "startup options") != (s.loadOff && strings.Contains(all, "and restart")) {
+		return fail("the way to set it does not fit persisted_globals_load")
+	}
+	if strings.Contains(all, "RESET PERSIST), so") && !s.resetChunk && !s.resetInstances {
+		return fail("nothing was reset")
+	}
+	if strings.Contains(all, "crashes at startup") && s.restart(testGiB) != -1 {
+		return fail("it does not crash")
+	}
+	if _, names, ok := strings.Cut(all, "the next start's "); ok {
+		names, _, _ = strings.Cut(names, " cannot be told")
+		if !s.loadOff && (s.rowChunk && strings.Contains(names, "chunk") || s.rowInstances && strings.Contains(names, "instances")) {
+			return fail("a persisted value can be read")
 		}
-		switch {
-		case s.start(size).size != size && !(strings.Contains(all, "different number of CPUs") && int64(s.toolCPUs) != s.cpus):
-			return fmt.Sprintf("named %d MB, a restart gives %d", mb, s.start(size).size/testMiB)
-		case s.online(size) == size:
-			return fmt.Sprintf("named %d MB for a restart, it can be set online", mb)
-		case size < (s.size+1)/2 || size > top || tooLarge && size >= s.size || tooSmall && size <= s.size:
-			return fmt.Sprintf("named %d MB, outside this run's limits", mb)
-		}
 	}
-	if m := refusedWith.FindStringSubmatch(all); m != nil && (s.instances <= 1 || m[1] != strconv.FormatInt(s.instances, 10)) {
-		return fmt.Sprintf("%s instances run, warnings %q", m[1], warnings)
+	if strings.Contains(all, "could not be read") != (unreadable && all != "" && !strings.Contains(all, "increase dropped")) {
+		return fail("what could not be read is misreported")
 	}
-	if strings.Contains(all, "may have been configured while one instance") && s.instances != 1 {
-		return fmt.Sprintf("not one instance: %q", warnings)
+	if strings.Contains(all, "fewer innodb_buffer_pool_instances") && s.instances <= 1 {
+		return fail("there are no fewer instances")
 	}
-	if strings.Contains(all, "leaves no room above") && s.budget(ramMB) >= s.size+testMiB {
-		return fmt.Sprintf("there is room: %q", warnings)
-	}
-	// "No size it keeps" must be true of the real server.
-	if strings.Contains(all, "no size it keeps") {
+	// With nothing unknown, no size in the range may be one the server keeps.
+	if strings.Contains(all, "gives finer steps") {
 		for size := up(low, testMiB); size <= high; size += testMiB {
-			if s.start(size).size == size {
-				return fmt.Sprintf("%d MB would do, warnings %q", size/testMiB, warnings)
+			if s.online(size) == size && s.restart(size) == size {
+				return fail("%d MB would do", size/testMiB)
 			}
 		}
 	}
-	if len(recs) == 0 || recs[0].Knob != "innodb_buffer_pool_size" {
+	if rec == nil {
 		return ""
 	}
-	mb, err := strconv.ParseFloat(recs[0].Recommended, 64)
+	mb, err := strconv.ParseFloat(rec.Recommended, 64)
 	if err != nil {
 		return err.Error()
 	}
 	size := int64(mb * float64(testMiB))
-	guessed := strings.Contains(strings.Join(recs[0].Notes, "\n"), "different number of CPUs")
+	notes := strings.Join(rec.Notes, "\n")
+	if m := aboveNote.FindStringSubmatch(notes); m != nil {
+		if above, _ := strconv.ParseInt(m[1]+m[2], 10, 64); size <= above*testMiB {
+			return fail("not above %d MB", above)
+		}
+	}
 	switch {
 	case s.online(size) != size:
-		return fmt.Sprintf("%v MB set online gives %d", mb, s.online(size)/testMiB)
-	case s.start(size).size != size && !(guessed && int64(s.toolCPUs) != s.cpus):
-		return fmt.Sprintf("%v MB after a restart gives %d", mb, s.start(size).size/testMiB)
-	case tooSmall && (size <= s.size || size > 2*s.size || size > s.budget(ramMB)):
-		return fmt.Sprintf("raise to %v MB", mb)
-	case tooLarge && size >= s.size:
-		return fmt.Sprintf("reduction to %v MB", mb)
+		return fail("set online gives %d", s.online(size)/testMiB)
+	case s.restart(size) != size:
+		return fail("after a restart gives %d", s.restart(size)/testMiB)
+	case unreadable:
+		return fail("a size without reading the settings")
+	case strings.Contains(notes, "CPU"):
+		return fail("a size that depends on a guess")
+	case strings.Contains(notes, "kept below 1 GB") && (size >= testGiB || s.instances != 1):
+		return fail("not kept below 1 GB")
+	case tooSmall && (size <= s.size || size > 2*s.size || size > room):
+		return fail("raise")
+	case tooLarge && (size >= s.size || 2*size < s.size):
+		return fail("reduction")
 	}
 	return ""
 }
@@ -264,7 +368,7 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 // The whole grid takes over a minute, so a plain run checks one case in
 // poolSample, drawn from a fixed seed. Set TP_TUNER_FULL_POOL_GRID=1 to check
 // them all.
-const poolSample = 20
+const poolSample = 30
 
 // Every size emitted is compared with the reference server, which knows the
 // configuration that the adapter cannot read back.
@@ -280,13 +384,13 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}{
 		{name: "P1 8.4 defaults shrink to 1 GB", ramMB: 1536, sizeMB: 1536, want: "1024"},
 		{name: "P1 nothing from 1 GB up", old: true, ramMB: 1024, sizeMB: 1024, instances: 4,
-			warning: "refuses a size below 1 GB"},
+			warning: "gives finer steps"},
 		{name: "P2 chunk cut at startup", old: true, ramMB: 3584, sizeMB: 1536, chunkMB: 256, instances: 8,
-			warning: "innodb_buffer_pool_chunk_size"},
+			warning: "innodb_buffer_pool_chunk_size cannot be told"},
 		{name: "P3 12 instances from 1000M", old: true, ramMB: 4096, sizeMB: 1000, instances: 12,
-			warning: "innodb_buffer_pool_instances"},
+			warning: "innodb_buffer_pool_instances cannot be told"},
 		{name: "P3 grown online", old: true, ramMB: 8192, sizeMB: 1000, instances: 12, online: 2048,
-			warning: "innodb_buffer_pool_instances"},
+			warning: "innodb_buffer_pool_instances cannot be told"},
 		{name: "P4 32 instances", old: true, ramMB: 3200, sizeMB: 1024, instances: 32, want: "2048"},
 	} {
 		s := poolServer{old: c.old, cpus: 8, toolCPUs: 8, cfgChunk: c.chunkMB * testMiB, cfgInstances: c.instances}.
@@ -295,9 +399,9 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 			s.size = s.online(c.online * testMiB)
 		}
 		recs, warnings := poolAdvice(fixture(t), s, c.ramMB, c.online > 0)
-		got := ""
-		if len(recs) == 1 {
-			got = recs[0].Recommended
+		var got string
+		if r := poolRec(recs); r != nil {
+			got = r.Recommended
 		}
 		if got != c.want || !strings.Contains(strings.Join(warnings, "\n"), c.warning) {
 			t.Errorf("%s: %q, warnings %q", c.name, got, warnings)
@@ -308,7 +412,7 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}
 
 	base := fixture(t)
-	var cases, emitted, named, failures int
+	var cases, emitted, coarse, failures int
 	full := os.Getenv("TP_TUNER_FULL_POOL_GRID") != ""
 	// Apart from the generator of the cases, so that both runs see the same ones.
 	sample := rand.New(rand.NewPCG(3, 4))
@@ -318,9 +422,11 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		}
 		cases++
 		recs, warnings := poolAdvice(base, s, ramMB, grown)
-		emitted += len(recs)
-		if restartSize.MatchString(strings.Join(warnings, "\n")) {
-			named++
+		if poolRec(recs) != nil {
+			emitted++
+		}
+		if strings.Contains(strings.Join(warnings, "\n"), "gives finer steps") {
+			coarse++
 		}
 		if msg := checkAdvice(s, ramMB, recs, warnings); msg != "" {
 			if failures++; failures <= 15 {
@@ -330,14 +436,14 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}
 	rams := []int64{1024, 1536, 2048, 3584, 4096, 8192, 16384, 32768}
 	sizes := []int64{96, 128, 512, 640, 1000, 1024, 1280, 1536, 2048, 3072, 4096, 8192, 12288}
-	run := func(v poolServer, chunk, instances, sizeMB int64, grown bool, label string) {
-		v.cfgChunk, v.cfgInstances = chunk*testMiB, instances
+	// v.cfgChunk and v.cfgInstances are what the server starts with.
+	run := func(v poolServer, sizeMB int64, grown bool, label string, ramMB []int64) {
 		s := v.start(sizeMB * testMiB)
 		if grown {
 			s.size = s.online(max(2*s.size, testGiB))
 		}
-		for _, ramMB := range rams {
-			check(s, label, ramMB, grown)
+		for _, ram := range ramMB {
+			check(s, label, ram, grown)
 		}
 	}
 	// Settings at their sources, the tool seeing the server's CPUs.
@@ -347,7 +453,8 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 			for _, instances := range []int64{0, 1, 2, 4, 8, 12, 16, 32, 64} {
 				for _, sizeMB := range sizes {
 					for _, grown := range []bool{false, true} {
-						run(v, chunk, instances, sizeMB, grown, "known")
+						v.cfgChunk, v.cfgInstances = chunk*testMiB, instances
+						run(v, sizeMB, grown, "known", rams)
 					}
 				}
 			}
@@ -356,32 +463,62 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	// The rest is drawn at random, from a fixed seed.
 	r := rand.New(rand.NewPCG(1, 2))
 	pick := func(v ...int64) int64 { return v[r.IntN(len(v))] }
-	for range 12000 {
-		v := poolServer{old: r.IntN(5) == 0, cpus: 1 + r.Int64N(128)}
+	chunks := func() int64 { return pick(0, 0, 16, 64, 128, 256, 1024) * testMiB }
+	instances := func() int64 { return pick(0, 0, 1, 2, 4, 8, 12, 32, 64) }
+	for range 16000 {
+		v := poolServer{old: r.IntN(3) == 0, cpus: 1 + r.Int64N(256)}
 		if r.IntN(3) == 0 {
-			v.cpus = pick(1, 2, 4, 8, 9, 10, 16, 128)
+			v.cpus = pick(1, 2, 4, 8, 9, 10, 16, 48, 128, 224)
 		}
-		v.toolCPUs = int(pick(0, 1, 2, 4, 8, 32, v.cpus))
+		v.toolCPUs = int(pick(0, 1, 2, 4, 8, 32, v.cpus, v.cpus))
+		v.cfgChunk, v.cfgInstances = chunks(), instances()
 		if r.IntN(4) == 0 {
 			v.cfgReaders = pick(1, 4, 8, 12, 64)
 		}
-		if r.IntN(4) == 0 {
+		if r.IntN(8) == 0 {
+			v.cfgParallel = pick(1, 4, 8, 16)
+		}
+		if r.IntN(5) == 0 {
 			v.unread = 1 + r.IntN(7)
 		}
+		sizeMB, grown := sizes[r.IntN(len(sizes))], r.IntN(2) == 0
+		if r.IntN(6) == 0 {
+			sizeMB, grown = pick(32768, 65536, 102400), r.IntN(4) == 0
+		}
+		// Persisted rows: applied, pending, 0, or removed by RESET PERSIST.
+		switch r.IntN(6) {
+		case 0: // applied
+			v.rowInstances, v.persistInst = true, v.cfgInstances
+			if v.cfgChunk != 0 {
+				v.rowChunk, v.persistChunk = true, v.cfgChunk
+			}
+		case 1: // pending
+			if r.IntN(2) == 0 {
+				v.rowInstances, v.persistInst = true, pick(0, 0, 1, 4, 8, 12)
+			} else {
+				v.rowChunk, v.persistChunk = true, pick(1, 64*testMiB, 128*testMiB, 200000000, 256*testMiB)
+			}
+		case 2: // reset
+			v.resetInstances, v.underInstances = r.IntN(2) == 0, instances()
+			v.resetChunk, v.underChunk = !v.resetInstances, chunks()
+		}
+		v.rowsUnread = r.IntN(12) == 0
+		v.loadOff = r.IntN(10) == 0
+		if v.loadOff {
+			v.resetInstances, v.resetChunk = false, false
+		}
 		if r.IntN(3) == 0 {
-			v.connections = pick(10, 151, 1000)
+			v.connections, v.peak = pick(10, 151, 600, 1000), pick(5, 140, 900)
+			v.memory = r.IntN(4) == 0
 		}
-		chunk, instances := pick(0, 0, 16, 64, 256, 1024), pick(0, 0, 1, 2, 4, 8, 12, 32, 64)
-		if r.IntN(8) == 0 {
-			v.pendInstances = pick(1, 4, 8)
+		ram := rams
+		if sizeMB > 16384 {
+			ram = []int64{32768, 65536, 131072, 196608, 262144, 524288, 786432, 1048576}
 		}
-		if r.IntN(8) == 0 {
-			v.pendChunk = pick(64, 128, 256) * testMiB
-		}
-		run(v, chunk, instances, sizes[r.IntN(len(sizes))], r.IntN(2) == 0, "random")
+		run(v, sizeMB, grown, "random", ram)
 	}
-	t.Logf("%d cases, %d sizes emitted, %d restart sizes named, %d failures", cases, emitted, named, failures)
-	if failures > 0 || emitted < 1000 || named < 100 {
-		t.Errorf("%d failures, %d sizes emitted, %d named", failures, emitted, named)
+	t.Logf("%d cases, %d sizes emitted, %d held for coarse steps, %d failures", cases, emitted, coarse, failures)
+	if failures > 0 || emitted < 1000 || coarse < 100 {
+		t.Errorf("%d failures, %d sizes emitted, %d held for coarse steps", failures, emitted, coarse)
 	}
 }

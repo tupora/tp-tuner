@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -375,6 +376,41 @@ func TestRulesDoNotKnowTheSource(t *testing.T) {
 		}
 		if word := source.Find(b); word != nil {
 			t.Errorf("%s mentions %q", f, word)
+		}
+	}
+}
+
+// The ages of the live server's statistics views say nothing about deltas.
+func TestRecommendHistoryIgnoresSourceWindows(t *testing.T) {
+	a := fake.New()
+	useFake(t, a)
+	storeFixture(t, 48*time.Hour, 3)
+	want := recommendJSON(t, "--source", "snapshots", "--window", "2d")
+
+	a.Snapshot.Windows = map[string]time.Duration{
+		"pg_stat_database":     time.Hour,
+		"pg_stat_checkpointer": time.Hour,
+		"pg_stat_wal":          0, // unknown start
+	}
+	// A live read is affected, so the windows above do matter.
+	if w := strings.Join(recommendJSON(t).Warnings, "\n"); !strings.Contains(w, "window of pg_stat_database") ||
+		!strings.Contains(w, "start of pg_stat_wal statistics is unknown") {
+		t.Fatalf("live warnings = %s", w)
+	}
+
+	got := recommendJSON(t, "--source", "snapshots", "--window", "2d")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("report = %+v\nwant %+v", got, want)
+	}
+	if aboveLow(got) == 0 {
+		t.Errorf("every recommendation is low: %+v", got.Recommendations)
+	}
+	checkDeltaEvidence(t, got)
+	for _, rec := range got.Recommendations {
+		for _, e := range rec.Evidence {
+			if e.Window != "current" && e.Window != "delta over 48h0m0s" {
+				t.Errorf("%s: %s has window %q", rec.Knob, e.Metric, e.Window)
+			}
 		}
 	}
 }

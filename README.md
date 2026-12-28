@@ -4,7 +4,7 @@ A command-line tool that tunes MySQL, PostgreSQL, Elasticsearch, MongoDB and Cli
 
 ## Metrics history
 
-Engine counters are cumulative since the server started. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server.
+Engine counters are cumulative: a live read says what happened since the statistics were last reset, which can be much longer than the period of interest or, for PostgreSQL, unknown. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server.
 
 ### Local snapshots
 
@@ -55,7 +55,7 @@ targets:
 
 The Prometheus source supports PostgreSQL only for now.
 
-The selector must match one server. The URL must not contain a user name or password. Without `step`, the larger of 60s and a 500th of the window is used. The queries run on a grid that starts at or before the start of the window, spans at least the window and ends at most one step before now.
+A `*_env` setting that names a variable which is unset or empty is an error, here and for the target's own `password_env`. The selector must match one server. The URL must not contain a user name or password. Without `step`, the larger of 60s and a 500th of the window is used. The queries run on a grid that starts at or before the start of the window, spans at least the window and ends at most one step before now.
 
 Prometheus history is not checked against the identity of the connected server: the selector alone says which server it is.
 
@@ -70,6 +70,8 @@ PostgreSQL metrics are read from [postgres_exporter](https://github.com/promethe
 `--source` is `live` (the default), `snapshots` or `prometheus`. `--window` applies to the last two and defaults to `7d`; it takes Go durations and the `d` and `w` suffixes. The report warns when the data covers less than 90% of the window. Confidence is low when the data covers less than 24 hours; data that misses 24 hours by no more than one usual sampling interval (known from three samples or more), and by no more than 15 minutes, passes, and the report still shows the span it covers. Local snapshots also use the last one taken before the window when it is no further from it than one usual sampling interval.
 
 Each counter is covered only by the intervals that have it at both ends. A counter seen for less than 90% of the time of the best covered one is left out with a warning, and the covered span is the shortest among the rest. Rules treat a left-out counter as unknown, not as zero.
+
+In a live read, each PostgreSQL statistics view also has its own age: a recommendation resting on a view reset less than 24 hours ago is `low`, and one resting on a view with an unknown start is at most `medium`, both with a warning. History reads are not judged this way: their evidence is labelled `delta over` the covered span.
 
 ### Restarts and resets
 

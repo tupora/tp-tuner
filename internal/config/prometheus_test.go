@@ -81,3 +81,18 @@ func TestPrometheusSecrets(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// An empty variable would silently send the query without credentials.
+func TestPrometheusEmptySecretEnv(t *testing.T) {
+	t.Setenv("TP_TEST_EMPTY", "")
+	for name, read := range map[string]func() (string, error){
+		"bearer_token_env": Prometheus{BearerTokenEnv: "TP_TEST_EMPTY"}.BearerToken,
+		"password_env":     Prometheus{Username: "u", PasswordEnv: "TP_TEST_EMPTY"}.Password,
+	} {
+		// The whole message is compared, so that it cannot carry a secret.
+		got, err := read()
+		if got != "" || err == nil || err.Error() != "environment variable TP_TEST_EMPTY is empty" {
+			t.Errorf("%s: secret of %d bytes, err = %v", name, len(got), err)
+		}
+	}
+}

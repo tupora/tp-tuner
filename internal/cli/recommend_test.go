@@ -8,6 +8,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,5 +174,55 @@ func TestPGHOSTFallbackIsNotTreatedAsLocal(t *testing.T) {
 	t.Setenv("PGHOST", "db.example.com")
 	if _, err := run(t, "recommend", "env"); err == nil || !strings.Contains(err.Error(), "--ram") {
 		t.Fatalf("err = %v, want it to name --ram", err)
+	}
+}
+
+// A young source lowers confidence even on an old server.
+func TestRecommendYoungStatisticsSource(t *testing.T) {
+	a := fake.New()
+	a.Snapshot.Windows = map[string]time.Duration{"pg_stat_checkpointer": time.Hour}
+	useFake(t, a)
+	out, err := run(t, append([]string{"recommend", "prod", "--format", "json"}, hostArgs...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r recommend.Report
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(r.Recommendations, func(rec recommend.Recommendation) bool { return rec.Knob == "max_wal_size" })
+	if i < 0 || r.Recommendations[i].Confidence != recommend.ConfidenceLow {
+		t.Errorf("max_wal_size should have low confidence: %s", out)
+	}
+	if all := strings.Join(r.Warnings, "\n"); !strings.Contains(all, "window of pg_stat_checkpointer") {
+		t.Errorf("warnings = %v", r.Warnings)
+	}
+}
+
+// The driver also takes the host from a service file.
+func TestServiceFileHostIsNotTreatedAsLocal(t *testing.T) {
+	for name, host := range map[string]string{
+		"remote":              "db.example.com",
+		"remote in host list": "localhost,db.example.com",
+	} {
+		t.Run(name, func(t *testing.T) {
+			useFake(t, fake.New())
+			err := config.Save(os.Getenv(config.EnvPath), &config.Config{Targets: map[string]config.Target{"svc": {Engine: "postgres"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			services := filepath.Join(t.TempDir(), "pg_service.conf")
+			if err := os.WriteFile(services, []byte("[prod]\nhost="+host+"\nuser=u\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("PGHOST", "")
+			t.Setenv("PGSERVICE", "prod")
+			t.Setenv("PGSERVICEFILE", services)
+			_, err = run(t, "recommend", "svc")
+			if err == nil || !strings.Contains(err.Error(), `"db.example.com"`) || !strings.Contains(err.Error(), "--ram and --cpus") {
+				t.Fatalf("err = %v, want it to name the host, --ram and --cpus", err)
+			}
+		})
 	}
 }

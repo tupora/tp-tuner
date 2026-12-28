@@ -3,10 +3,13 @@
 package postgres
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine/fake"
+	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 )
 
@@ -119,5 +122,69 @@ func TestAutoProfile(t *testing.T) {
 	}
 	if got := profile(rules.Input{Profile: "olap"}); !strings.EqualFold(got, "olap") {
 		t.Errorf("explicit profile = %s", got)
+	}
+}
+
+func TestEvidenceWindowPerSource(t *testing.T) {
+	in := fixture(t)
+	in.Snapshot.Windows = map[string]time.Duration{
+		"pg_stat_database":     48 * time.Hour,
+		"pg_stat_checkpointer": time.Hour,
+		"pg_stat_wal":          100 * time.Hour,
+	}
+	recs := run(t, in)
+	for knob, metrics := range map[string][]string{
+		"max_wal_size":   {"pg_stat_checkpointer.num_requested", "pg_stat_checkpointer.num_timed", "pg_stat_wal.wal_bytes"},
+		"shared_buffers": {"cache_hit_ratio"},
+	} {
+		for _, metric := range metrics {
+			source, _, ok := strings.Cut(metric, ".")
+			if !ok {
+				source = "pg_stat_database"
+			}
+			i := slices.IndexFunc(recs[knob].Evidence, func(e recommend.Evidence) bool { return e.Metric == metric })
+			if i < 0 {
+				t.Fatalf("%s: no evidence %s", knob, metric)
+			}
+			want := "since statistics reset " + in.Snapshot.Windows[source].String() + " ago"
+			if e := recs[knob].Evidence[i]; e.Source != source || e.Window != want {
+				t.Errorf("%s: evidence = %+v, want source %s, window %q", knob, e, source, want)
+			}
+		}
+	}
+}
+
+// Statistics survive a clean restart, so a view without stats_reset has no
+// known start.
+func TestEvidenceWindowUnknownStart(t *testing.T) {
+	in := fixture(t)
+	in.Snapshot.Windows = map[string]time.Duration{"pg_stat_database": 0}
+	i := 0
+	for _, e := range run(t, in)["work_mem"].Evidence {
+		i++
+		if e.Window != "since an unknown start" {
+			t.Errorf("evidence = %+v", e)
+		}
+	}
+	if i == 0 {
+		t.Fatal("no work_mem evidence")
+	}
+}
+
+// The auto profile is derived from database counters, so a recommendation that
+// depends on it cites them.
+func TestParallelEvidenceNamesProfileCounters(t *testing.T) {
+	for profile, cited := range map[string]bool{rules.ProfileAuto: true, rules.ProfileOLAP: false} {
+		in := fixture(t)
+		in.HostInfo.CPUs, in.Profile = 32, profile
+		setMetrics(&in, map[string]float64{"pg_stat_database.xact_commit": 1, "pg_stat_database.tup_returned": 100_000})
+		in.Snapshot.Windows = map[string]time.Duration{"pg_stat_database": 0}
+		evidence := run(t, in)["max_parallel_workers_per_gather"].Evidence
+		got := slices.ContainsFunc(evidence, func(e recommend.Evidence) bool {
+			return e.Source == "pg_stat_database" && e.Window == "since an unknown start"
+		})
+		if len(evidence) == 0 || got != cited {
+			t.Errorf("profile %s: evidence = %+v, want counters cited = %v", profile, evidence, cited)
+		}
 	}
 }

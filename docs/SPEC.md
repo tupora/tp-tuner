@@ -25,7 +25,7 @@
 
 `recommend` flags: `--source live|snapshots|prometheus`, `--window 7d`, `--profile auto|oltp|olap|mixed`, `--format table|json|md`, `--ram`, `--cpus`, `--storage ssd|nvme|hdd`. `--source` defaults to `live`; `--window` applies only to history sources and defaults to `7d`. Settings are read live with every source.
 
-Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environment variable or a file, never from flags.
+Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environment variable or a file, never from flags; a named variable that is unset or empty is an error.
 
 ## Evidence sources and knobs
 | Engine | Evidence read | Main knobs | Apply method |
@@ -37,7 +37,7 @@ Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environme
 | ClickHouse 23+ | `system.query_log`, `metric_log`, `asynchronous_metric_log`, `part_log`, `settings`, `server_settings`, `parts`, `merges` | Server and per-query memory limits, `max_threads`, `max_concurrent_queries`, background pools, mark and uncompressed caches, external sort/group-by thresholds, parts thresholds | `config.d`/`users.d` fragment; settings profile |
 
 ## Metrics history
-Engine counters are cumulative since restart, so history comes from three sources behind one interface:
+Engine counters are cumulative since their last reset, so history comes from three sources behind one interface:
 - Local snapshots: `collect` writes to SQLite (`TP_TUNER_STORE`, default `~/.local/share/tp-tuner/snapshots.db`), and analysis uses deltas between snapshots.
 - Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (PostgreSQL so far).
 - Native logs: ClickHouse `*_log` tables are already time series.
@@ -58,7 +58,8 @@ Knob, current value, recommended value, unit, reason, evidence (metric, value, w
 - Read-only by default, with least-privilege roles documented per engine.
 - Memory budget check: summed memory knobs must fit within the RAM ratio.
 - A change is capped at 2x per run.
-- Uptime or window under 24 hours lowers confidence to low and prints a warning.
+- Uptime or window under 24 hours lowers confidence to low and prints a warning. For history sources the covered span takes their place.
+- In a live read, a recommendation resting on a statistics view younger than 24 hours is low, and one resting on a view with an unknown start is at most medium, each with a warning. History reads carry no per-view ages.
 - Durability knobs (`innodb_flush_log_at_trx_commit`, `fsync`, `synchronous_commit`, translog durability) are never changed without `--allow-durability-tradeoffs`.
 - Every apply writes a rollback file first.
 - MySQL and PostgreSQL do not expose host RAM or CPU over SQL, so `--ram` and `--cpus` are required for remote targets.

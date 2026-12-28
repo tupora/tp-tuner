@@ -3,8 +3,11 @@
 package postgres
 
 import (
+	"cmp"
 	"math"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -43,14 +46,15 @@ type proposal struct {
 }
 
 // build turns a proposal into a recommendation using the catalog. It returns
-// nothing when the knob is unknown or the value would not change.
+// nothing when the knob is unknown, the value would not change, or the catalog
+// bounds would move it the other way from what the rule wanted.
 func build(in rules.Input, p proposal) []recommend.Recommendation {
 	k, ok := in.Catalog.Get(p.knob, in.Version)
 	if !ok {
 		return nil
 	}
 	want := k.Clamp(p.want)
-	if want == p.current {
+	if want == p.current || cmp.Compare(want, p.current) != cmp.Compare(p.want, p.current) {
 		return nil
 	}
 	restart := k.Reload == knobs.ReloadRestart
@@ -103,13 +107,26 @@ func differs(current, want float64) bool {
 	return math.Abs(want-current) > 0.1*math.Abs(current)
 }
 
-// statsWindow describes the period cumulative counters cover.
-func statsWindow(in rules.Input) string {
+// statsWindow describes the period the cumulative counters of source cover.
+func statsWindow(in rules.Input, source string) string {
+	if age, ok := in.Snapshot.Windows[source]; ok {
+		// Statistics survive a clean restart, so server start says nothing.
+		if age <= 0 {
+			return "since an unknown start"
+		}
+		return "since statistics reset " + age.Round(time.Second).String() + " ago"
+	}
 	return in.Snapshot.WindowLabel()
 }
 
+// counter is evidence from the metric "<view>.<column>".
 func counter(in rules.Input, name string, value float64) recommend.Evidence {
-	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in)}
+	source, _, _ := strings.Cut(name, ".")
+	return counterFrom(in, source, name, value)
+}
+
+func counterFrom(in rules.Input, source, name string, value float64) recommend.Evidence {
+	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in, source), Source: source}
 }
 
 func hostFact(name, value string) recommend.Evidence {
@@ -129,16 +146,35 @@ func profile(in rules.Input) string {
 	if in.Profile != "" && in.Profile != rules.ProfileAuto {
 		return in.Profile
 	}
-	commits, _ := metric(in, "pg_stat_database.xact_commit")
-	returned, ok := metric(in, "pg_stat_database.tup_returned")
-	if !ok || commits <= 0 {
+	perTx, ok := rowsPerTransaction(in)
+	switch {
+	case !ok:
 		return rules.ProfileMixed
-	}
-	switch perTx := returned / commits; {
 	case perTx > 10_000:
 		return rules.ProfileOLAP
 	case perTx < 1_000:
 		return rules.ProfileOLTP
 	}
 	return rules.ProfileMixed
+}
+
+func rowsPerTransaction(in rules.Input) (float64, bool) {
+	commits, _ := metric(in, "pg_stat_database.xact_commit")
+	returned, ok := metric(in, "pg_stat_database.tup_returned")
+	if !ok || commits <= 0 {
+		return 0, false
+	}
+	return returned / commits, true
+}
+
+// profileEvidence is the counter evidence behind an "auto" profile. It is empty
+// when the profile was given or no counters decided it.
+func profileEvidence(in rules.Input) []recommend.Evidence {
+	perTx, ok := rowsPerTransaction(in)
+	if !ok || (in.Profile != "" && in.Profile != rules.ProfileAuto) {
+		return nil
+	}
+	return []recommend.Evidence{
+		counterFrom(in, "pg_stat_database", "rows_returned_per_transaction", math.Round(perTx)),
+	}
 }

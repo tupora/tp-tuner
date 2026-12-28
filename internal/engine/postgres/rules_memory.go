@@ -43,7 +43,7 @@ func sharedBuffers(in rules.Input) []recommend.Recommendation {
 	read, okRead := metric(in, "pg_stat_database.blks_read")
 	if okHit && okRead && hit+read > 0 {
 		ratio := hit / (hit + read)
-		p.evidence = append(p.evidence, counter(in, "cache_hit_ratio", math.Round(ratio*10_000)/10_000))
+		p.evidence = append(p.evidence, counterFrom(in, "pg_stat_database", "cache_hit_ratio", math.Round(ratio*10_000)/10_000))
 		p.confidence = recommend.ConfidenceMedium
 		if tooSmall && ratio < 0.99 {
 			p.confidence = recommend.ConfidenceHigh

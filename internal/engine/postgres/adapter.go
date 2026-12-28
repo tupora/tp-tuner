@@ -6,6 +6,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -80,6 +81,24 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	}, nil
 }
 
+// TargetHost returns the host the driver would connect to, taking PGHOST and
+// service files into account. When it may try several, one that is not this
+// machine is preferred.
+func TargetHost(p engine.Params) (string, error) {
+	cfg, err := pgx.ParseConfig(connString(p))
+	if err != nil {
+		return "", fmt.Errorf("postgres connection settings: %w", err)
+	}
+	if hostinfo.IsLocal(cfg.Host) {
+		for _, f := range cfg.Fallbacks {
+			if !hostinfo.IsLocal(f.Host) {
+				return f.Host, nil
+			}
+		}
+	}
+	return cfg.Host, nil
+}
+
 // connConfig parses the connection settings. When the target sets no sslmode,
 // TLS is required for any server that is not on this machine, because the
 // driver's default would fall back to sending the password unencrypted.
@@ -105,14 +124,43 @@ func remotePlaintext(cfg *pgx.ConnConfig) bool {
 	})
 }
 
-// connectError explains how to opt out when the server does not offer TLS.
+// connectError leads with what ended the connection attempts, and explains how
+// to opt out when that is a server without TLS.
 func connectError(err error) error {
+	cause := finalCause(err)
 	// pgx has no sentinel error for this case.
-	if strings.Contains(err.Error(), "server refused TLS connection") {
+	if strings.Contains(cause.Error(), "server refused TLS connection") {
 		return fmt.Errorf("connect to postgres: the server does not offer TLS; enable TLS on the server, "+
 			"or set sslmode: disable on the target to connect without encryption: %w", err)
 	}
+	if cause != err {
+		return fmt.Errorf("connect to postgres: %w\nall attempts: %w", cause, err)
+	}
 	return fmt.Errorf("connect to postgres: %w", err)
+}
+
+// finalCause returns the error that ended several connection attempts, or err
+// itself. pgx joins the errors of all attempts in order, for example the
+// refused TLS attempt of sslmode=prefer before the plain one. A later address
+// that could not be dialled says nothing about the server, so the last attempt
+// that reached one wins.
+func finalCause(err error) error {
+	var connectErr *pgconn.ConnectError
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &connectErr) || !errors.As(connectErr.Unwrap(), &joined) {
+		return err
+	}
+	attempts := joined.Unwrap()
+	if len(attempts) < 2 {
+		return err
+	}
+	for _, attempt := range slices.Backward(attempts) {
+		// pgx has no type for a failed dial.
+		if !strings.Contains(attempt.Error(), "): dial error: ") {
+			return attempt
+		}
+	}
+	return attempts[len(attempts)-1]
 }
 
 // connString builds a keyword/value connection string without the password.

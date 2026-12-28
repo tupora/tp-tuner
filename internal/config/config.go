@@ -118,6 +118,9 @@ func readSecret(key, env, path string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("environment variable %s is not set", env)
 		}
+		if v == "" {
+			return "", fmt.Errorf("environment variable %s is empty", env)
+		}
 		return v, nil
 	case path != "":
 		file := path

@@ -15,14 +15,15 @@
 | Command | Purpose |
 |---|---|
 | `tp-tuner inspect <target>` | Check connectivity, version, topology, managed-service detection and privileges |
-| `tp-tuner collect <target> [--interval 60s --duration 24h]` | Save metric snapshots to the local store |
+| `tp-tuner collect <target> [--interval 60s --duration 24h --retention 30d]` | Save metric snapshots to the local store |
+| `tp-tuner snapshots <target> [--window 7d --format table|json]` | List the stored snapshots |
 | `tp-tuner recommend <target>` | Analyze and print recommendations |
 | `tp-tuner diff <target>` | Show current against recommended values |
 | `tp-tuner apply <target>` | Apply dynamic knobs and write config fragments for static ones; dry-run unless `--yes` |
 | `tp-tuner rollback <change-id>` | Restore the values recorded before an apply |
 | `tp-tuner knobs list --engine <e>` | Show the knob catalog |
 
-`recommend` flags: `--source live|snapshots|prometheus`, `--window 7d`, `--profile auto|oltp|olap|mixed`, `--format table|json|md`, `--ram`, `--cpus`, `--storage ssd|nvme|hdd`.
+`recommend` flags: `--source live|snapshots|prometheus`, `--window 7d`, `--profile auto|oltp|olap|mixed`, `--format table|json|md`, `--ram`, `--cpus`, `--storage ssd|nvme|hdd`. `--source` defaults to `live`; `--window` applies only to history sources and defaults to `7d`. Settings are read live with every source.
 
 Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environment variable or a file, never from flags.
 
@@ -37,9 +38,11 @@ Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environme
 
 ## Metrics history
 Engine counters are cumulative since restart, so history comes from three sources behind one interface:
-- Local snapshots: `collect` writes to SQLite, and analysis uses deltas between snapshots.
-- Prometheus: range queries against the standard exporters for each engine.
+- Local snapshots: `collect` writes to SQLite (`TP_TUNER_STORE`, default `~/.local/share/tp-tuner/snapshots.db`), and analysis uses deltas between snapshots.
+- Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (PostgreSQL so far).
 - Native logs: ClickHouse `*_log` tables are already time series.
+
+Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule.
 
 ## Recommendation record
 Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.

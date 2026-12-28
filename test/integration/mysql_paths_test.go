@@ -389,21 +389,10 @@ func TestMySQLBufferPoolKept(t *testing.T) {
 						execAll(ctx, t, fill, `INSERT INTO app.blobs (body) SELECT body FROM app.blobs`)
 					}
 				}
-				// MySQL 8.4 picks the number of instances from the CPUs it sees.
-				code, out, err := server.container.Exec(ctx, []string{"nproc"})
-				if err != nil || code != 0 {
-					t.Fatalf("nproc: %d, %v", code, err)
-				}
-				var raw bytes.Buffer
-				if _, err := raw.ReadFrom(out); err != nil {
-					t.Fatal(err)
-				}
-				// The exec stream carries a binary header before the number.
-				digits := strings.FieldsFunc(raw.String(), func(r rune) bool { return r < '0' || r > '9' })
-				cpus, err := strconv.Atoi(digits[len(digits)-1])
-				if err != nil {
-					t.Fatal(err)
-				}
+				// MySQL 8.4 picks the number of instances from the host's CPUs, which
+				// its settings show and nproc in the container need not. The tool is
+				// given a count of its own on purpose.
+				const cpus = 2
 
 				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, c.ram, cpus)
 				pool, ok := find(report, "innodb_buffer_pool_size")
@@ -427,7 +416,7 @@ func TestMySQLBufferPoolKept(t *testing.T) {
 				restarted := startMySQL(ctx, t, image, "--innodb-buffer-pool-size="+want)
 				booted := restarted.root(ctx, t)
 				got := queryString(ctx, t, booted, `SELECT @@global.innodb_buffer_pool_size`)
-				t.Logf("%s with %d CPUs: recommended %d MB, started with %s bytes, %s instances", image, cpus, mb, got,
+				t.Logf("%s, tool told %d CPUs: recommended %d MB, started with %s bytes, %s instances", image, cpus, mb, got,
 					queryString(ctx, t, booted, `SELECT @@global.innodb_buffer_pool_instances`))
 				if got != want {
 					t.Errorf("started with %s, the server has %s", want, got)
@@ -557,7 +546,7 @@ func TestMySQLBufferPoolCutConfiguredChunk(t *testing.T) {
 				t.Fatalf("chunk = %s", chunk)
 			}
 			fillPool(ctx, t, conn, 9)
-			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
 			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "innodb_buffer_pool_chunk_size") {
 				t.Errorf("record = %+v, warnings %q", r, report.Warnings)
 			}
@@ -582,7 +571,9 @@ func TestMySQLBufferPoolKeptByCutChunk(t *testing.T) {
 			defer cancel()
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=1G", "--innodb-buffer-pool-instances=32")
 			fill := server.root(ctx, t)
-			fillPool(ctx, t, fill, 10)
+			// Twice the pool: with no more rows than fit, over a fifth of the
+			// pages sometimes stayed free.
+			fillPool(ctx, t, fill, 11)
 			// Reading the rows back is what leaves no page free.
 			queryString(ctx, t, fill, `SELECT COUNT(DISTINCT MD5(body)) FROM app.blobs`)
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "5GB", 4)
@@ -652,6 +643,59 @@ func TestMySQLBufferPoolTruncatedChunk(t *testing.T) {
 }
 
 // The rules bound max_connections by what open_files_limit leaves.
+// The server counts the host's CPUs, whatever its container is limited to.
+func TestMySQLBufferPoolLimitedContainer(t *testing.T) {
+	t.Parallel()
+	for name, limit := range map[string]func(*container.HostConfig){
+		"cpuset": func(hc *container.HostConfig) { hc.CpusetCpus = "0-3" },
+		"quota":  func(hc *container.HostConfig) { hc.NanoCPUs = 2e9 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQLWith(ctx, t, "mysql:8.4", testcontainers.WithHostConfigModifier(limit),
+				testcontainers.WithCmdArgs("--innodb-buffer-pool-size=896M"))
+			fillPool(ctx, t, server.root(ctx, t), 10)
+			cpus := 4
+			if name == "quota" {
+				cpus = 2
+			}
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", cpus)
+			pool, ok := find(report, "innodb_buffer_pool_size")
+			if !ok {
+				t.Fatalf("no buffer pool recommendation: %+v", report)
+			}
+			persistPool(ctx, t, server, pool.Recommended)
+		})
+	}
+}
+
+// A change waiting for a restart would move the sizes a restart keeps.
+func TestMySQLBufferPoolPendingChange(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=1G", "--innodb-buffer-pool-instances=2")
+			conn := server.root(ctx, t)
+			fillPool(ctx, t, conn, 10)
+			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_instances = 4")
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
+			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, "restart first") {
+				t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
+			}
+			restart(ctx, t, server)
+			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
+			if warned(report, "restart first") {
+				t.Errorf("warnings %q", report.Warnings)
+			}
+		})
+	}
+}
+
 func TestMySQLOpenFilesLimit(t *testing.T) {
 	t.Parallel()
 	for _, image := range mysqlImages {

@@ -21,6 +21,38 @@ var mysqlSessionBuffers = []string{
 // that order.
 var mysqlScaled = []string{"innodb_buffer_pool_size", "max_connections"}
 
+// mysqlPoolBudget is the largest buffer pool the memory budget allows beside
+// the current connections and temporary tables, in bytes. There is none when
+// guardMemoryMySQL cannot check the budget.
+func mysqlPoolBudget(c Context) float64 {
+	if c.Host.RAMBytes <= 0 {
+		return math.Inf(1)
+	}
+	for _, name := range slices.Concat(mysqlScaled, mysqlSessionBuffers) {
+		if _, ok := amount(c.Current[name].Value, c.Current[name].Unit); !ok {
+			return math.Inf(1)
+		}
+	}
+	value := func(name string) float64 {
+		v, _ := amount(c.Current[name].Value, c.Current[name].Unit)
+		return v
+	}
+	var perConnection, temporary float64
+	for _, name := range mysqlSessionBuffers {
+		perConnection += value(name)
+	}
+	if strings.EqualFold(c.Current["internal_tmp_mem_storage_engine"].Value, "MEMORY") {
+		perConnection += min(value("tmp_table_size"), value("max_heap_table_size"))
+	} else {
+		temporary = value("temptable_max_ram")
+	}
+	ratio := c.RAMRatio
+	if ratio <= 0 {
+		ratio = DefaultRAMRatio
+	}
+	return ratio*float64(c.Host.RAMBytes) - value("max_connections")*perConnection - temporary
+}
+
 // guardMemoryMySQL scales back increases until the MySQL memory budget fits:
 // innodb_buffer_pool_size + max_connections * the session buffers + the memory
 // for temporary tables.
@@ -134,12 +166,19 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 			unit = float64(b)
 		}
 		fitted := math.Floor((proposed[name]-excess/weight)/unit) * unit
+		var hint string
 		if name == poolKnob {
-			fitted = mysqlPool(c).Floor(fitted)
+			pool := mysqlPool(c)
+			fits := reach(current[name], proposed[name], proposed[name]-excess, float64(c.Host.RAMBytes))
+			if size := pool.afterRestart(fits); size > 0 {
+				hint = "; " + pool.restartHint(size)
+			}
+			fitted = pool.Floor(fitted)
 		}
 		if fitted <= current[name] {
 			proposed[name] = current[name]
-			warnings = append(warnings, fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", name, ratio))
+			warnings = append(warnings,
+				fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM%s", name, ratio, hint))
 			recs = slices.Delete(recs, i, i+1)
 			continue
 		}

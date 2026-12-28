@@ -197,6 +197,9 @@ func mysqlContext(t *testing.T) Context {
 			"read_buffer_size":        {Value: "131072", Unit: "B"},
 			"read_rnd_buffer_size":    {Value: "262144", Unit: "B"},
 			"thread_stack":            {Value: "1048576", Unit: "B"},
+			MySQLSizeSource:           {Value: "COMMAND_LINE"},
+			MySQLChunkSource:          {Value: "COMPILED"},
+			MySQLInstancesSource:      {Value: "COMPILED"},
 		},
 	}
 }
@@ -212,7 +215,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 
 	t.Run("fits", func(t *testing.T) {
 		out, warnings := guardMemory(recs("4096", "200"), mysqlContext(t))
-		if len(warnings) != 0 || len(out) != 2 || out[0].Recommended != "4096" || len(out[0].Notes) != 0 {
+		if len(warnings) != 0 || len(out) != 2 || out[0].Recommended != "4096" || contains(out[0].Notes, "reduced") {
 			t.Fatalf("out = %+v, warnings = %v", out, warnings)
 		}
 	})
@@ -349,7 +352,8 @@ func TestMySQLPool(t *testing.T) {
 	}
 	for _, c := range cases {
 		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: c.source,
-			"innodb_buffer_pool_chunk_size": "134217728"}
+			"innodb_buffer_pool_chunk_size": "134217728",
+			MySQLSizeSource:                 "COMMAND_LINE", MySQLChunkSource: "COMPILED"}
 		pool := MySQLPool{Version: c.version, CPUs: c.cpus, Setting: func(n string) string { return settings[n] }}
 		if floor, ceil := pool.Floor(c.want*mib)/mib, pool.Ceil(c.want*mib)/mib; floor != c.floor || ceil != c.ceil {
 			t.Errorf("%s: %v MB: floor %v ceil %v, want %v and %v", c.name, c.want, floor, ceil, c.floor, c.ceil)

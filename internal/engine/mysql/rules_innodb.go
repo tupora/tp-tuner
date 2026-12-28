@@ -39,6 +39,10 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		// The guardrails fit it to a size the server keeps, or say why none
 		// will do.
 		want = target
+	case current > 0.8*ram && want < 0.5*ram && pool.Unknown():
+		// So deep a cut must not come from an unknown setting; the
+		// guardrails judge it from the target.
+		want = target
 	case current > 0.8*ram && want < 128:
 		// Nothing is kept below the target; the smallest kept size still
 		// shrinks a pool that is too large. Without one the guardrails say so.

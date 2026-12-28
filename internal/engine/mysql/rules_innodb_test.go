@@ -13,6 +13,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 // fixture is a busy server with default settings on an 8 GB, 4 CPU SSD host.
@@ -41,6 +42,9 @@ func fixture(t *testing.T) rules.Input {
 		"max_heap_table_size":             "16777216",
 	} {
 		settings[name] = engine.Setting{Value: value}
+	}
+	for _, source := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource} {
+		settings[source] = engine.Setting{Value: "COMPILED"}
 	}
 	for _, name := range byteVariables {
 		if s, ok := settings[name]; ok {

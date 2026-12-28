@@ -8,13 +8,19 @@ import (
 	"slices"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 const (
 	variablesSQL = `SHOW GLOBAL VARIABLES`
 
 	poolSourcesSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_SOURCE AS source FROM performance_schema.variables_info
-WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances', 'innodb_buffer_pool_size')`
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances', 'innodb_buffer_pool_size',
+  'innodb_read_io_threads', 'innodb_parallel_read_threads')`
+
+	// poolPersistedSQL reads what the next start will use. No grant is needed.
+	poolPersistedSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_VALUE AS value FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances')`
 )
 
 // byteVariables are reported in bytes. MySQL does not say so itself.
@@ -66,11 +72,20 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 		c.Settings[name] = s
 	}
-	// Without them the buffer pool sizing assumes the defaults.
+	// Without a source the buffer pool sizing takes the setting as possibly
+	// configured, and says so.
 	if rows, err := a.q.Query(ctx, poolSourcesSQL); err == nil {
 		for _, r := range rows {
 			if source := text(r["source"]); source != "" {
 				c.Settings[text(r["name"])+".source"] = engine.Setting{Value: source}
+			}
+		}
+	}
+	// Unreadable persisted values leave the running ones to stand.
+	if rows, err := a.q.Query(ctx, poolPersistedSQL); err == nil {
+		for _, r := range rows {
+			if value := text(r["value"]); value != "" {
+				c.Settings[text(r["name"])+safety.MySQLPersisted] = engine.Setting{Value: value}
 			}
 		}
 	}

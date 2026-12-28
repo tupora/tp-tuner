@@ -134,11 +134,14 @@ func connectError(err error) error {
 	return fmt.Errorf("connect to postgres: %w", err)
 }
 
-// finalCause returns the error that ended several connection attempts, or err
-// itself. pgx joins the errors of all attempts in order, for example the
-// refused TLS attempt of sslmode=prefer before the plain one. A later address
-// that could not be dialled says nothing about the server, so the last attempt
-// that reached one wins.
+// finalCause returns the error that best explains several failed connection
+// attempts, or err itself. pgx joins the errors of all attempts in order, for
+// example the refused TLS attempt of sslmode=prefer before the plain one.
+//
+// An answer from a server says more than a refused TLS attempt or a failed
+// dial. Among answers, a pg_hba.conf rejection is the least telling: with
+// hostssl or hostnossl rules it only says that this kind of connection is not
+// the one to use. Otherwise the last attempt that reached a server wins.
 func finalCause(err error) error {
 	var connectErr *pgconn.ConnectError
 	var joined interface{ Unwrap() []error }
@@ -149,13 +152,28 @@ func finalCause(err error) error {
 	if len(attempts) < 2 {
 		return err
 	}
-	for _, attempt := range slices.Backward(attempts) {
+	rank := func(attempt error) int {
+		var pgErr *pgconn.PgError
+		switch {
+		case errors.As(attempt, &pgErr):
+			// The message is translated, but names the file in any language.
+			if pgErr.Code == "28000" && strings.Contains(pgErr.Message, "pg_hba.conf") {
+				return 2
+			}
+			return 3
 		// pgx has no type for a failed dial.
-		if !strings.Contains(attempt.Error(), "): dial error: ") {
-			return attempt
+		case strings.Contains(attempt.Error(), "): dial error: "):
+			return 0
+		}
+		return 1
+	}
+	best := attempts[len(attempts)-1]
+	for _, attempt := range slices.Backward(attempts) {
+		if rank(attempt) > rank(best) {
+			best = attempt
 		}
 	}
-	return attempts[len(attempts)-1]
+	return best
 }
 
 // connString builds a keyword/value connection string without the password.

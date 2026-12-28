@@ -10,6 +10,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/engine"
 
+	_ "github.com/tupora/tp-tuner/internal/engine/mysql"    // registers the adapter and rules
 	_ "github.com/tupora/tp-tuner/internal/engine/postgres" // registers the adapter and rules
 )
 

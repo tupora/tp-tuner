@@ -212,17 +212,54 @@ func TestSourceWindow(t *testing.T) {
 }
 
 func TestSourceWindowUnknownStart(t *testing.T) {
-	c := Context{Uptime: 72 * time.Hour, SourceWindows: map[string]time.Duration{"pg_stat_database": 0}}
-	out, warnings := guardWindow([]recommend.Recommendation{
-		resting("work_mem", "pg_stat_database"),
-		resting("effective_cache_size"),
-	}, c)
-	if out[0].Confidence != recommend.ConfidenceLow || out[1].Confidence != recommend.ConfidenceHigh {
-		t.Errorf("confidence = %s, %s", out[0].Confidence, out[1].Confidence)
+	const (
+		high   = recommend.ConfidenceHigh
+		medium = recommend.ConfidenceMedium
+		low    = recommend.ConfidenceLow
+		capped = "start of pg_stat_database statistics is unknown: confidence capped at medium"
+		young  = "observation window of pg_stat_wal is 1h0m0s, under 24h: confidence lowered to low"
+	)
+	c := Context{Uptime: 72 * time.Hour, SourceWindows: map[string]time.Duration{
+		"pg_stat_database": 0,
+		"pg_stat_wal":      time.Hour,
+	}}
+	for _, tc := range []struct {
+		name     string
+		in, want recommend.Confidence
+		sources  []string
+		warnings []string
+	}{
+		{"high is capped", high, medium, []string{"pg_stat_database"}, []string{capped}},
+		{"medium stays", medium, medium, []string{"pg_stat_database"}, []string{capped}},
+		{"low is not raised", low, low, []string{"pg_stat_database"}, []string{capped}},
+		{"not cited", high, high, nil, nil},
+		{"unknown then young", high, low, []string{"pg_stat_database", "pg_stat_wal"}, []string{capped, young}},
+		{"young then unknown", high, low, []string{"pg_stat_wal", "pg_stat_database"}, []string{young, capped}},
+	} {
+		r := resting("work_mem", tc.sources...)
+		r.Confidence = tc.in
+		out, warnings := guardWindow([]recommend.Recommendation{r}, c)
+		if out[0].Confidence != tc.want {
+			t.Errorf("%s: confidence = %s, want %s", tc.name, out[0].Confidence, tc.want)
+		}
+		if !slices.Equal(warnings, tc.warnings) {
+			t.Errorf("%s: warnings = %q, want %q", tc.name, warnings, tc.warnings)
+		}
 	}
-	want := []string{"start of pg_stat_database statistics is unknown: confidence lowered to low"}
-	if !slices.Equal(warnings, want) {
-		t.Errorf("warnings = %q, want %q", warnings, want)
+}
+
+// A short or unknown server observation wins over the cap for unknown starts.
+func TestYoungServerWithUnknownStart(t *testing.T) {
+	unknown := map[string]time.Duration{"pg_stat_database": 0}
+	for _, c := range []Context{
+		{SourceWindows: unknown},
+		{Uptime: time.Hour, SourceWindows: unknown},
+		{Uptime: 72 * time.Hour, Window: time.Hour, SourceWindows: unknown},
+	} {
+		out, _ := guardWindow([]recommend.Recommendation{resting("work_mem", "pg_stat_database")}, c)
+		if out[0].Confidence != recommend.ConfidenceLow {
+			t.Errorf("%+v: confidence = %s", c, out[0].Confidence)
+		}
 	}
 }
 

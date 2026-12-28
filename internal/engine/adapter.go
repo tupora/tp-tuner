@@ -72,7 +72,8 @@ type Snapshot struct {
 	Window time.Duration
 	// Windows holds, per counter source such as "pg_stat_wal", how long its
 	// counters had been accumulating at collection. Zero means the start is
-	// unknown. A source without an entry is covered by Window and Uptime.
+	// unknown, which caps confidence at medium. A source without an entry is
+	// covered by Window and Uptime.
 	Windows map[string]time.Duration
 }
 

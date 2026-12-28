@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
 // Package store keeps metric snapshots in a local SQLite database. It takes no
-// connection settings, so credentials cannot reach it.
+// user name or password, so credentials cannot reach it.
 package store
 
 import (

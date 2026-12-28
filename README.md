@@ -14,9 +14,23 @@ tp-tuner snapshots prod --window 7d
 tp-tuner recommend prod --source snapshots --window 7d
 ```
 
-`collect` stores one snapshot at once and then one per interval until the duration has passed or it is interrupted. It deletes snapshots of the target older than `--retention` (default `30d`, `0` keeps all). A collection that takes longer than `--timeout` (default `30s`) is abandoned: the first one ends the command, later ones print a warning and reconnect at the next interval. `snapshots` lists what is stored and needs no database connection.
+`collect` stores one snapshot at once, then one per interval, and a last one when `--duration` has passed since the first, so the snapshots span at least the duration. Interrupting it stops it without a last snapshot. It deletes snapshots of the target older than `--retention` (default `30d`, `0` keeps all).
 
-Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/tp-tuner/snapshots.db`, else `~/.local/share/tp-tuner/snapshots.db`. The file holds metric values and target names, never connection settings or secrets.
+A collection that takes longer than `--timeout` (default `30s`) is abandoned: the first one ends the command, later ones print a warning and reconnect. A collection still running when the duration ends is abandoned as well, and the last one gets at most `--timeout`, so the command ends no later than the duration plus `--timeout` after its first snapshot.
+
+`snapshots` lists what is stored, warns when a target holds snapshots of several servers or addresses, and needs no database connection.
+
+Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/tp-tuner/snapshots.db`, else `~/.local/share/tp-tuner/snapshots.db`. The file holds metric values, target names and the identity of each server (identifier, host and port, role and process start), never user names, passwords or other secrets.
+
+#### Which snapshots are used
+
+`recommend --source snapshots` uses only the snapshots of the server it is connected to, and warns about those it leaves out. PostgreSQL gives the server identifier through `pg_control_system()`, which any role may run unless that right was revoked. Physical replicas, and clones restored from a physical backup, share the identifier, so it is not enough on its own:
+
+- With an identifier on both sides, the identifier and the role (primary or replica) must be equal, and either the host and port or the server process.
+- Without an identifier on both sides, the host and port and the role must be equal.
+- An identifier on one side only never matches.
+
+A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. A target that now points at a replica, a clone or another server uses none of the old history.
 
 ### Prometheus
 
@@ -47,7 +61,7 @@ PostgreSQL metrics are read from [postgres_exporter](https://github.com/promethe
 
 ### Restarts and resets
 
-An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported.
+An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. Snapshots record when the server process started, so any change of it is a restart; other sources compare the start time implied by the uptime.
 
 ## License
 

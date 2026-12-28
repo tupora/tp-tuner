@@ -42,7 +42,7 @@ Engine counters are cumulative since restart, so history comes from three source
 - Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (PostgreSQL so far).
 - Native logs: ClickHouse `*_log` tables are already time series.
 
-Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule.
+Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule. Snapshots record which server they came from, and only those of the connected server are used.
 
 ## Recommendation record
 Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.

@@ -105,6 +105,9 @@ func (t Target) ResolveSecret() (string, error) {
 		if !ok {
 			return "", fmt.Errorf("environment variable %s is not set", t.PasswordEnv)
 		}
+		if v == "" {
+			return "", fmt.Errorf("environment variable %s is empty", t.PasswordEnv)
+		}
 		return v, nil
 	case t.PasswordFile != "":
 		path := t.PasswordFile

@@ -1,0 +1,28 @@
+name: Integration
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres:
+    name: integration (postgres 14 and 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # Needs Docker, which ubuntu-latest provides. The remote TLS cases reach
+      # each container on its bridge IP, which is routable from a Linux host.
+      - run: go test -tags=integration -count=1 -v -timeout 10m ./test/integration/...

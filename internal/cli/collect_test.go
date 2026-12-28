@@ -328,6 +328,28 @@ func TestCollectTakesALastSnapshot(t *testing.T) {
 	}
 }
 
+// The duration counts from the first stored snapshot, so that a slow first
+// connection does not shorten what the snapshots span.
+func TestCollectCountsTheDurationFromTheFirstSnapshot(t *testing.T) {
+	path, _ := useCollector(t)
+	open := openAdapter
+	openAdapter = func(ctx context.Context, name string, p engine.Params) (engine.Adapter, error) {
+		time.Sleep(300 * time.Millisecond)
+		return open(ctx, name, p)
+	}
+	if _, err := run(t, "collect", "prod", "--interval", "1h", "--duration", "600ms"); err != nil {
+		t.Fatal(err)
+	}
+	list := listStored(t, path)
+	if len(list) != 2 {
+		t.Fatalf("stored %d snapshots, want the first and the last", len(list))
+	}
+	// Stored times are whole milliseconds.
+	if span := list[1].CollectedAt.Sub(list[0].CollectedAt); span < 599*time.Millisecond {
+		t.Errorf("span = %v, want the duration", span)
+	}
+}
+
 func TestCollectEndsAStalledCollectionWithTheRun(t *testing.T) {
 	path, _, _ := useHanging(t, 2)
 	began := time.Now()

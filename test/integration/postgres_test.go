@@ -32,7 +32,7 @@ import (
 const passwordEnv = "TP_TUNER_TEST_PASSWORD"
 
 func TestPostgres(t *testing.T) {
-	for _, image := range []string{"postgres:13", "postgres:14", "postgres:17", "postgres:18"} {
+	for _, image := range []string{"postgres:13", "postgres:14", "postgres:15", "postgres:16", "postgres:17", "postgres:18"} {
 		t.Run(image, func(t *testing.T) { testRecommend(t, image) })
 	}
 }
@@ -82,6 +82,8 @@ func testRecommend(t *testing.T, image string) {
 	// Runs after recommend because it resets statistics.
 	checkCollectors(ctx, t, image, server, password)
 	checkDatabaseWindow(ctx, t, server, password)
+	// Runs last because it crashes the server.
+	checkCrashRecovery(ctx, t, image, container, server, password)
 	// At least one recommendation must rest on what the server measured, not
 	// only on the host flags. cache_hit_ratio comes from pg_stat_database.
 	for _, r := range report.Recommendations {
@@ -142,7 +144,17 @@ func checkCollectors(ctx context.Context, t *testing.T, image string, server *pg
 			t.Errorf("no window for %s: %v", view, snap.Windows)
 		}
 	}
-	// Since 15 a database that was never reset has no stats_reset.
+	// Since 15 a database that was never reset has no stats_reset. On a new
+	// cluster it is as old as the views that initdb stamped together, until one
+	// of them is reset by hand.
+	if major >= 15 {
+		if w := snap.Windows["pg_stat_database"]; w <= 0 || w > 5*time.Minute {
+			t.Errorf("database window of a new cluster = %v", w)
+		}
+		adminExec(ctx, t, server, `SELECT pg_stat_reset_shared('wal')`)
+		time.Sleep(2 * time.Second)
+		snap = collect()
+	}
 	if known := snap.Windows["pg_stat_database"] > 0; known != (major < 15) {
 		t.Errorf("database window = %v before any reset", snap.Windows["pg_stat_database"])
 	}
@@ -203,21 +215,29 @@ func checkDatabaseWindow(ctx context.Context, t *testing.T, server *pgx.ConnConf
 	for _, c := range []struct {
 		name, current, other string
 		want                 time.Duration // zero means unknown
+		// more holds further rows: datid, name, stats_reset and activity.
+		more string
 	}{
-		{"old and never reset", "now() - interval '48 hours'", "NULL", 0},
-		{"never reset and old", "NULL", "now() - interval '48 hours'", 0},
-		{"never reset and young", "NULL", "now() - interval '1 hour'", time.Hour},
-		{"all old", "now() - interval '72 hours'", "now() - interval '48 hours'", 2 * day},
-		{"all never reset", "NULL", "NULL", 0},
+		{"old and never reset", "now() - interval '48 hours'", "NULL", 0, ""},
+		{"never reset and old", "NULL", "now() - interval '48 hours'", 0, ""},
+		{"never reset and young", "NULL", "now() - interval '1 hour'", time.Hour, ""},
+		{"all old", "now() - interval '72 hours'", "now() - interval '48 hours'", 2 * day, ""},
+		{"all never reset", "NULL", "NULL", 0, ""},
+		{"shared catalogs reset", "now() - interval '72 hours'", "now() - interval '48 hours'", 2 * day,
+			", (0, NULL, now() - interval '1 hour', 1)"},
+		{"shared catalogs never reset", "now() - interval '72 hours'", "now() - interval '48 hours'", 2 * day,
+			", (0, NULL, NULL, 1)"},
+		{"idle database never reset", "now() - interval '72 hours'", "now() - interval '48 hours'", 2 * day,
+			", (3, 'idle', NULL, 0)"},
 	} {
 		exec(`CREATE OR REPLACE VIEW shadow.pg_stat_database AS
 SELECT datid::oid, datname::name, stats_reset::timestamptz,
-       1::bigint AS blks_hit, 1::bigint AS blks_read, 0::bigint AS temp_files,
-       0::bigint AS temp_bytes, 1::bigint AS xact_commit, 0::bigint AS xact_rollback,
+       activity::bigint AS blks_hit, activity::bigint AS blks_read, 0::bigint AS temp_files,
+       0::bigint AS temp_bytes, activity::bigint AS xact_commit, 0::bigint AS xact_rollback,
        0::bigint AS tup_returned, 0::bigint AS tup_fetched, 0::bigint AS tup_inserted,
        0::bigint AS tup_updated, 0::bigint AS tup_deleted, 0::bigint AS deadlocks
-FROM (VALUES (1, current_database(), (` + c.current + `)::timestamptz),
-             (2, 'other', (` + c.other + `)::timestamptz)) AS v(datid, datname, stats_reset)`)
+FROM (VALUES (1, current_database(), (` + c.current + `)::timestamptz, 1),
+             (2, 'other', (` + c.other + `)::timestamptz, 1)` + c.more + `) AS v(datid, datname, stats_reset, activity)`)
 		a, err := engine.Open(ctx, "postgres", engine.Params{
 			Host: server.Host, Port: int(server.Port),
 			User: "tuner", Database: "app", SSLMode: "disable", Password: password,
@@ -314,6 +334,134 @@ func checkNoInherit(ctx context.Context, t *testing.T, image string, server *pgx
 		if got := slices.Contains(missing, name); got == readable {
 			t.Errorf("%s reported missing = %v, server lets the role read = %v", name, got, readable)
 		}
+	}
+	if readable {
+		return
+	}
+
+	// The advised statement must work as written. Since 16 the role attribute
+	// no longer changes an existing grant.
+	_, fix, found := strings.Cut(info.MissingPrivileges[0].Detail, "does not inherit this role; run ")
+	if !found {
+		t.Fatalf("detail = %q", info.MissingPrivileges[0].Detail)
+	}
+	if image != "postgres:15" {
+		adminExec(ctx, t, server, "ALTER ROLE noinherit INHERIT")
+		if err := conn.QueryRow(ctx, "SHOW shared_preload_libraries").Scan(&libraries); err == nil {
+			t.Error("ALTER ROLE INHERIT was enough")
+		}
+	}
+	adminExec(ctx, t, server, strings.Replace(fix, "<tuning role>", "noinherit", 1))
+	if err := conn.QueryRow(ctx, "SHOW shared_preload_libraries").Scan(&libraries); err != nil {
+		t.Errorf("after %q: %v", fix, err)
+	}
+	if info, err = a.Inspect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range info.MissingPrivileges {
+		if strings.HasPrefix(p.Name, "pg_read_all_") {
+			t.Errorf("after %q: still missing %s", fix, p.Name)
+		}
+	}
+}
+
+// adminExec runs one statement as the superuser.
+func adminExec(ctx context.Context, t *testing.T, server *pgx.ConnConfig, sql string) {
+	t.Helper()
+	conn, err := pgx.ConnectConfig(ctx, server.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, sql); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+// checkCrashRecovery kills a server process. Since PostgreSQL 15 recovery
+// discards the statistics without a trace in pg_stat_database or in the start
+// time, so the collector must see it in the cluster-wide views.
+func checkCrashRecovery(ctx context.Context, t *testing.T, image string, container *postgres.PostgresContainer, server *pgx.ConnConfig, password string) {
+	t.Helper()
+	if image == "postgres:13" || image == "postgres:14" {
+		return
+	}
+	// Not "app", which has a stand-in for pg_stat_database by now.
+	cfg := server.Copy()
+	cfg.Database = "postgres"
+	// read returns the start time, the backend of this connection and how many
+	// databases have a stats_reset.
+	read := func() (started time.Time, pid, stamped int, err error) {
+		conn, err := pgx.ConnectConfig(ctx, cfg.Copy())
+		if err != nil {
+			return started, 0, 0, err
+		}
+		defer func() { _ = conn.Close(ctx) }()
+		err = conn.QueryRow(ctx, `SELECT pg_postmaster_start_time(), pg_backend_pid(),
+			(SELECT count(stats_reset) FROM pg_stat_database)`).Scan(&started, &pid, &stamped)
+		return started, pid, stamped, err
+	}
+	before, _, _, err := read()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	victim, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if err := victim.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, err := container.Exec(ctx, []string{"bash", "-c", "kill -9 " + strconv.Itoa(pid)}); err != nil || code != 0 {
+		t.Fatalf("kill backend: exit %d, %v", code, err)
+	}
+	// The postmaster then ends every other session, including this one.
+	_ = victim.Close(ctx)
+	time.Sleep(2 * time.Second)
+
+	var after time.Time
+	var stamped int
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(500 * time.Millisecond) {
+		if after, _, stamped, err = read(); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not come back: %v", err)
+		}
+	}
+	if !after.Equal(before) || stamped != 0 {
+		t.Errorf("start time %v then %v, %d databases with stats_reset", before, after, stamped)
+	}
+
+	a, err := engine.Open(ctx, "postgres", engine.Params{
+		Host: server.Host, Port: int(server.Port),
+		User: "tuner", Database: "postgres", SSLMode: "disable", Password: password,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := a.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
+	}
+	snap, err := a.Collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	young := func(w time.Duration) bool { return w > 0 && w < time.Minute+30*time.Second }
+	if w := snap.Windows["pg_stat_database"]; !young(w) || !young(snap.Window) {
+		t.Errorf("windows after crash recovery = %v and %v", w, snap.Window)
+	}
+
+	// One view reset by hand no longer shares the moment.
+	adminExec(ctx, t, cfg, `SELECT pg_stat_reset_shared('wal')`)
+	time.Sleep(2 * time.Second)
+	if snap, err = a.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w := snap.Windows["pg_stat_database"]; w != 0 || snap.Window != 0 {
+		t.Errorf("windows after resetting one view = %v and %v", w, snap.Window)
 	}
 }
 

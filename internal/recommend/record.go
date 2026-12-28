@@ -47,11 +47,13 @@ type ApplyMethod string
 const (
 	ApplyAlterSystem ApplyMethod = "alter-system"
 	ApplyAdviceOnly  ApplyMethod = "advice-only"
+	ApplySetPersist  ApplyMethod = "set-persist"
+	ApplyMyCnf       ApplyMethod = "my-cnf"
 )
 
 // UnmarshalText rejects unknown apply methods.
 func (a *ApplyMethod) UnmarshalText(b []byte) error {
-	return unmarshalEnum(a, b, "apply method", ApplyAlterSystem, ApplyAdviceOnly)
+	return unmarshalEnum(a, b, "apply method", ApplyAlterSystem, ApplyAdviceOnly, ApplySetPersist, ApplyMyCnf)
 }
 
 func unmarshalEnum[T ~string](dst *T, b []byte, kind string, valid ...T) error {

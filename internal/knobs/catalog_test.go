@@ -41,6 +41,25 @@ func TestPostgresMarkers(t *testing.T) {
 	}
 }
 
+func TestMySQLMarkers(t *testing.T) {
+	c, err := Load("mysql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"8.0.36", "8.4.3"} {
+		for _, name := range []string{"innodb_flush_log_at_trx_commit", "sync_binlog", "innodb_doublewrite"} {
+			if k, ok := c.Get(name, version); !ok || !k.Durability {
+				t.Errorf("%s on %s should be a durability knob", name, version)
+			}
+		}
+		for _, name := range []string{"innodb_buffer_pool_size", "max_connections", "tmp_table_size", "max_heap_table_size"} {
+			if k, ok := c.Get(name, version); !ok || !k.Memory {
+				t.Errorf("%s on %s should be a memory knob", name, version)
+			}
+		}
+	}
+}
+
 func TestLoadUnknownEngine(t *testing.T) {
 	_, err := Load("oracle")
 	if err == nil || !strings.Contains(err.Error(), `unknown engine "oracle"`) {

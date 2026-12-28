@@ -38,6 +38,18 @@ func TestReportJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestApplyMethods(t *testing.T) {
+	for _, want := range []ApplyMethod{ApplyAlterSystem, ApplyAdviceOnly, ApplySetPersist, ApplyMyCnf} {
+		var got ApplyMethod
+		if err := got.UnmarshalText([]byte(want)); err != nil || got != want {
+			t.Errorf("UnmarshalText(%q) = %q, %v", want, got, err)
+		}
+	}
+	if ApplySetPersist != "set-persist" || ApplyMyCnf != "my-cnf" {
+		t.Errorf("apply methods = %q, %q", ApplySetPersist, ApplyMyCnf)
+	}
+}
+
 func TestEnumRejectsUnknown(t *testing.T) {
 	for _, body := range []string{`{"confidence":"sure"}`, `{"risk":"none"}`, `{"apply_method":"magic"}`} {
 		var r Recommendation

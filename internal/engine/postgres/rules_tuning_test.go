@@ -153,3 +153,20 @@ func TestEvidenceWindowPerSource(t *testing.T) {
 		}
 	}
 }
+
+// Statistics survive a clean restart, so a view without stats_reset has no
+// known start.
+func TestEvidenceWindowUnknownStart(t *testing.T) {
+	in := fixture(t)
+	in.Snapshot.Windows = map[string]time.Duration{"pg_stat_database": 0}
+	i := 0
+	for _, e := range run(t, in)["work_mem"].Evidence {
+		i++
+		if e.Window != "since an unknown start" {
+			t.Errorf("evidence = %+v", e)
+		}
+	}
+	if i == 0 {
+		t.Fatal("no work_mem evidence")
+	}
+}

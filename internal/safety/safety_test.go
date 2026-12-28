@@ -210,3 +210,18 @@ func TestSourceWindow(t *testing.T) {
 		t.Errorf("warnings = %q, want %q", warnings, want)
 	}
 }
+
+func TestSourceWindowUnknownStart(t *testing.T) {
+	c := Context{Uptime: 72 * time.Hour, SourceWindows: map[string]time.Duration{"pg_stat_database": 0}}
+	out, warnings := guardWindow([]recommend.Recommendation{
+		resting("work_mem", "pg_stat_database"),
+		resting("effective_cache_size"),
+	}, c)
+	if out[0].Confidence != recommend.ConfidenceLow || out[1].Confidence != recommend.ConfidenceHigh {
+		t.Errorf("confidence = %s, %s", out[0].Confidence, out[1].Confidence)
+	}
+	want := []string{"start of pg_stat_database statistics is unknown: confidence lowered to low"}
+	if !slices.Equal(warnings, want) {
+		t.Errorf("warnings = %q, want %q", warnings, want)
+	}
+}

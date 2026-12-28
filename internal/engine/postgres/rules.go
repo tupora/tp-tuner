@@ -109,7 +109,11 @@ func differs(current, want float64) bool {
 
 // statsWindow describes the period the cumulative counters of source cover.
 func statsWindow(in rules.Input, source string) string {
-	if age := in.Snapshot.Windows[source]; age > 0 {
+	if age, ok := in.Snapshot.Windows[source]; ok {
+		// Statistics survive a clean restart, so server start says nothing.
+		if age <= 0 {
+			return "since an unknown start"
+		}
 		return "since statistics reset " + age.Round(time.Second).String() + " ago"
 	}
 	if w := in.Snapshot.Window; w > 0 && w < in.Snapshot.Uptime {

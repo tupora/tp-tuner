@@ -16,7 +16,8 @@ const MinWindow = 24 * time.Hour
 
 // guardWindow lowers confidence when the statistics are young. An unknown
 // uptime counts as young. When the server is old enough, each recommendation
-// is still judged by the counter sources it rests on.
+// is still judged by the counter sources it rests on. A source with an unknown
+// start counts as young.
 func guardWindow(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
 	observed := c.Uptime
 	if c.Window > 0 && c.Window < observed {
@@ -39,12 +40,15 @@ func guardSourceWindows(recs []recommend.Recommendation, c Context) ([]recommend
 	var warnings []string
 	for i := range recs {
 		for _, e := range recs[i].Evidence {
-			age := c.SourceWindows[e.Source]
-			if age <= 0 || age >= MinWindow {
+			age, ok := c.SourceWindows[e.Source]
+			if !ok || age >= MinWindow {
 				continue
 			}
 			recs[i].Confidence = recommend.ConfidenceLow
 			w := fmt.Sprintf("observation window of %s is %s, under 24h: confidence lowered to low", e.Source, age.Round(time.Second))
+			if age <= 0 {
+				w = fmt.Sprintf("start of %s statistics is unknown: confidence lowered to low", e.Source)
+			}
 			if !slices.Contains(warnings, w) {
 				warnings = append(warnings, w)
 			}

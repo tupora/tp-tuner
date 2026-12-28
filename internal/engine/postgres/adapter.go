@@ -6,6 +6,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -100,14 +101,34 @@ func remotePlaintext(cfg *pgx.ConnConfig) bool {
 	})
 }
 
-// connectError explains how to opt out when the server does not offer TLS.
+// connectError leads with what ended the connection attempts, and explains how
+// to opt out when that is a server without TLS.
 func connectError(err error) error {
+	cause := finalCause(err)
 	// pgx has no sentinel error for this case.
-	if strings.Contains(err.Error(), "server refused TLS connection") {
+	if strings.Contains(cause.Error(), "server refused TLS connection") {
 		return fmt.Errorf("connect to postgres: the server does not offer TLS; enable TLS on the server, "+
 			"or set sslmode: disable on the target to connect without encryption: %w", err)
 	}
+	if cause != err {
+		return fmt.Errorf("connect to postgres: %w\nall attempts: %w", cause, err)
+	}
 	return fmt.Errorf("connect to postgres: %w", err)
+}
+
+// finalCause returns the error of the last of several connection attempts, or
+// err itself. pgx joins the errors of all attempts in order, for example the
+// refused TLS attempt of sslmode=prefer before the plain one.
+func finalCause(err error) error {
+	var connectErr *pgconn.ConnectError
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &connectErr) || !errors.As(connectErr.Unwrap(), &joined) {
+		return err
+	}
+	if attempts := joined.Unwrap(); len(attempts) > 1 {
+		return attempts[len(attempts)-1]
+	}
+	return err
 }
 
 // connString builds a keyword/value connection string without the password.

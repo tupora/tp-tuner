@@ -5,6 +5,7 @@ package postgres
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -378,5 +380,72 @@ func TestCollectSourceWindows(t *testing.T) {
 	// The database counters are summed over all databases.
 	if strings.Contains(databaseSQL, "current_database") {
 		t.Error("the database window must cover every database that is summed")
+	}
+}
+
+// rejectingServer listens without TLS and fails every startup with the given
+// SQLSTATE, as a local server does for a wrong password or database.
+func rejectingServer(t *testing.T, code, message string) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	serve := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		head := make([]byte, 8)
+		if _, err := io.ReadFull(conn, head); err != nil {
+			return
+		}
+		if binary.BigEndian.Uint32(head[4:]) == 80877103 { // SSLRequest
+			_, _ = conn.Write([]byte("N"))
+			return
+		}
+		rest := int64(binary.BigEndian.Uint32(head)) - int64(len(head))
+		if _, err := io.CopyN(io.Discard, conn, rest); err != nil {
+			return
+		}
+		body := "SFATAL\x00C" + code + "\x00M" + message + "\x00\x00"
+		reply := binary.BigEndian.AppendUint32([]byte("E"), uint32(len(body)+4))
+		_, _ = conn.Write(append(reply, body...))
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn)
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// The TLS attempt of sslmode=prefer also fails on such a server, but it is not
+// why the connection failed.
+func TestOpenLeadsWithTheRealCause(t *testing.T) {
+	for code, message := range map[string]string{
+		"28P01": `password authentication failed for user "u"`,
+		"3D000": `database "nope" does not exist`,
+	} {
+		isolatePGEnv(t)
+		_, err := Open(context.Background(), engine.Params{
+			Host: "127.0.0.1", Port: rejectingServer(t, code, message), User: "u",
+		})
+		if err == nil {
+			t.Fatal("want error")
+		}
+		headline, _, _ := strings.Cut(err.Error(), "\n")
+		if !strings.Contains(headline, message) || strings.Contains(headline, "TLS") {
+			t.Errorf("headline = %q, want %q", headline, message)
+		}
+		if strings.Contains(err.Error(), "does not offer TLS") {
+			t.Errorf("err = %v, want no TLS hint", err)
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != code {
+			t.Errorf("PgError = %v", pgErr)
+		}
 	}
 }

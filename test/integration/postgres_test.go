@@ -72,6 +72,8 @@ func testRecommend(t *testing.T, image string) {
 	if major := strings.TrimPrefix(image, "postgres:"); !strings.HasPrefix(report.Version, major+".") {
 		t.Errorf("reported version %q, want major %s", report.Version, major)
 	}
+	checkLocalErrors(ctx, t, server, password)
+
 	// Statistics survive a clean restart, so their age is never the uptime.
 	if strings.Contains(out, "since server start") {
 		t.Errorf("evidence claims server start: %s", out)
@@ -159,6 +161,27 @@ func checkCollectors(ctx context.Context, t *testing.T, image string, server *pg
 	time.Sleep(2 * time.Second)
 	if w := collect().Windows["pg_stat_database"]; w <= 0 || w > time.Minute {
 		t.Errorf("database window = %v after resetting another database", w)
+	}
+}
+
+// checkLocalErrors leaves sslmode unset against this local server without TLS:
+// the error must name the real cause, not TLS.
+func checkLocalErrors(ctx context.Context, t *testing.T, server *pgx.ConnConfig, password string) {
+	t.Helper()
+	for want, p := range map[string]engine.Params{
+		"password authentication failed": {Database: "app", Password: "wrong"},
+		"does not exist":                 {Database: "nope", Password: password},
+	} {
+		p.Host, p.Port, p.User = server.Host, int(server.Port), "tuner"
+		_, err := engine.Open(ctx, "postgres", p)
+		if err == nil {
+			t.Errorf("%s: connected", want)
+			continue
+		}
+		headline, _, _ := strings.Cut(err.Error(), "\n")
+		if !strings.Contains(headline, want) || strings.Contains(headline, "TLS") {
+			t.Errorf("headline = %q, want %q", headline, want)
+		}
 	}
 }
 

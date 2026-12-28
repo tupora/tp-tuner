@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -242,6 +243,22 @@ func TestRecommendSnapshotsOfAnotherServer(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output misses %q:\n%s", want, out)
 		}
+	}
+
+	out, err = run(t, "snapshots", "prod", "--format", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list snapshotList
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatal(err)
+	}
+	got := map[engine.Identity]int{}
+	for _, s := range list.Snapshots {
+		got[engine.Identity{ID: s.ServerID, Endpoint: s.Endpoint, Role: s.Role, Instance: s.Instance}]++
+	}
+	if !maps.Equal(got, map[engine.Identity]int{connected: 2, clone: 2}) {
+		t.Errorf("snapshot identities = %v", got)
 	}
 
 	fill(map[engine.Identity][]int{connected: {1}, clone: {30, 2}})

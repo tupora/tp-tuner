@@ -85,6 +85,7 @@ func TestCollectByVersion(t *testing.T) {
 		15: {"pg_stat_database", "pg_stat_statements", "pg_stat_bgwriter", "pg_stat_wal"},
 		16: {"pg_stat_database", "pg_stat_statements", "pg_stat_bgwriter", "pg_stat_wal", "pg_stat_io"},
 		17: {"pg_stat_database", "pg_stat_statements", "pg_stat_checkpointer", "pg_stat_wal", "pg_stat_io"},
+		18: {"pg_stat_database", "pg_stat_statements", "pg_stat_checkpointer", "pg_stat_wal", "pg_stat_io"},
 	}
 	for major, collectors := range want {
 		t.Run(fmt.Sprintf("pg%d", major), func(t *testing.T) {

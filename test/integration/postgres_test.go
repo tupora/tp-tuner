@@ -11,7 +11,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"io"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,13 +25,14 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/cli"
 	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
 const passwordEnv = "TP_TUNER_TEST_PASSWORD"
 
 func TestPostgres(t *testing.T) {
-	for _, image := range []string{"postgres:14", "postgres:17"} {
+	for _, image := range []string{"postgres:13", "postgres:14", "postgres:17", "postgres:18"} {
 		t.Run(image, func(t *testing.T) { testRecommend(t, image) })
 	}
 }
@@ -68,6 +72,12 @@ func testRecommend(t *testing.T, image string) {
 	if major := strings.TrimPrefix(image, "postgres:"); !strings.HasPrefix(report.Version, major+".") {
 		t.Errorf("reported version %q, want major %s", report.Version, major)
 	}
+	// Statistics survive a clean restart, so their age is never the uptime.
+	if strings.Contains(out, "since server start") {
+		t.Errorf("evidence claims server start: %s", out)
+	}
+	// Runs after recommend because it resets statistics.
+	checkCollectors(ctx, t, image, server, password)
 	// At least one recommendation must rest on what the server measured, not
 	// only on the host flags. cache_hit_ratio comes from pg_stat_database.
 	for _, r := range report.Recommendations {
@@ -79,6 +89,77 @@ func testRecommend(t *testing.T, image string) {
 		}
 	}
 	t.Fatalf("no recommendation with server statistic evidence: %s", out)
+}
+
+// checkCollectors runs every collector query against the server. A failing
+// query is only a warning to the user, so a wrong column name is caught here.
+func checkCollectors(ctx context.Context, t *testing.T, image string, server *pgx.ConnConfig, password string) {
+	t.Helper()
+	major, err := strconv.Atoi(strings.TrimPrefix(image, "postgres:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"pg_stat_database", "pg_stat_statements"}
+	if major < 17 {
+		want = append(want, "pg_stat_bgwriter")
+	} else {
+		want = append(want, "pg_stat_checkpointer")
+	}
+	if major >= 14 {
+		want = append(want, "pg_stat_wal")
+	}
+	if major >= 16 {
+		want = append(want, "pg_stat_io")
+	}
+
+	a, err := engine.Open(ctx, "postgres", engine.Params{
+		Host: server.Host, Port: int(server.Port),
+		User: "tuner", Database: "app", SSLMode: "disable", Password: password,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := a.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
+	}
+	collect := func() engine.Snapshot {
+		snap, err := a.Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	snap := collect()
+	if len(snap.Warnings) != 0 || !slices.Equal(snap.Collectors, want) {
+		t.Fatalf("collectors = %v, want %v, warnings %v", snap.Collectors, want, snap.Warnings)
+	}
+	for _, view := range want {
+		if _, ok := snap.Windows[view]; !ok && view != "pg_stat_statements" {
+			t.Errorf("no window for %s: %v", view, snap.Windows)
+		}
+	}
+	// Since 15 a database that was never reset has no stats_reset.
+	if known := snap.Windows["pg_stat_database"] > 0; known != (major < 15) {
+		t.Errorf("database window = %v before any reset", snap.Windows["pg_stat_database"])
+	}
+
+	// The counters are summed over all databases, so a reset of another
+	// database shortens the window.
+	other := server.Copy()
+	other.Database = "postgres"
+	conn, err := pgx.ConnectConfig(ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, `SELECT pg_stat_reset()`); err != nil {
+		t.Fatal(err)
+	}
+	// Statistics views may be served from a cache for up to a second.
+	time.Sleep(2 * time.Second)
+	if w := collect().Windows["pg_stat_database"]; w <= 0 || w > time.Minute {
+		t.Errorf("database window = %v after resetting another database", w)
+	}
 }
 
 // runRecommend writes a config holding one target and runs

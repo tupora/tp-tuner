@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package prometheus
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/history"
+)
+
+const (
+	minStep   = time.Minute
+	maxPoints = 500 // per series, unless a step is configured
+)
+
+// Source reads the history of one server from Prometheus.
+type Source struct {
+	client   *Client
+	mapping  Mapping
+	selector string
+	step     time.Duration // zero picks one from the window
+	warnings []string
+}
+
+var _ history.Source = (*Source)(nil)
+
+// NewSource returns the history source of a server of the named engine.
+func NewSource(cfg config.Prometheus, engineName string) (*Source, error) {
+	mapping, err := For(engineName)
+	if err != nil {
+		return nil, err
+	}
+	client, err := NewClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Source{client: client, mapping: mapping, selector: cfg.Selector, step: cfg.Step}, nil
+}
+
+// Warnings describes what the last call to Series could not read.
+func (s *Source) Warnings() []string { return s.warnings }
+
+// Series runs every query of the mapping over the same grid of timestamps.
+func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series, error) {
+	s.warnings = nil
+	step := s.step
+	if step == 0 {
+		// Whole seconds, rounded up.
+		step = max(minStep, (to.Sub(from)/maxPoints + time.Second - 1).Truncate(time.Second))
+	}
+	end := to.Truncate(step)
+	start := from.Truncate(step)
+	if start.Before(from) {
+		start = start.Add(step)
+	}
+	if start.After(end) {
+		start = end
+	}
+
+	out := history.Series{Kinds: map[string]engine.MetricKind{}}
+	samples := map[int64]history.Sample{}
+	var missing []string
+	for _, q := range s.mapping.Queries() {
+		points, err := s.query(ctx, q, start, end, step)
+		if err != nil {
+			return history.Series{}, err
+		}
+		if len(points) == 0 {
+			if q.Required {
+				return history.Series{}, fmt.Errorf("no Prometheus series for required metric %s (exporter metric %s) "+
+					"with selector {%s} between %s and %s: check the selector and window",
+					q.Metric, strings.Join(q.Series, " or "), s.selector,
+					from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+			}
+			missing = append(missing, q.Metric)
+			continue
+		}
+		out.Kinds[q.Metric] = q.Kind
+		for _, p := range points {
+			key := p.At.UnixMilli()
+			sample, ok := samples[key]
+			if !ok {
+				sample = history.Sample{At: p.At, Metrics: map[string]float64{}}
+				samples[key] = sample
+			}
+			sample.Metrics[q.Metric] = p.Value
+		}
+	}
+	if len(missing) > 0 {
+		s.warnings = append(s.warnings, "no Prometheus series for optional metrics: "+strings.Join(missing, ", "))
+	}
+
+	uptime := s.mapping.Uptime()
+	started, err := s.query(ctx, uptime, start, end, step)
+	if err != nil {
+		return history.Series{}, err
+	}
+	if len(started) == 0 {
+		s.warnings = append(s.warnings, fmt.Sprintf("no Prometheus series for %s, so server restarts cannot be "+
+			"detected (postgres_exporter needs --collector.postmaster)", strings.Join(uptime.Series, " or ")))
+	}
+	for _, p := range started {
+		if sample, ok := samples[p.At.UnixMilli()]; ok {
+			since := time.Duration((float64(p.At.UnixMilli())/1000 - p.Value) * float64(time.Second))
+			sample.Uptime = max(since, 0)
+			samples[p.At.UnixMilli()] = sample
+		}
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(samples)) {
+		out.Samples = append(out.Samples, samples[key])
+	}
+	return out, nil
+}
+
+// query returns the points of the first exporter metric that has data.
+func (s *Source) query(ctx context.Context, q Query, start, end time.Time, step time.Duration) ([]Point, error) {
+	for _, name := range q.Series {
+		// Grouping by instance reveals a selector that matches several servers,
+		// whose values must not be added up.
+		expr := fmt.Sprintf("%s by (instance) (%s{%s})", q.Aggregate, name, s.selector)
+		series, err := s.client.QueryRange(ctx, expr, start, end, step)
+		if err != nil {
+			return nil, fmt.Errorf("query %s: %w", name, err)
+		}
+		if len(series) > 1 {
+			var instances []string
+			for _, one := range series {
+				instances = append(instances, one.Labels["instance"])
+			}
+			slices.Sort(instances)
+			return nil, fmt.Errorf("selector {%s} matches %d instances (%s): narrow it to one server",
+				s.selector, len(series), strings.Join(instances, ", "))
+		}
+		if len(series) == 1 {
+			return series[0].Points, nil
+		}
+	}
+	return nil, nil
+}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,16 +21,24 @@ import (
 	"github.com/tupora/tp-tuner/internal/store"
 )
 
-// ticking is a fake adapter that stamps each snapshot with the current time
-// and fails the collections numbered in fail.
+// ticking is a fake adapter that stamps each snapshot with the current time,
+// fails the collections numbered in fail and blocks those numbered in hang.
 type ticking struct {
 	*fake.Adapter
 	fail  map[int64]bool
+	hang  map[int64]bool
+	hung  chan<- struct{} // receives when a collection starts to block
 	calls *atomic.Int64
 }
 
 func (a ticking) Collect(ctx context.Context) (engine.Snapshot, error) {
-	if a.fail[a.calls.Add(1)] {
+	n := a.calls.Add(1)
+	if a.hang[n] {
+		a.hung <- struct{}{}
+		<-ctx.Done()
+		return engine.Snapshot{}, ctx.Err()
+	}
+	if a.fail[n] {
 		return engine.Snapshot{}, errors.New("connection lost")
 	}
 	snap, err := a.Adapter.Collect(ctx)
@@ -206,6 +215,106 @@ func TestCollectFailures(t *testing.T) {
 	}
 }
 
+// useHanging is useCollector with an adapter whose collections numbered in
+// hang block until their context is done. Each of them is announced on the
+// returned channel.
+func useHanging(t *testing.T, hang ...int64) (string, *atomic.Int64, <-chan struct{}) {
+	t.Helper()
+	path, opened := useCollector(t)
+	blocked := map[int64]bool{}
+	for _, n := range hang {
+		blocked[n] = true
+	}
+	hung := make(chan struct{}, len(hang))
+	open := openAdapter
+	openAdapter = func(ctx context.Context, name string, p engine.Params) (engine.Adapter, error) {
+		a, err := open(ctx, name, p)
+		if err != nil {
+			return nil, err
+		}
+		wrapped := a.(ticking)
+		wrapped.hang, wrapped.hung = blocked, hung
+		return wrapped, nil
+	}
+	return path, opened, hung
+}
+
+func TestCollectTimesOutOnTheFirstSnapshot(t *testing.T) {
+	args := []string{"collect", "prod", "--duration", "1h", "--timeout", "20ms"}
+	for name, setup := range map[string]func(*testing.T) string{
+		"collect": func(t *testing.T) string {
+			path, _, _ := useHanging(t, 1)
+			return path
+		},
+		"connect": func(t *testing.T) string {
+			path, _ := useCollector(t)
+			openAdapter = func(ctx context.Context, _ string, p engine.Params) (engine.Adapter, error) {
+				<-ctx.Done()
+				return nil, fmt.Errorf("dial %s: %w", p.Host, ctx.Err())
+			}
+			return path
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := setup(t)
+			_, err := run(t, args...)
+			if err == nil || err.Error() != "collection timed out after 20ms" {
+				t.Fatalf("err = %v", err)
+			}
+			if n := len(listStored(t, path)); n != 0 {
+				t.Errorf("stored %d", n)
+			}
+		})
+	}
+}
+
+func TestCollectReconnectsAfterATimeout(t *testing.T) {
+	// The interval is longer than the timeout, so no tick is pending when the
+	// hung collection ends: two snapshots in one millisecond cannot be stored.
+	path, opened, _ := useHanging(t, 2)
+	out, err := run(t, "collect", "prod", "--interval", "30ms", "--duration", "500ms", "--timeout", "10ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "warning: collection failed: collection timed out after 10ms") {
+		t.Errorf("output = %q", out)
+	}
+	if opened.Load() != 2 || len(listStored(t, path)) < 2 {
+		t.Errorf("opened %d, stored %d", opened.Load(), len(listStored(t, path)))
+	}
+}
+
+func TestCollectStopsWhenCanceledDuringAHungCollection(t *testing.T) {
+	_, _, hung := useHanging(t, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	cmd := NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"collect", "prod"})
+	result := make(chan error, 1)
+	go func() { result <- cmd.ExecuteContext(ctx) }()
+
+	select {
+	case <-hung:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the collection did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("err = %v: %s", err, out.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("collect did not stop")
+	}
+	if got := out.String(); strings.Contains(got, "timed out") || !strings.Contains(got, "stored 0 snapshot(s)") {
+		t.Errorf("output = %q", got)
+	}
+}
+
 func TestCollectRetention(t *testing.T) {
 	for retention, want := range map[string]bool{"30d": false, "0": true} {
 		t.Run(retention, func(t *testing.T) {
@@ -241,6 +350,8 @@ func TestCollectAndSnapshotsFlagErrors(t *testing.T) {
 		"--window: invalid duration":        {"snapshots", "prod", "--window", "1y"},
 		"unknown format":                    {"snapshots", "prod", "--format", "md"},
 		"not defined":                       {"snapshots", "staging"},
+		"--timeout must be greater than 0":  {"collect", "prod", "--timeout", "0"},
+		"--timeout: invalid duration":       {"collect", "prod", "--timeout", "-1s"},
 	} {
 		if _, err := run(t, args...); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v: err = %v, want %q", args, err, want)

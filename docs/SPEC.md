@@ -15,7 +15,7 @@
 | Command | Purpose |
 |---|---|
 | `tp-tuner inspect <target>` | Check connectivity, version, topology, managed-service detection and privileges |
-| `tp-tuner collect <target> [--interval 60s --duration 24h --retention 30d]` | Save metric snapshots to the local store |
+| `tp-tuner collect <target> [--interval 60s --duration 24h --retention 30d --timeout 30s]` | Save metric snapshots to the local store |
 | `tp-tuner snapshots <target> [--window 7d --format table|json]` | List the stored snapshots |
 | `tp-tuner recommend <target>` | Analyze and print recommendations |
 | `tp-tuner diff <target>` | Show current against recommended values |

@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,7 +22,7 @@ import (
 func init() { Register(newCollectCmd) }
 
 func newCollectCmd() *cobra.Command {
-	var interval, duration, retention string
+	var interval, duration, retention, timeout string
 	cmd := &cobra.Command{
 		Use:   "collect <target>",
 		Short: "Save metric snapshots of a target to the local store",
@@ -36,6 +37,9 @@ func newCollectCmd() *cobra.Command {
 				return err
 			}
 			if c.retention, err = durationFlag("retention", retention, true); err != nil {
+				return err
+			}
+			if c.timeout, err = durationFlag("timeout", timeout, false); err != nil {
 				return err
 			}
 			if c.target, err = loadTarget(c.name); err != nil {
@@ -63,6 +67,7 @@ func newCollectCmd() *cobra.Command {
 	f.StringVar(&interval, "interval", "60s", "time between snapshots")
 	f.StringVar(&duration, "duration", "24h", "how long to collect, for example 24h or 7d")
 	f.StringVar(&retention, "retention", "30d", "delete snapshots of this target older than this; 0 keeps all")
+	f.StringVar(&timeout, "timeout", "30s", "give up on a collection that takes longer than this")
 	return cmd
 }
 
@@ -75,6 +80,7 @@ type collection struct {
 	interval  time.Duration
 	duration  time.Duration
 	retention time.Duration
+	timeout   time.Duration // limit for connecting and reading one snapshot
 
 	adapter engine.Adapter // nil until connected
 	done    func()         // closes adapter
@@ -107,16 +113,33 @@ func (c *collection) run(ctx context.Context) error {
 	}
 }
 
-// snapshot collects and stores one snapshot, then prunes old ones.
-func (c *collection) snapshot(ctx context.Context) error {
+// read connects if needed and reads one snapshot within the timeout.
+func (c *collection) read(ctx context.Context) (engine.Snapshot, error) {
+	limited, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	snap, err := c.connectAndCollect(limited)
+	// An interrupt cancels ctx and is not a timeout. The cause is dropped
+	// because it can name the server.
+	if err != nil && ctx.Err() == nil && errors.Is(limited.Err(), context.DeadlineExceeded) {
+		return engine.Snapshot{}, fmt.Errorf("collection timed out after %s", c.timeout)
+	}
+	return snap, err
+}
+
+func (c *collection) connectAndCollect(ctx context.Context) (engine.Snapshot, error) {
 	if c.adapter == nil {
 		a, done, err := connect(ctx, c.target)
 		if err != nil {
-			return err
+			return engine.Snapshot{}, err
 		}
 		c.adapter, c.done = a, done
 	}
-	snap, err := c.adapter.Collect(ctx)
+	return c.adapter.Collect(ctx)
+}
+
+// snapshot collects and stores one snapshot, then prunes old ones.
+func (c *collection) snapshot(ctx context.Context) error {
+	snap, err := c.read(ctx)
 	if err != nil {
 		return err
 	}

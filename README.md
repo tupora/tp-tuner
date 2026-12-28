@@ -14,7 +14,7 @@ tp-tuner snapshots prod --window 7d
 tp-tuner recommend prod --source snapshots --window 7d
 ```
 
-`collect` stores one snapshot at once and then one per interval until the duration has passed or it is interrupted. It deletes snapshots of the target older than `--retention` (default `30d`, `0` keeps all). `snapshots` lists what is stored and needs no database connection.
+`collect` stores one snapshot at once and then one per interval until the duration has passed or it is interrupted. It deletes snapshots of the target older than `--retention` (default `30d`, `0` keeps all). A collection that takes longer than `--timeout` (default `30s`) is abandoned: the first one ends the command, later ones print a warning and reconnect at the next interval. `snapshots` lists what is stored and needs no database connection.
 
 Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/tp-tuner/snapshots.db`, else `~/.local/share/tp-tuner/snapshots.db`. The file holds metric values and target names, never connection settings or secrets.
 

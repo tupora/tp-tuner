@@ -120,7 +120,7 @@ type Analysis struct {
 	// MinCovered is the shortest coverage among the other counters, or Covered
 	// when there is no counter.
 	MinCovered time.Duration
-	Sampling   time.Duration // the usual (median) interval between samples
+	Sampling   time.Duration // the usual (median) interval, zero with only one
 }
 
 // Analyze computes the deltas of a series.
@@ -150,7 +150,10 @@ func Analyze(s Series) (Analysis, error) {
 	}
 
 	median := medianInterval(s.Samples)
-	a.Sampling = median
+	// A single interval does not say what the usual one is.
+	if n > 2 {
+		a.Sampling = median
+	}
 	for i := 1; i < n; i++ {
 		prev, cur := s.Samples[i-1], s.Samples[i]
 		length := cur.At.Sub(prev.At)

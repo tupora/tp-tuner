@@ -79,6 +79,8 @@ func TestRecommendSnapshotsDayBoundary(t *testing.T) {
 		"23 hours":                   {time.Minute, 23 * time.Hour, 0, "23h0m0s", true},
 		"23 hours, hourly samples":   {time.Hour, 23 * time.Hour, 0, "23h0m0s", true},
 		"two samples 12 hours apart": {12 * time.Hour, 12 * time.Hour, 0, "12h0m0s", true},
+		// One interval does not say what the usual one is.
+		"two samples 23h50m apart": {day - 10*time.Minute, day - 10*time.Minute, 0, "23h50m0s", true},
 		// 60 intervals each: the allowance stops at 15 minutes.
 		"15 minutes short": {1425 * time.Second, day - 15*time.Minute, 0, "23h45m0s", false},
 		"16 minutes short": {1424 * time.Second, day - 16*time.Minute, 0, "23h44m0s", true},

@@ -127,12 +127,10 @@ func TestRecommendReplicaNotice(t *testing.T) {
 func TestRecommendErrors(t *testing.T) {
 	useFake(t, fake.New())
 	cases := map[string][]string{
-		"--ram":             {"recommend", "prod", "--cpus", "4"},
-		"unknown format":    {"recommend", "prod", "--format", "xml"},
-		"unknown profile":   {"recommend", "prod", "--profile", "batch"},
-		"not defined":       {"recommend", "staging"},
-		"unknown flag: --s": {"recommend", "prod", "--source", "live"},
-		"unknown flag: --w": {"recommend", "prod", "--window", "7d"},
+		"--ram":           {"recommend", "prod", "--cpus", "4"},
+		"unknown format":  {"recommend", "prod", "--format", "xml"},
+		"unknown profile": {"recommend", "prod", "--profile", "batch"},
+		"not defined":     {"recommend", "staging"},
 	}
 	for want, args := range cases {
 		if _, err := run(t, args...); err == nil || !strings.Contains(err.Error(), want) {

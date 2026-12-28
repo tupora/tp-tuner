@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -55,6 +56,8 @@ func server(major int) *canned {
 			"xact_commit": 10.0, "stats_age_seconds": 3600.0, "current_age_seconds": 3600.0,
 		}},
 		statementsSchemaSQL: {{"schema": "public"}},
+		processSQL:          {{"in_recovery": false, "started": "2026-01-01T00:00:00.000001Z"}},
+		systemSQL:           {{"system_identifier": "7300000000000000001"}},
 		fmt.Sprintf(statementsSQLFormat, statementsView):   {{"statements": 5.0, "calls": 50.0}},
 		fmt.Sprintf(statementsProbeFormat, statementsView): {{"ok": int32(1)}},
 		topologySQL: {{"in_recovery": false, "replicas": 2.0}},
@@ -133,6 +136,127 @@ func TestCollectFailures(t *testing.T) {
 	q.errs[databaseSQL] = errors.New("boom")
 	if _, err := adapter(q).Collect(context.Background()); err == nil {
 		t.Fatal("want error when pg_stat_database fails")
+	}
+}
+
+func TestServerIdentity(t *testing.T) {
+	ctx := context.Background()
+	identify := func(q *canned) (engine.Identity, engine.Identity) {
+		t.Helper()
+		a := adapter(q)
+		a.endpoint = "db.internal:5432"
+		snap, err := a.Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := a.Inspect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap.Server, info.Server
+	}
+	want := engine.Identity{
+		ID: "7300000000000000001", Endpoint: "db.internal:5432",
+		Role: engine.RolePrimary, Instance: "2026-01-01T00:00:00.000001Z",
+	}
+	if collected, inspected := identify(server(16)); collected != want || inspected != want {
+		t.Errorf("identity = %+v and %+v", collected, inspected)
+	}
+
+	q := server(16)
+	q.results[processSQL] = rows{{"in_recovery": true, "started": want.Instance}}
+	q.errs[systemSQL] = &pgconn.PgError{Code: "42501", Message: "permission denied for function pg_control_system"}
+	want.ID, want.Role = "", engine.RoleReplica
+	if collected, inspected := identify(q); collected != want || inspected != want {
+		t.Errorf("identity without an ID = %+v and %+v", collected, inspected)
+	}
+
+	// Anything but a refusal by the server is a failure.
+	q.errs[systemSQL] = errors.New("connection lost")
+	if _, err := adapter(q).Collect(ctx); err == nil {
+		t.Error("want an error")
+	}
+}
+
+// A connection whose server stopped reading must not keep Close waiting.
+func TestCloseIsBounded(t *testing.T) {
+	old := closeTimeout
+	closeTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { closeTimeout = old })
+	a := &Adapter{close: func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	result := make(chan error, 1)
+	go func() { result <- a.Close() }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Close = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
+	}
+}
+
+func TestEndpoint(t *testing.T) {
+	for want, got := range map[string]string{
+		"db.example.com:5432":      endpoint("DB.Example.com.", 5432),
+		"[::1]:5433":               endpoint("::1", 5433),
+		"/var/run/PostgreSQL:5432": endpoint("/var/run/PostgreSQL", 5432),
+	} {
+		if got != want {
+			t.Errorf("endpoint = %s, want %s", got, want)
+		}
+	}
+}
+
+// fakeServer accepts connections that need no password and returns its port.
+func fakeServer(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				backend := pgproto3.NewBackend(conn, conn)
+				if _, err := backend.ReceiveStartupMessage(); err != nil {
+					return
+				}
+				backend.Send(&pgproto3.AuthenticationOk{})
+				backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				if err := backend.Flush(); err == nil {
+					_, _ = backend.Receive() // wait for the goodbye
+				}
+			}()
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// The endpoint names the host that answered, not the list the target names.
+func TestOpenRecordsTheConnectedEndpoint(t *testing.T) {
+	isolatePGEnv(t)
+	port := fakeServer(t)
+	a, err := Open(context.Background(), engine.Params{
+		// Nothing listens on the first host, a socket directory.
+		Host: t.TempDir() + ",127.0.0.1", Port: port, User: "u", SSLMode: "disable",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := a.(*Adapter)
+	defer func() { _ = opened.Close() }()
+	if want := fmt.Sprintf("127.0.0.1:%d", port); opened.endpoint != want {
+		t.Errorf("endpoint = %q, want %q", opened.endpoint, want)
 	}
 }
 

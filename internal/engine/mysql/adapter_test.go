@@ -234,8 +234,9 @@ func TestCollectFlushStatusWindow(t *testing.T) {
 		q := server("8.4.3")
 		q.results[statusSQL] = append(q.results[statusSQL], variable("Uptime_since_flush_status", since))
 		snap, err := adapter(q).Collect(context.Background())
-		if err != nil || snap.Window != want {
-			t.Errorf("since %s: window = %v, %v, want %v", since, snap.Window, err, want)
+		// Only the flushed counters are younger, never the whole snapshot.
+		if got := snap.Windows[flushSource]; err != nil || got != want || snap.Window != 0 {
+			t.Errorf("since %s: windows = %v, window = %v, %v, want %v", since, snap.Windows, snap.Window, err, want)
 		}
 	}
 }
@@ -685,63 +686,74 @@ func TestRecommendApplyStops(t *testing.T) {
 		"table_open_cache": "TempTable",
 	} {
 		t.Run(knob, func(t *testing.T) {
-			values := map[string]string{
-				"internal_tmp_mem_storage_engine": engineName, "performance_schema": "ON",
-				"max_connections": "151", "tmp_table_size": "16777216", "max_heap_table_size": "16777216",
-				"thread_cache_size": "8", "table_open_cache": "100",
-			}
-			// Make the heap limit the one that governs the MEMORY engine.
-			if knob == "max_heap_table_size" {
-				values["tmp_table_size"] = "1073741824"
-			}
-			q := server("8.4.3")
-			for name, v := range map[string]string{
-				"Created_tmp_tables": "1000", "Created_tmp_disk_tables": "900", "Connections": "10000",
-				"Threads_created": "9000", "Max_used_connections": "100", "Table_open_cache_overflows": "50",
-				"Table_open_cache_misses": "5000", "Table_open_cache_hits": "5000", "Open_tables": "100000",
-			} {
-				q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
-			}
-			applied := 0
-			for range 5 {
-				q.results[variablesSQL] = nil
-				for name, v := range values {
-					q.results[variablesSQL] = append(q.results[variablesSQL], variable(name, v))
+			// Also with every event so far a bad one, where the ratio bound holds
+			// at once and only the number of events since the change does not.
+			for _, allBad := range []bool{false, true} {
+				values := map[string]string{
+					"internal_tmp_mem_storage_engine": engineName, "performance_schema": "ON",
+					"max_connections": "151", "tmp_table_size": "16777216", "max_heap_table_size": "16777216",
+					"thread_cache_size": "8", "table_open_cache": "100",
 				}
-				a := adapter(q)
-				conf, err := a.CurrentConfig(context.Background())
-				if err != nil {
-					t.Fatal(err)
+				// Make the heap limit the one that governs the MEMORY engine.
+				if knob == "max_heap_table_size" {
+					values["tmp_table_size"] = "1073741824"
 				}
-				snap, err := a.Collect(context.Background())
-				if err != nil {
-					t.Fatal(err)
+				q := server("8.4.3")
+				for name, v := range map[string]string{
+					"Created_tmp_tables": "1000", "Created_tmp_disk_tables": "900", "Connections": "10000",
+					"Threads_created": "9000", "Max_used_connections": "100", "Table_open_cache_overflows": "50",
+					"Table_open_cache_misses": "5000", "Table_open_cache_hits": "5000", "Open_tables": "100000",
+				} {
+					q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
 				}
-				found := false
-				for _, r := range rules.Run(Name, rules.Input{Version: "8.4.3", Snapshot: snap, Config: conf,
-					HostInfo: hostinfo.Info{RAMBytes: 64 << 30}, Catalog: catalog}) {
-					if r.Knob != knob {
-						continue
+				if allBad {
+					// Later rows win.
+					for name, v := range map[string]string{"Created_tmp_disk_tables": "1000", "Threads_created": "10000",
+						"Table_open_cache_misses": "10000", "Table_open_cache_hits": "0"} {
+						q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
 					}
-					found = true
-					value, err := strconv.ParseInt(r.Recommended, 10, 64)
+				}
+				applied := 0
+				for range 5 {
+					q.results[variablesSQL] = nil
+					for name, v := range values {
+						q.results[variablesSQL] = append(q.results[variablesSQL], variable(name, v))
+					}
+					a := adapter(q)
+					conf, err := a.CurrentConfig(context.Background())
 					if err != nil {
 						t.Fatal(err)
 					}
-					if r.Unit == "MB" {
-						value <<= 20
+					snap, err := a.Collect(context.Background())
+					if err != nil {
+						t.Fatal(err)
 					}
-					values[knob] = strconv.FormatInt(value, 10)
+					found := false
+					for _, r := range rules.Run(Name, rules.Input{Version: "8.4.3", Snapshot: snap, Config: conf,
+						HostInfo: hostinfo.Info{RAMBytes: 64 << 30}, Catalog: catalog}) {
+						if r.Knob != knob {
+							continue
+						}
+						found = true
+						value, err := strconv.ParseInt(r.Recommended, 10, 64)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if r.Unit == "MB" {
+							value <<= 20
+						}
+						values[knob] = strconv.FormatInt(value, 10)
+					}
+					if !found {
+						break
+					}
+					applied++
+					// SET GLOBAL ten minutes ago, on a server up for three days.
+					q.results[variableAgesSQL] = rows{{"name": knob, "age": int64(600)}}
 				}
-				if !found {
-					break
+				if applied != 1 {
+					t.Fatalf("all bad %t: applied %d times, value %s", allBad, applied, values[knob])
 				}
-				applied++
-				// SET GLOBAL ten minutes ago, on a server up for three days.
-				q.results[variableAgesSQL] = rows{{"name": knob, "age": int64(600)}}
-			}
-			if applied != 1 {
-				t.Fatalf("applied %d times, value %s", applied, values[knob])
 			}
 		})
 	}
@@ -752,6 +764,9 @@ func TestCollectRecentChanges(t *testing.T) {
 		q := server("8.4.3")
 		// Later rows win: a global value that is not the default.
 		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "33554432"))
+		// Half of the temporary tables since server start went to disk.
+		q.results[statusSQL] = append(q.results[statusSQL],
+			variable("Created_tmp_tables", "1000"), variable("Created_tmp_disk_tables", "500"))
 		edit(q)
 		snap, err := adapter(q).Collect(context.Background())
 		if err != nil {
@@ -764,6 +779,42 @@ func TestCollectRecentChanges(t *testing.T) {
 	}
 	if got, _ := collect(aged(7200)); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 2h0m0s ago, after the statistics began") {
 		t.Errorf("warnings = %q", got)
+	}
+	// Long enough ago for the ratio to stand on its own.
+	if got, snap := collect(aged(200000)); got != "" || snap.Metrics[changedMetric+"tmp_table_size"] != 200000 {
+		t.Errorf("old change: warnings = %q, metrics = %v", got, snap.Metrics)
+	}
+	// The measured ratio calls for nothing, so there is nothing to hold back.
+	healthy := func(q *canned) {
+		aged(1)(q)
+		q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "50"))
+	}
+	if got, _ := collect(healthy); got != "" {
+		t.Errorf("healthy ratio: warnings = %q", got)
+	}
+	// Everything spilled, but an immediate second run has seen nothing yet.
+	allBad := func(q *canned) {
+		aged(1)(q)
+		q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "1000"))
+	}
+	if got, _ := collect(allBad); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 1s ago") {
+		t.Errorf("all bad: warnings = %q", got)
+	}
+	caches := func(q *canned) {
+		q.results[variableAgesSQL] = rows{{"name": "thread_cache_size", "age": int64(60)},
+			{"name": "table_open_cache", "age": int64(60)}}
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("table_open_cache", "100"))
+		for name, v := range map[string]string{"Connections": "1000", "Threads_created": "900",
+			"Max_used_connections": "10", "Table_open_cache_overflows": "5", "Table_open_cache_misses": "500",
+			"Table_open_cache_hits": "500", "Open_tables": "100"} {
+			q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
+		}
+	}
+	got, _ := collect(caches)
+	for _, want := range []string{"thread_cache_size: set 1m0s ago", "table_open_cache: set 1m0s ago"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("warnings = %q, want %q", got, want)
+		}
 	}
 	// Loaded at startup from mysqld-auto.cnf, so set before the server started.
 	for _, age := range []int64{259300, 259199} {
@@ -841,5 +892,21 @@ func TestInspectSysGrant(t *testing.T) {
 	res, err := adapter(q).Inspect(context.Background())
 	if err != nil || !slices.Equal(privilegeNames(res), []string{"SELECT on performance_schema"}) {
 		t.Fatalf("Inspect = %v, %v", privilegeNames(res), err)
+	}
+}
+
+func TestConnectErrorHintsOnlyForTLSRefusal(t *testing.T) {
+	for _, cause := range []error{
+		context.DeadlineExceeded,
+		&net.OpError{Op: "dial", Err: errors.New("connection refused")},
+		&mysqldriver.MySQLError{Number: 1045, Message: "Access denied"},
+		mysqldriver.ErrInvalidConn,
+	} {
+		if err := connectError(cause); strings.Contains(err.Error(), "TLS") || !errors.Is(err, cause) {
+			t.Errorf("%v: %v", cause, err)
+		}
+	}
+	if err := connectError(mysqldriver.ErrNoTLS); !strings.Contains(err.Error(), "does not offer TLS") {
+		t.Errorf("no TLS: %v", err)
 	}
 }

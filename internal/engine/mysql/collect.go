@@ -63,7 +63,8 @@ FROM performance_schema.variables_info
 WHERE SET_TIME IS NOT NULL
   AND VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
 
-	// changedMetric prefixes the age of a setting changed since server start.
+	// changedMetric prefixes the age in seconds of a setting changed since
+	// server start.
 	changedMetric = "variables_info.changed_"
 
 	startupSlack = 5 * time.Second
@@ -115,10 +116,11 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 	}
 	snap.Uptime = seconds(snap.Metrics["status.Uptime"])
-	// FLUSH STATUS starts some counters again. Zero means within this second,
-	// and the window stays above zero, which would mean the whole uptime.
+	// FLUSH STATUS starts a few counters again, and only those. Zero seconds
+	// means within this second; the age stays above zero, which would mean
+	// that the start is unknown.
 	if v, ok := snap.Metrics["status.Uptime_since_flush_status"]; ok && seconds(v) < snap.Uptime-time.Second {
-		snap.Window = max(seconds(v), time.Second)
+		snap.Windows = map[string]time.Duration{flushSource: max(seconds(v), time.Second)}
 	}
 	snap.Collectors = append(snap.Collectors, "status")
 
@@ -149,7 +151,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		if w := openFilesWarning(vars, snap.Metrics["status.Max_used_connections"]); w != "" {
 			snap.Warnings = append(snap.Warnings, w)
 		}
-		a.recentChanges(ctx, vars, &snap)
+		a.recentChanges(ctx, v, vars, &snap)
 	}
 	return snap, ctx.Err()
 }
@@ -186,44 +188,64 @@ func accessDenied(err error) bool {
 	return false
 }
 
-// recentChanges marks the settings that counters since server start mostly
-// measured at an earlier value, so that no rule raises them again on the same
-// evidence. Without SELECT on variables_info nothing is marked.
-func (a *Adapter) recentChanges(ctx context.Context, vars map[string]string, snap *engine.Snapshot) {
+// recentChanges records how long ago the settings judged by ratios since
+// server start were set, and warns when that holds a raise back. Without
+// SELECT on variables_info nothing is recorded.
+func (a *Adapter) recentChanges(ctx context.Context, v serverVersion, vars map[string]string, snap *engine.Snapshot) {
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {
 		return
 	}
+	memoryEngine := strings.EqualFold(vars["internal_tmp_mem_storage_engine"], "MEMORY")
+	var latestTmp string // the temporary table limit set last
 	for _, r := range rows {
 		name := text(r["name"])
 		n, ok := number(r["age"])
-		age := seconds(n)
 		// Values set while starting up are as old as the server.
-		if !ok || age >= snap.Uptime-startupSlack {
+		if !ok || seconds(n) >= snap.Uptime-startupSlack {
 			continue
 		}
-		if name == "max_heap_table_size" && !strings.EqualFold(vars["internal_tmp_mem_storage_engine"], "MEMORY") {
+		if name == "max_heap_table_size" && !memoryEngine {
 			continue
 		}
-		tmpLimit := name == "tmp_table_size" || name == "max_heap_table_size"
-		// SET SESSION moves SET_TIME too, and any application may run it. A
-		// global value still at its default was not changed by it.
-		if tmpLimit && vars[name] == tmpLimitDefault {
-			continue
+		if name == "tmp_table_size" || name == "max_heap_table_size" {
+			// SET SESSION moves SET_TIME too, and any application may run it. A
+			// global value still at its default was not changed by it.
+			if vars[name] == tmpLimitDefault {
+				continue
+			}
+			if latestTmp == "" || n < snap.Metrics[changedMetric+latestTmp] {
+				latestTmp = name
+			}
 		}
 		snap.Metrics[changedMetric+name] = n
-		what := name + " is"
-		if tmpLimit {
-			what = "the temporary table limits are"
+	}
+
+	warn := func(name, since string, r ratio, ok bool) {
+		if _, changed := snap.Metrics[changedMetric+name]; !changed || !ok {
+			return
 		}
-		since := ""
-		if tmpLimit {
-			// The server records GLOBAL and SESSION changes alike.
-			since = " (GLOBAL or SESSION)"
+		names := []string{name}
+		if since != "" && memoryEngine {
+			names = []string{"tmp_table_size", "max_heap_table_size"}
+		}
+		if _, held := r.since(shareSince(*snap, names...)); held {
+			return
 		}
 		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: set%s %s ago, after the statistics began, so they "+
-			"may mostly describe a previous value; %s not reassessed until the server restarts",
-			name, since, age.Round(time.Second), what))
+			"do not yet show that the current value falls short; no raise until there is more time at this value, "+
+			"or after a server restart", name, since, seconds(snap.Metrics[changedMetric+name]).Round(time.Second)))
+	}
+	if memoryEngine || v.atLeast(8, 0, 28) {
+		r, ok := tmpRatio(snap.Metrics)
+		// The server records GLOBAL and SESSION changes alike.
+		warn(latestTmp, " (GLOBAL or SESSION)", r, ok)
+	}
+	r, ok := threadRatio(snap.Metrics)
+	warn("thread_cache_size", "", r, ok)
+	if size, known := number(vars["table_open_cache"]); known {
+		r, ok = tableRatio(snap.Metrics, size)
+		warn("table_open_cache", "", r, ok)
 	}
 }
 

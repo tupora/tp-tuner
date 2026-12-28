@@ -3,6 +3,8 @@
 package mysql
 
 import (
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -174,10 +176,14 @@ func TestMaxConnectionsNotLoweredOnShortWindow(t *testing.T) {
 		return func(in *rules.Input) {
 			set(in, knob, "1000")
 			setMetrics(in, map[string]float64{"status.Max_used_connections": 100})
-			in.Snapshot.Uptime, in.Snapshot.Window = uptime, window
+			in.Snapshot.Uptime = uptime
+			if window > 0 {
+				in.Snapshot.Windows = map[string]time.Duration{flushSource: window}
+			}
 		}
 	}
 	checkRules(t, []ruleCase{
+		{name: "flushed this second", knob: knob, edit: large(720*time.Hour, time.Second)},
 		{name: "flushed a minute ago", knob: knob, edit: large(720*time.Hour, time.Minute)},
 		{name: "young server", knob: knob, edit: large(time.Hour, 0)},
 		{name: "flushed two days ago", knob: knob, want: "200", edit: large(720*time.Hour, 48*time.Hour)},
@@ -231,4 +237,106 @@ func TestTmpTableRuleByEngine(t *testing.T) {
 		{name: "TempTable on 8.0.28", knob: tmp, want: "32", edit: tempTable(version("8.0.28"))},
 		{name: "MEMORY before 8.0.28", knob: heap, want: "32", edit: version("8.0.27")},
 	})
+}
+
+// A flush lowers confidence only where the advice rests on the flushed peak.
+func TestFlushLowersOnlyItsOwnConfidence(t *testing.T) {
+	in := fixture(t)
+	in.Snapshot.Windows = map[string]time.Duration{flushSource: time.Hour}
+	recs := run(t, in)
+	out, warnings := safety.Apply([]recommend.Recommendation{recs["max_connections"], recs["table_open_cache"]},
+		safety.Context{Catalog: in.Catalog, Version: in.Version, Host: in.HostInfo,
+			Uptime: in.Snapshot.Uptime, Window: in.Snapshot.Window, SourceWindows: in.Snapshot.Windows})
+	if len(out) != 2 || out[0].Confidence != recommend.ConfidenceLow || out[1].Confidence != recommend.ConfidenceMedium {
+		t.Fatalf("out = %+v", out)
+	}
+	if !strings.Contains(strings.Join(warnings, "\n"), "observation window of Max_used_connections is 1h0m0s") {
+		t.Errorf("warnings = %q", warnings)
+	}
+}
+
+// changed is a server up for 72 hours whose named settings were set that long
+// ago.
+func changed(age time.Duration, values map[string]float64, names ...string) func(*rules.Input) {
+	return func(in *rules.Input) {
+		setMetrics(in, values)
+		for _, name := range names {
+			setMetrics(in, map[string]float64{changedMetric + name: age.Seconds()})
+		}
+	}
+}
+
+func spills(disk, total float64) map[string]float64 {
+	return map[string]float64{"status.Created_tmp_disk_tables": disk, "status.Created_tmp_tables": total}
+}
+
+func TestTmpTableRuleSinceChange(t *testing.T) {
+	const tmp, heap = "tmp_table_size", "max_heap_table_size"
+	checks := []ruleCase{
+		{name: "just changed", knob: tmp, edit: changed(time.Minute, spills(600, 2000), tmp)},
+		// Half the period at this value: the ratio since is at least 0.8.
+		{name: "still spilling", knob: tmp, want: "32", conf: recommend.ConfidenceHigh,
+			edit: changed(36*time.Hour, spills(1800, 2000), tmp)},
+		// At least 0.2, where the measured 0.6 alone would be high confidence.
+		{name: "confidence from the bound", knob: tmp, want: "32", conf: recommend.ConfidenceMedium,
+			edit: changed(36*time.Hour, spills(1200, 2000), tmp)},
+		{name: "all bad, immediately again", knob: tmp, edit: changed(time.Second, spills(2000, 2000), tmp)},
+		// 99 and 100 events expected under the current value.
+		{name: "all bad, too few events", knob: tmp, edit: changed(36*time.Hour, spills(198, 198), tmp)},
+		{name: "all bad, enough events", knob: tmp, want: "32", conf: recommend.ConfidenceLow,
+			edit: changed(36*time.Hour, spills(200, 200), tmp)},
+		// With the MEMORY engine the newer of the two values counts.
+		{name: "one of two just changed", knob: tmp, edit: func(in *rules.Input) {
+			changed(36*time.Hour, spills(1800, 2000), tmp)(in)
+			changed(time.Minute, nil, heap)(in)
+		}},
+	}
+	// Spills stopped at the change: the ratio is the share of time before it.
+	for _, hours := range []int{1, 12, 36, 60, 71} {
+		before := float64(72-hours) / 72
+		checks = append(checks, ruleCase{name: fmt.Sprintf("stopped %d hours ago", hours), knob: tmp,
+			edit: changed(time.Duration(hours)*time.Hour, spills(math.Floor(72000*before), 72000), tmp)})
+	}
+	checkRules(t, checks)
+}
+
+func TestCacheRulesSinceChange(t *testing.T) {
+	const thread, table = "thread_cache_size", "table_open_cache"
+	lookups := func(misses, hits float64) map[string]float64 {
+		return map[string]float64{"status.Table_open_cache_misses": misses, "status.Table_open_cache_hits": hits}
+	}
+	threads := func(created float64) map[string]float64 {
+		return map[string]float64{"status.Threads_created": created}
+	}
+	checkRules(t, []ruleCase{
+		{name: "thread cache just changed", knob: thread, edit: changed(time.Minute, threads(2000), thread)},
+		{name: "thread cache still churning", knob: thread, want: "140", conf: recommend.ConfidenceHigh,
+			edit: changed(36*time.Hour, threads(9000), thread)},
+		{name: "thread cache, all bad at once", knob: thread, edit: changed(time.Second, threads(10000), thread)},
+		{name: "table cache just changed", knob: table, edit: changed(time.Minute, lookups(500, 9500), table)},
+		{name: "table cache still missing", knob: table, want: "8000", conf: recommend.ConfidenceHigh,
+			edit: changed(36*time.Hour, lookups(9000, 1000), table)},
+		{name: "table cache, all bad at once", knob: table, edit: changed(time.Second, lookups(10000, 0), table)},
+		{name: "table cache, too few lookups since", knob: table, edit: changed(36*time.Hour, lookups(198, 0), table)},
+		{name: "table cache, enough lookups since", knob: table, want: "8000",
+			edit: changed(36*time.Hour, lookups(200, 0), table)},
+		// An unchanged cache has no minimum, as before.
+		{name: "table cache unchanged, few lookups", knob: table, want: "8000", edit: metrics(lookups(50, 0))},
+	})
+}
+
+// A bound that would turn an increase into a reduction, or the reverse, drops
+// the recommendation.
+func TestBuildDoesNotReverseAChange(t *testing.T) {
+	in := fixture(t)
+	for _, p := range []proposal{
+		// Below the minimum of 128 MB and going down.
+		{knob: "innodb_buffer_pool_size", current: 96, want: 64},
+		// Above the maximum of 16384 and going up.
+		{knob: "thread_cache_size", current: 20000, want: 30000},
+	} {
+		if got := build(in, p); len(got) != 0 {
+			t.Errorf("%+v: %+v", p, got)
+		}
+	}
 }

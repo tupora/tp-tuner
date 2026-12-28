@@ -4,10 +4,10 @@ package mysql
 
 import (
 	"math"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 )
@@ -46,7 +46,7 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 	refused, _ := metric(in, "status.Connection_errors_max_connections")
 	// The peak starts again at FLUSH STATUS.
 	window := in.Snapshot.Uptime
-	if w := in.Snapshot.Window; w > 0 && w < window {
+	if w := in.Snapshot.Windows[flushSource]; w > 0 && w < window {
 		window = w
 	}
 	p := proposal{
@@ -80,23 +80,88 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 	return build(in, p)
 }
 
-// changedSinceStart reports whether one of the settings was changed after the
-// counters began.
-func changedSinceStart(in rules.Input, names ...string) bool {
-	return slices.ContainsFunc(names, func(name string) bool {
-		_, ok := metric(in, changedMetric+name)
-		return ok
-	})
+// ratio is a share of bad events that a rule reads from counters.
+type ratio struct {
+	d      float64 // measured over the whole of the counters' period
+	events float64 // how many events that was
+	t      float64 // the share above which the rule raises the setting
+}
+
+// minEvents is the least number of events expected under the current value.
+const minEvents = 100
+
+// since judges the ratio for a value that has been in effect for the share f of
+// the counters' period. Even if every event before the change had been a bad
+// one, the ratio since the change is at least bounded = (d - (1 - f)) / f, so
+// held means bounded > t, that is d > 1 - (1 - t) * f, with at least
+// minEvents expected since the change. With f = 1 this is the rule on the
+// measured ratio. Both conditions assume events arrive at a steady rate: if
+// traffic fell sharply after the change, the current value can still be judged
+// on too few events.
+func (r ratio) since(f float64) (bounded float64, held bool) {
+	bounded = (r.d - (1 - f)) / f
+	return bounded, bounded > r.t && (f >= 1 || f*r.events >= minEvents)
+}
+
+// shareSince is the share of the time since server start for which the values
+// of the named settings have all been in effect.
+func shareSince(s engine.Snapshot, names ...string) float64 {
+	f := 1.0
+	for _, name := range names {
+		if age, ok := s.Metrics[changedMetric+name]; ok && s.Uptime > 0 {
+			f = min(f, max(age, 1)/s.Uptime.Seconds())
+		}
+	}
+	return f
+}
+
+// threadRatio is the share of connections that needed a new thread. ok reports
+// that the measured values alone call for a larger cache.
+func threadRatio(m map[string]float64) (r ratio, ok bool) {
+	created := m["status.Threads_created"]
+	connections := m["status.Connections"]
+	used, okUsed := m["status.Max_used_connections"]
+	if !okUsed || connections < minEvents || created <= used {
+		return r, false
+	}
+	r = ratio{d: created / connections, events: connections, t: 0.1}
+	return r, r.d > r.t
+}
+
+// tableRatio is the share of table cache lookups that missed. ok reports that
+// the measured values alone call for a cache larger than current.
+func tableRatio(m map[string]float64, current float64) (r ratio, ok bool) {
+	misses := m["status.Table_open_cache_misses"]
+	lookups := misses + m["status.Table_open_cache_hits"]
+	if m["status.Table_open_cache_overflows"] <= 0 || m["status.Open_tables"] < 0.9*current || lookups <= 0 {
+		return r, false
+	}
+	r = ratio{d: misses / lookups, events: lookups, t: 0.01}
+	return r, r.d > r.t
+}
+
+// tmpRatio is the share of temporary tables written to disk. ok reports that
+// the measured values alone call for a larger limit.
+func tmpRatio(m map[string]float64) (r ratio, ok bool) {
+	total := m["status.Created_tmp_tables"]
+	if total < minEvents {
+		return r, false
+	}
+	r = ratio{d: m["status.Created_tmp_disk_tables"] / total, events: total, t: 0.1}
+	return r, r.d > r.t
 }
 
 // threadCacheSize grows when many connections need a new thread.
 func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "thread_cache_size")
 	limit, okLimit := setting(in, "max_connections")
-	created, _ := metric(in, "status.Threads_created")
-	connections, _ := metric(in, "status.Connections")
-	used, okUsed := metric(in, "status.Max_used_connections")
-	if changedSinceStart(in, "thread_cache_size") || !ok || !okLimit || !okUsed || connections < 100 || created/connections <= 0.1 || created <= used {
+	used, _ := metric(in, "status.Max_used_connections")
+	r, triggered := threadRatio(in.Snapshot.Metrics)
+	if !ok || !okLimit || !triggered {
+		return nil
+	}
+	bounded, held := r.since(shareSince(in.Snapshot, "thread_cache_size"))
+	if !held {
 		return nil
 	}
 	want := min(max(2*current, used), limit)
@@ -104,7 +169,7 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	confidence := recommend.ConfidenceMedium
-	if created/connections > 0.5 {
+	if bounded > 0.5 {
 		confidence = recommend.ConfidenceHigh
 	}
 	return build(in, proposal{
@@ -118,11 +183,12 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 // tableOpenCache grows when the cache is full and tables are being reopened.
 func tableOpenCache(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "table_open_cache")
-	overflows, _ := metric(in, "status.Table_open_cache_overflows")
-	misses, _ := metric(in, "status.Table_open_cache_misses")
-	hits, _ := metric(in, "status.Table_open_cache_hits")
-	open, _ := metric(in, "status.Open_tables")
-	if changedSinceStart(in, "table_open_cache") || !ok || overflows <= 0 || open < 0.9*current || misses <= 0.01*(hits+misses) {
+	r, triggered := tableRatio(in.Snapshot.Metrics, current)
+	if !ok || !triggered {
+		return nil
+	}
+	bounded, held := r.since(shareSince(in.Snapshot, "table_open_cache"))
+	if !held {
 		return nil
 	}
 	want := 2 * current
@@ -140,7 +206,7 @@ func tableOpenCache(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	confidence := recommend.ConfidenceMedium
-	if misses > 0.1*(hits+misses) {
+	if bounded > 0.1 {
 		confidence = recommend.ConfidenceHigh
 	}
 	return build(in, proposal{
@@ -165,13 +231,17 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 	}
 	tmp, okTmp := settingIn(in, "tmp_table_size", "MB")
 	heap, okHeap := settingIn(in, "max_heap_table_size", "MB")
-	disk, _ := metric(in, "status.Created_tmp_disk_tables")
-	total, _ := metric(in, "status.Created_tmp_tables")
-	if !okTmp || (memoryEngine && !okHeap) || total < 100 || disk/total <= 0.1 {
+	r, triggered := tmpRatio(in.Snapshot.Metrics)
+	if !okTmp || (memoryEngine && !okHeap) || !triggered {
 		return nil
 	}
 	effective := tmp
-	if changedSinceStart(in, "tmp_table_size") || (memoryEngine && changedSinceStart(in, "max_heap_table_size")) {
+	names := []string{"tmp_table_size"}
+	if memoryEngine {
+		names = append(names, "max_heap_table_size")
+	}
+	bounded, held := r.since(shareSince(in.Snapshot, names...))
+	if !held {
 		return nil
 	}
 	ceiling := 256.0
@@ -195,9 +265,9 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 
 	confidence := recommend.ConfidenceMedium
 	switch {
-	case total < 1000:
+	case r.events < 1000:
 		confidence = recommend.ConfidenceLow
-	case disk/total > 0.25:
+	case bounded > 0.25:
 		confidence = recommend.ConfidenceHigh
 	}
 	evidence := counters(in, "status.Created_tmp_disk_tables", "status.Created_tmp_tables",

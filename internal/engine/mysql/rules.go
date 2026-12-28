@@ -105,9 +105,13 @@ func differs(current, want float64) bool {
 // The other counters keep counting from server start, as seen on 8.0 and 8.4.
 var flushed = map[string]bool{"status.Max_used_connections": true}
 
+// flushSource keys the age of the counters that FLUSH STATUS resets, in the
+// snapshot's Windows and in their evidence.
+const flushSource = "Max_used_connections"
+
 // statsWindow describes the period the named counter covers.
 func statsWindow(in rules.Input, name string) string {
-	if w := in.Snapshot.Window; flushed[name] && w > 0 && w < in.Snapshot.Uptime {
+	if w := in.Snapshot.Windows[flushSource]; flushed[name] && w > 0 && w < in.Snapshot.Uptime {
 		return "since statistics reset " + w.Round(time.Second).String() + " ago"
 	}
 	if in.Snapshot.Uptime <= 0 {
@@ -117,7 +121,11 @@ func statsWindow(in rules.Input, name string) string {
 }
 
 func counter(in rules.Input, name string, value float64) recommend.Evidence {
-	return recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in, name)}
+	e := recommend.Evidence{Metric: name, Value: recommend.FormatNumber(value), Window: statsWindow(in, name)}
+	if flushed[name] {
+		e.Source = flushSource
+	}
+	return e
 }
 
 // counters returns evidence for each of the named metrics that was read.

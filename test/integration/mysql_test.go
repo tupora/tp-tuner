@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"net"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mysql"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/recommend"
+)
+
+var mysqlImages = []string{"mysql:8.0", "mysql:8.4"}
+
+func TestMySQL(t *testing.T) {
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) { testMySQLRecommend(t, image) })
+	}
+}
+
+func testMySQLRecommend(t *testing.T, image string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	// A small buffer pool, so that the workload fills it.
+	server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=32M")
+	password, unprivileged := rand.Text(), rand.Text()
+	mysqlWorkload(ctx, t, server, []string{
+		// The least privileges the package documentation asks for.
+		`CREATE USER 'tuner'@'%' IDENTIFIED BY '` + password + `'`,
+		`GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'tuner'@'%'`,
+		`GRANT SELECT ON performance_schema.* TO 'tuner'@'%'`,
+		`GRANT SELECT ON sys.* TO 'tuner'@'%'`,
+		`CREATE USER 'nobody'@'%' IDENTIFIED BY '` + unprivileged + `'`,
+	})
+
+	target := server.loopbackTarget(ctx, t)
+	target.User, target.SSLMode = "tuner", "disable"
+	out, err := runRecommend(ctx, t, target, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := decodeReport(t, out)
+	t.Logf("%s: %d recommendations, warnings %v", report.Version, len(report.Recommendations), report.Warnings)
+	for _, r := range report.Recommendations {
+		t.Logf("recommendation: %s %s -> %s %s (%s)", r.Knob, r.Current, r.Recommended, r.Unit, r.ApplyMethod)
+	}
+
+	if want := strings.TrimPrefix(image, "mysql:") + "."; !strings.HasPrefix(report.Version, want) {
+		t.Errorf("reported version %q, want %s*", report.Version, want)
+	}
+	for _, w := range report.Warnings {
+		for _, unwanted := range []string{"work_mem", "missing ", "could not read", "memory budget not checked"} {
+			if strings.Contains(w, unwanted) {
+				t.Errorf("unexpected warning: %s", w)
+			}
+		}
+	}
+
+	t.Run("missing privileges are named", func(t *testing.T) {
+		target.User = "nobody"
+		out, err := runRecommend(ctx, t, target, unprivileged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warnings := strings.Join(decodeReport(t, out).Warnings, "\n")
+		t.Logf("warnings:\n%s", warnings)
+		for _, want := range []string{
+			"missing PROCESS:", "missing REPLICATION CLIENT:",
+			"missing SELECT on performance_schema:", "missing SELECT on sys:",
+		} {
+			if !strings.Contains(warnings, want) {
+				t.Errorf("warnings lack %q", want)
+			}
+		}
+	})
+
+	// At least one recommendation must rest on what the server measured, not
+	// only on the host flags.
+	if !hasServerEvidence(t, report) {
+		t.Fatalf("no recommendation with server statistic evidence: %s", out)
+	}
+}
+
+// hasServerEvidence reports whether a recommendation cites a server statistic,
+// and logs the first one.
+func hasServerEvidence(t *testing.T, report recommend.Report) bool {
+	t.Helper()
+	prefixes := []string{
+		"status.", "innodb_metrics.", "statement_digests.", "waits.", "sys.",
+		"buffer_pool_hit_ratio", "redo_bytes_per_hour",
+	}
+	for _, r := range report.Recommendations {
+		for _, e := range r.Evidence {
+			for _, prefix := range prefixes {
+				if strings.HasPrefix(e.Metric, prefix) {
+					t.Logf("server statistic evidence: %s %s = %s (%s)", r.Knob, e.Metric, e.Value, e.Window)
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type mysqlServer struct {
+	container *mysql.MySQLContainer
+	password  string // of root
+}
+
+// startMySQL starts a server with the given mysqld options.
+func startMySQL(ctx context.Context, t *testing.T, image string, args ...string) mysqlServer {
+	t.Helper()
+	password := rand.Text()
+	container, err := mysql.Run(ctx, image,
+		mysql.WithDatabase("app"),
+		mysql.WithUsername("root"),
+		mysql.WithPassword(password),
+		testcontainers.WithCmdArgs(args...),
+		// Initialising a new data directory can take more than the default minute.
+		testcontainers.WithWaitStrategyAndDeadline(3*time.Minute,
+			wait.ForLog("port: 3306  MySQL Community Server").WithStartupTimeout(3*time.Minute)),
+	)
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mysqlServer{container: container, password: password}
+}
+
+// loopbackTarget reaches the server on the mapped port of this machine. It
+// sets no sslmode and the user root.
+func (s mysqlServer) loopbackTarget(ctx context.Context, t *testing.T) config.Target {
+	t.Helper()
+	dsn, err := s.container.ConnectionString(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(cfg.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config.Target{Engine: "mysql", Host: "127.0.0.1", Port: n, User: "root", PasswordEnv: passwordEnv}
+}
+
+// connect opens a root session on the mapped port. tlsConfig is the driver's
+// TLS setting.
+func (s mysqlServer) connect(ctx context.Context, t *testing.T, tlsConfig string) (*sql.DB, *sql.Conn, error) {
+	t.Helper()
+	target := s.loopbackTarget(ctx, t)
+	cfg := mysqldriver.NewConfig()
+	cfg.User, cfg.Passwd, cfg.DBName = "root", s.password, "app"
+	cfg.Net, cfg.Addr = "tcp", net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	cfg.TLSConfig = tlsConfig
+	connector, err := mysqldriver.NewConnector(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, err
+	}
+	return db, conn, nil
+}
+
+// mysqlWorkload runs setup, then creates some reads, writes and temporary
+// tables that spill to disk.
+func mysqlWorkload(ctx context.Context, t *testing.T, server mysqlServer, setup []string) {
+	t.Helper()
+	db, conn, err := server.connect(ctx, t, "false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = conn.Close()
+		_ = db.Close()
+	}()
+
+	exec := func(query string) {
+		if _, err := conn.ExecContext(ctx, query); err != nil {
+			t.Fatalf("%s: %v", strings.SplitN(query, " IDENTIFIED ", 2)[0], err)
+		}
+	}
+	for _, query := range setup {
+		exec(query)
+	}
+	exec(`CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, grp INT NOT NULL, body VARCHAR(255) NOT NULL)`)
+	exec(`INSERT INTO items (grp, body) VALUES (1, REPEAT(MD5(RAND()), 6))`)
+	// Doubling 18 times gives 262144 rows, more than the buffer pool holds.
+	for range 18 {
+		exec(`INSERT INTO items (grp, body) SELECT FLOOR(RAND() * 1000), REPEAT(MD5(RAND()), 6) FROM items`)
+	}
+	exec(`UPDATE items SET body = REVERSE(body) WHERE id % 2 = 0`)
+	exec(`DELETE FROM items WHERE id % 10 = 0`)
+	// The MEMORY engine spills at exactly the size limit, unlike TempTable.
+	exec(`SET SESSION internal_tmp_mem_storage_engine = MEMORY`)
+	exec(`SET SESSION tmp_table_size = 1024`)
+	exec(`SET SESSION max_heap_table_size = 16384`)
+	for range 120 {
+		exec(`SELECT grp, body, COUNT(*) FROM items WHERE id < 3000 GROUP BY grp, body ORDER BY COUNT(*), body`)
+	}
+	// Prove that the queries did spill.
+	var name string
+	var spilled int
+	if err := conn.QueryRowContext(ctx, `SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables'`).Scan(&name, &spilled); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("workload: %s = %d", name, spilled)
+	if spilled == 0 {
+		t.Fatal("the workload did not spill a temporary table to disk")
+	}
+}

@@ -977,3 +977,68 @@ func TestCollectRequiresVariables(t *testing.T) {
 		t.Fatal("want error")
 	}
 }
+
+// A server that stopped reading must not keep Close, and so collect, waiting.
+func TestCloseIsBounded(t *testing.T) {
+	defer func(d time.Duration) { closeTimeout = d }(closeTimeout)
+	closeTimeout = 50 * time.Millisecond
+	// Nothing reads the other end, so the write blocks.
+	conn, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	a := &Adapter{
+		close: func() error {
+			_, err := conn.Write([]byte("quit"))
+			return err
+		},
+		abort: conn.Close,
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = a.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close still blocks")
+	}
+}
+
+// acceptSession speaks enough of the protocol for Open to succeed.
+func acceptSession(conn net.Conn) {
+	greetWithoutTLS(conn)
+	buf := make([]byte, 4096)
+	// The login, the ping and the read-only statement.
+	for _, seq := range []byte{2, 1, 1} {
+		if _, err := conn.Read(buf); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{7, 0, 0, seq, 0, 0, 0, 2, 0, 0, 0})
+	}
+	_, _ = conn.Read(buf)
+}
+
+func TestOpenKeepsTheAddressAndTheConnection(t *testing.T) {
+	port := listen(t, acceptSession)
+	opened, err := Open(context.Background(), engine.Params{
+		Host: "127.0.0.1", Port: port, User: "u", SSLMode: "disable", Password: "hunter2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := opened.(*Adapter)
+	if want := net.JoinHostPort("127.0.0.1", strconv.Itoa(port)); a.endpoint != want {
+		t.Errorf("endpoint = %q, want %q", a.endpoint, want)
+	}
+	// abort must be the connection the driver uses.
+	if a.abort == nil {
+		t.Fatal("no abort")
+	}
+	if err := a.abort(); err != nil {
+		t.Errorf("abort: %v", err)
+	}
+	if _, err := a.q.Query(context.Background(), versionSQL); err == nil {
+		t.Error("the connection still works after abort")
+	}
+	_ = a.Close()
+}

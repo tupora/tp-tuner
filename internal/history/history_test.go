@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package history
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+)
+
+var (
+	t0    = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	kinds = map[string]engine.MetricKind{
+		"c": engine.MetricCounter, "d": engine.MetricCounter, "g": engine.MetricGauge,
+	}
+)
+
+// at returns a sample taken m minutes after t0.
+func at(m int, uptime time.Duration, metrics map[string]float64) Sample {
+	return Sample{At: t0.Add(time.Duration(m) * time.Minute), Uptime: uptime, Metrics: metrics}
+}
+
+func c(v float64) map[string]float64 { return map[string]float64{"c": v} }
+
+func TestAnalyze(t *testing.T) {
+	const h = time.Hour
+	cases := []struct {
+		name                   string
+		samples                []Sample
+		totals                 map[string]float64
+		rates                  map[string]float64
+		covered                time.Duration
+		restarts, resets, gaps int
+		warnings               []string
+	}{
+		{
+			name:    "steady counters",
+			samples: []Sample{at(0, h, c(100)), at(1, h+time.Minute, c(160)), at(2, h+2*time.Minute, c(280))},
+			totals:  c(180), rates: c(1.5), covered: 2 * time.Minute,
+		},
+		{
+			name: "restart with lower uptime and counters",
+			samples: []Sample{
+				at(0, h, c(1000)), at(1, h+time.Minute, c(1060)),
+				at(2, 10*time.Second, c(5)), at(3, 70*time.Second, c(65)),
+			},
+			totals: c(120), rates: c(1), covered: 2 * time.Minute, restarts: 1,
+			warnings: []string{"skipped 1 of 3 intervals: 1 with a server restart"},
+		},
+		{
+			name: "clean restart keeps counters and must not inflate",
+			samples: []Sample{
+				at(0, h, c(1000)), at(1, h+time.Minute, c(1060)),
+				at(2, 10*time.Second, c(1000000)), at(3, 70*time.Second, c(1000060)),
+			},
+			totals: c(120), rates: c(1), covered: 2 * time.Minute, restarts: 1,
+			warnings: []string{"server restart"},
+		},
+		{
+			name: "reset without restart drops the interval for every counter",
+			samples: []Sample{
+				at(0, h, map[string]float64{"c": 100, "d": 10}),
+				at(1, h+time.Minute, map[string]float64{"c": 160, "d": 20}),
+				at(2, h+2*time.Minute, map[string]float64{"c": 3, "d": 30}),
+				at(3, h+3*time.Minute, map[string]float64{"c": 63, "d": 40}),
+			},
+			totals: map[string]float64{"c": 120, "d": 20}, rates: map[string]float64{"c": 1, "d": 20.0 / 120},
+			covered: 2 * time.Minute, resets: 1,
+			warnings: []string{"1 with a statistics reset"},
+		},
+		{
+			name:    "unknown uptime skips the restart check",
+			samples: []Sample{at(0, 0, c(0)), at(1, h, c(60))},
+			totals:  c(60), rates: c(1), covered: time.Minute,
+		},
+		{
+			name:    "gap is kept",
+			samples: []Sample{at(0, 0, c(0)), at(1, 0, c(60)), at(2, 0, c(120)), at(12, 0, c(720))},
+			totals:  c(720), rates: c(1), covered: 12 * time.Minute, gaps: 1,
+			warnings: []string{"1 interval(s) are gaps"},
+		},
+		{
+			name: "gauge takes the last value",
+			samples: []Sample{
+				at(0, 0, map[string]float64{"g": 7}), at(1, 0, map[string]float64{"g": 3}),
+			},
+			totals: map[string]float64{"g": 3}, covered: time.Minute,
+		},
+		{
+			name: "missing counter does not count its seconds",
+			samples: []Sample{
+				at(0, 0, map[string]float64{"c": 0, "d": 0}),
+				at(1, 0, c(60)),
+				at(2, 0, map[string]float64{"c": 120, "d": 500}),
+				at(3, 0, map[string]float64{"c": 180, "d": 560}),
+			},
+			totals: map[string]float64{"c": 180, "d": 60}, rates: map[string]float64{"c": 1, "d": 1},
+			covered: 3 * time.Minute,
+		},
+		{
+			name: "undeclared kind is left out",
+			samples: []Sample{
+				at(0, 0, map[string]float64{"c": 0, "z": 1, "a": 1}),
+				at(1, 0, map[string]float64{"c": 60, "z": 0, "a": 2}),
+			},
+			totals: c(60), rates: c(1), covered: time.Minute,
+			warnings: []string{"ignored metrics of unknown kind: a, z"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := Analyze(Series{Kinds: kinds, Samples: tc.samples})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(a.Totals, tc.totals) {
+				t.Errorf("totals = %v, want %v", a.Totals, tc.totals)
+			}
+			if !maps.Equal(a.Rates, tc.rates) {
+				t.Errorf("rates = %v, want %v", a.Rates, tc.rates)
+			}
+			if a.Covered != tc.covered || a.Restarts != tc.restarts || a.Resets != tc.resets || a.Gaps != tc.gaps {
+				t.Errorf("covered %v restarts %d resets %d gaps %d", a.Covered, a.Restarts, a.Resets, a.Gaps)
+			}
+			all := strings.Join(a.Warnings, "\n")
+			for _, w := range tc.warnings {
+				if !strings.Contains(all, w) {
+					t.Errorf("warnings %v miss %q", a.Warnings, w)
+				}
+			}
+			if len(tc.warnings) == 0 && len(a.Warnings) != 0 {
+				t.Errorf("warnings = %v", a.Warnings)
+			}
+			for name, rate := range a.Rates {
+				if rate < 0 {
+					t.Errorf("rate %s = %v", name, rate)
+				}
+			}
+			for _, iv := range a.Intervals {
+				for name, rate := range iv.Rate {
+					if rate < 0 {
+						t.Errorf("interval rate %s = %v", name, rate)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAnalyzeTooFewSamples(t *testing.T) {
+	for n, samples := range [][]Sample{nil, {at(0, 0, c(1))}} {
+		_, err := Analyze(Series{Kinds: kinds, Samples: samples})
+		if !errors.Is(err, ErrNeedTwoSamples) {
+			t.Fatalf("%d samples: err = %v", n, err)
+		}
+		if want := fmt.Sprintf("from %d sample(s)", n); !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+}
+
+func TestView(t *testing.T) {
+	a, err := Analyze(Series{Kinds: kinds, Samples: []Sample{
+		at(0, time.Hour, c(0)), at(1, time.Hour+time.Minute, c(60)),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := a.View()
+	if !maps.Equal(v.Metrics, c(60)) || !v.CollectedAt.Equal(t0.Add(time.Minute)) ||
+		v.Uptime != time.Hour+time.Minute || v.Window != time.Minute || v.Covered != time.Minute {
+		t.Fatalf("view = %+v", v)
+	}
+}

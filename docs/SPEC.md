@@ -42,7 +42,14 @@ Engine counters are cumulative since restart, so history comes from three source
 - Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (PostgreSQL so far).
 - Native logs: ClickHouse `*_log` tables are already time series.
 
-Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule. Snapshots record which server they came from, and only those of the connected server are used.
+Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule.
+
+- Server identity: snapshots record the server identifier, the host and port, the role and the process start, and only those of the connected server are used. The identifier alone is not enough, because physical replicas and clones share it: the role must match, and either the host and port or the process start. Without an identifier on both sides the host and port and the role must match. After a failover behind the same address, history is kept if the identifier is shared and the interval across the change is skipped. Prometheus history is not checked; the selector must match one server.
+- Coverage: a counter seen for less than 90% of the time of the best covered one is left out and is unknown to the rules, not zero. The covered span is the shortest among the counters kept.
+- 24-hour boundary: `collect` measures `--duration` from its first stored snapshot and takes a last one at the end. Local snapshots may use the last sample before the window, and the Prometheus query grid spans at least the window. A span that misses 24 hours by at most one usual sampling interval, capped at 15 minutes, passes the guardrail; reports show the true span.
+- Timeouts: `--timeout` bounds each connect and collect. A collection still running when the duration ends is abandoned, and the last one is bounded by `--timeout`, so `collect` ends no later than the duration plus `--timeout` after its first snapshot. An interrupt takes no last snapshot and is not an error.
+- Redirects: with a Prometheus token or basic authentication configured, a redirect to another scheme, host or port is refused.
+- Duplicate series: only labels the metric mapping declares (`datid` and `datname` for `pg_stat_database`) are aggregated away. Series that differ in any other label are an error that names it.
 
 ## Recommendation record
 Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.

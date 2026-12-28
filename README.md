@@ -30,7 +30,9 @@ Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/
 - Without an identifier on both sides, the host and port and the role must be equal.
 - An identifier on one side only never matches.
 
-A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. A target that now points at a replica, a clone or another server uses none of the old history.
+A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. A target that now points at a replica, a clone or another server uses none of the old history. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
+
+An engine that does not yet declare which metrics are counters cannot use this source: `recommend --source snapshots` fails at once, and `collect` warns.
 
 ### Prometheus
 
@@ -51,7 +53,15 @@ targets:
       # password_env: PROM_PASSWORD   # or password_file
 ```
 
-The selector must match one server. The URL must not contain a user name or password. Without `step`, the larger of 60s and a 500th of the window is used.
+The Prometheus source supports PostgreSQL only for now.
+
+The selector must match one server. The URL must not contain a user name or password. Without `step`, the larger of 60s and a 500th of the window is used. The queries run on a grid that starts at or before the start of the window, spans at least the window and ends at most one step before now.
+
+Prometheus history is not checked against the identity of the connected server: the selector alone says which server it is.
+
+Only the `datid` and `datname` labels of `pg_stat_database` metrics are added up. If series still differ in any other label, such as `job`, `instance`, `replica` or `cluster`, the command fails and names those labels and their values. This also happens when a label of the one server changed within the window.
+
+With a bearer token or basic authentication configured, a redirect to another scheme, host or port is refused, so set the final URL in `url`. Redirects within the same origin are followed, at most 10.
 
 PostgreSQL metrics are read from [postgres_exporter](https://github.com/prometheus-community/postgres_exporter). Start it with `--collector.postmaster` so that restarts can be detected, and on PostgreSQL 17 or later with `--collector.stat_checkpointer` for the checkpoint counters. `pg_stat_wal`, `pg_stat_io` and `pg_stat_statements` are not read from Prometheus.
 
@@ -59,7 +69,7 @@ PostgreSQL metrics are read from [postgres_exporter](https://github.com/promethe
 
 `--source` is `live` (the default), `snapshots` or `prometheus`. `--window` applies to the last two and defaults to `7d`; it takes Go durations and the `d` and `w` suffixes. The report warns when the data covers less than 90% of the window. Confidence is low when the data covers less than 24 hours; data that misses 24 hours by no more than one usual sampling interval, and by no more than 15 minutes, passes, and the report still shows the span it covers. Local snapshots also use the last one taken before the window when it is no further from it than one usual sampling interval.
 
-Each counter is covered only by the intervals that have it at both ends. A counter seen for less than 90% of the time of the best covered one is left out with a warning, and the covered span is the shortest among the rest.
+Each counter is covered only by the intervals that have it at both ends. A counter seen for less than 90% of the time of the best covered one is left out with a warning, and the covered span is the shortest among the rest. Rules treat a left-out counter as unknown, not as zero.
 
 ### Restarts and resets
 

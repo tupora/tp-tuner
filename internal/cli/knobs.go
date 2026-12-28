@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tupora/tp-tuner/internal/knobs"
+	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
 func init() { Register(newKnobsCmd) }
@@ -58,5 +59,5 @@ func bound(v *float64) string {
 	if v == nil {
 		return "-"
 	}
-	return fmt.Sprintf("%g", *v)
+	return recommend.FormatNumber(*v)
 }

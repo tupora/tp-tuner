@@ -24,7 +24,7 @@ func TestKnobsList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"shared_buffers", "work_mem", "max_wal_size", "fsync"} {
+	for _, want := range []string{"shared_buffers", "work_mem", "max_wal_size", "fsync", "4194304"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output misses %s:\n%s", want, out)
 		}

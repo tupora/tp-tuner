@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"cmp"
 	"math"
 	"strconv"
 	"time"
@@ -44,14 +45,15 @@ type proposal struct {
 }
 
 // build turns a proposal into a recommendation using the catalog. It returns
-// nothing when the knob is unknown or the value would not change.
+// nothing when the knob is unknown, the value would not change, or the catalog
+// bounds would move it the other way from what the rule wanted.
 func build(in rules.Input, p proposal) []recommend.Recommendation {
 	k, ok := in.Catalog.Get(p.knob, in.Version)
 	if !ok {
 		return nil
 	}
 	want := k.Clamp(p.want)
-	if want == p.current {
+	if want == p.current || cmp.Compare(want, p.current) != cmp.Compare(p.want, p.current) {
 		return nil
 	}
 	restart := k.Reload == knobs.ReloadRestart

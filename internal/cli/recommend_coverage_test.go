@@ -106,6 +106,48 @@ func TestRecommendSnapshotsDayBoundary(t *testing.T) {
 	}
 }
 
+// A step of the collecting machine's clock must not turn an hour of data into a
+// day: the uptime of the same server process still says one hour.
+func TestRecommendSnapshotsClockStep(t *testing.T) {
+	server := engine.Identity{ID: "7", Endpoint: "db:5432", Role: engine.RolePrimary, Instance: "start-1"}
+	a := fake.New()
+	a.Info.Server = server
+	useFake(t, a)
+
+	path := filepath.Join(t.TempDir(), "snapshots.db")
+	t.Setenv(store.EnvPath, path)
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := growing(time.Hour)
+	for age := time.Hour; age >= 0; age -= time.Minute {
+		collected := now().Add(-age)
+		if age > 30*time.Minute {
+			collected = collected.Add(-23 * time.Hour)
+		}
+		snap := engine.Snapshot{
+			Metrics: metrics(age), Server: server,
+			CollectedAt: collected, Uptime: 1000*time.Hour - age,
+		}
+		if err := s.Save(context.Background(), "prod", "postgres", snap, engine.MetricKinds("postgres")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.Close()
+
+	r := recommendJSON(t, "--source", "snapshots")
+	if len(r.Recommendations) == 0 || aboveLow(r) != 0 {
+		t.Errorf("%d recommendations, %d above low", len(r.Recommendations), aboveLow(r))
+	}
+	warnings := strings.Join(r.Warnings, "\n")
+	for _, want := range []string{"observation window is 1h0m0s, under 24h", "disagree in 1 interval(s)"} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("warnings miss %q: %v", want, r.Warnings)
+		}
+	}
+}
+
 // A counter seen for 30 minutes inside 144 hours of samples says nothing about
 // those 144 hours.
 func TestRecommendCounterSeenBriefly(t *testing.T) {

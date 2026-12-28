@@ -154,6 +154,8 @@ func Analyze(s Series) (Analysis, error) {
 	if n > 2 {
 		a.Sampling = median
 	}
+	spans := map[string]time.Duration{} // what each counter's rate divides by
+	skewed := 0
 	for i := 1; i < n; i++ {
 		prev, cur := s.Samples[i-1], s.Samples[i]
 		length := cur.At.Sub(prev.At)
@@ -175,23 +177,29 @@ func Analyze(s Series) (Analysis, error) {
 		case iv.Reset:
 			a.Resets++
 		default:
-			a.Covered += length
+			short, long := measure(prev, cur)
+			if long-short > restartTolerance+long/1000 {
+				skewed++
+			}
+			short = max(short, 0)
+			a.Covered += short
 			iv.Delta, iv.Rate = map[string]float64{}, map[string]float64{}
 			for name, value := range cur.Metrics {
 				before, ok := prev.Metrics[name]
-				if !ok || s.Kinds[name] != engine.MetricCounter || length <= 0 {
+				if !ok || s.Kinds[name] != engine.MetricCounter || long <= 0 {
 					continue
 				}
 				iv.Delta[name] = value - before
-				iv.Rate[name] = (value - before) / length.Seconds()
+				iv.Rate[name] = (value - before) / long.Seconds()
 				a.Totals[name] += value - before
-				a.Coverage[name] += length
+				a.Coverage[name] += short
+				spans[name] += long
 			}
 		}
 		a.Intervals = append(a.Intervals, iv)
 	}
-	for name, covered := range a.Coverage {
-		a.Rates[name] = a.Totals[name] / covered.Seconds()
+	for name, span := range spans {
+		a.Rates[name] = a.Totals[name] / span.Seconds()
 	}
 
 	if skipped := a.Restarts + a.Resets; skipped > 0 {
@@ -202,6 +210,10 @@ func Analyze(s Series) (Analysis, error) {
 	if a.Gaps > 0 {
 		a.Warnings = append(a.Warnings, fmt.Sprintf(
 			"%d interval(s) are gaps longer than %d times the usual sampling interval", a.Gaps, gapFactor))
+	}
+	if skewed > 0 {
+		a.Warnings = append(a.Warnings, fmt.Sprintf(
+			"the clock and the server uptime disagree in %d interval(s): the shorter length was used", skewed))
 	}
 	a.partial(slices.Sorted(maps.Keys(counters)))
 	if n := len(undeclared); n > 0 {
@@ -276,6 +288,19 @@ func medianInterval(samples []Sample) time.Duration {
 		return lengths[mid]
 	}
 	return (lengths[mid-1] + lengths[mid]) / 2
+}
+
+// measure returns the shorter and the longer length of the interval between two
+// samples. The clock of the collecting machine can be stepped and the uptime of
+// one server process cannot, so where both tell the length, coverage takes the
+// shorter and rates the longer: neither is then inflated.
+func measure(prev, cur Sample) (short, long time.Duration) {
+	length := cur.At.Sub(prev.At)
+	if prev.Server.Instance == "" || prev.Server.Instance != cur.Server.Instance || prev.Uptime <= 0 || cur.Uptime <= 0 {
+		return length, length
+	}
+	up := cur.Uptime - prev.Uptime
+	return min(length, up), max(length, up)
 }
 
 // restarted reports whether the two samples saw different server processes.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -177,7 +178,7 @@ func TestAnalyzeInstance(t *testing.T) {
 	}{
 		"other process, same uptime":   {"a", "b", time.Hour + time.Minute, 1},
 		"a microsecond apart":          {"10:00:00.000001", "10:00:00.000002", time.Hour + time.Minute, 1},
-		"same process, clock stepped":  {"a", "a", time.Second, 0},
+		"same process, clock stepped":  {"a", "a", time.Hour + time.Second, 0},
 		"one missing, uptime moved":    {"a", "", time.Second, 1},
 		"one missing, uptime in step":  {"", "b", time.Hour + time.Minute, 0},
 		"both missing, uptime in step": {"", "", time.Hour + time.Minute, 0},
@@ -190,6 +191,66 @@ func TestAnalyzeInstance(t *testing.T) {
 		}
 		if a.Restarts != tc.restarts {
 			t.Errorf("%s: restarts = %d, want %d", name, a.Restarts, tc.restarts)
+		}
+	}
+}
+
+func TestAnalyzeClockAgainstUptime(t *testing.T) {
+	sample := func(at, uptime time.Duration, v float64) Sample {
+		return Sample{At: t0.Add(at), Uptime: time.Hour + uptime, Metrics: c(v),
+			Server: engine.Identity{Instance: "a"}}
+	}
+	const m, s = time.Minute, time.Second
+	for name, tc := range map[string]struct {
+		samples       []Sample
+		covered       time.Duration
+		rate          float64
+		intervalRates []float64 // of the intervals that have one
+		disagree      bool
+	}{
+		"clock stepped forward 23h": {
+			[]Sample{sample(0, 0, 0), sample(30*m, 30*m, 1800), sample(24*time.Hour, 60*m, 3600)},
+			time.Hour, 3600.0 / 86400, []float64{1, 1800.0 / 84600}, true,
+		},
+		"clock stepped back": {
+			[]Sample{sample(0, 0, 0), sample(10*m, 30*m, 1800), sample(40*m, 60*m, 3600)},
+			40 * m, 1, []float64{1, 1}, true,
+		},
+		"a few seconds apart": {
+			[]Sample{sample(0, 0, 0), sample(m, 57*s, 60), sample(2*m, 121*s, 124)},
+			117 * s, 1, []float64{1, 1}, false,
+		},
+		"same millisecond": {
+			[]Sample{sample(0, 0, 0), sample(0, 0, 0), sample(m, m, 60)},
+			m, 1, []float64{1}, false,
+		},
+		"same millisecond, uptime moved": {
+			[]Sample{sample(0, 0, 0), sample(0, time.Millisecond, 1)},
+			0, 1000, []float64{1000}, false,
+		},
+	} {
+		a, err := Analyze(Series{Kinds: kinds, Samples: tc.samples})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Covered != tc.covered || a.Coverage["c"] != tc.covered {
+			t.Errorf("%s: covered %v, coverage %v, want %v", name, a.Covered, a.Coverage, tc.covered)
+		}
+		if !maps.Equal(a.Rates, c(tc.rate)) {
+			t.Errorf("%s: rates = %v, want %v", name, a.Rates, tc.rate)
+		}
+		var got []float64
+		for _, iv := range a.Intervals {
+			if rate, ok := iv.Rate["c"]; ok {
+				got = append(got, rate)
+			}
+		}
+		if !slices.Equal(got, tc.intervalRates) {
+			t.Errorf("%s: interval rates = %v, want %v", name, got, tc.intervalRates)
+		}
+		warned := strings.Contains(strings.Join(a.Warnings, "\n"), "disagree in 1 interval(s)")
+		if warned != tc.disagree {
+			t.Errorf("%s: warnings = %v", name, a.Warnings)
 		}
 	}
 }

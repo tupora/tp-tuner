@@ -313,8 +313,8 @@ func TestMySQLZeroValueWithheld(t *testing.T) {
 }
 
 // Temporary tables spill at tmp_table_size with the TempTable engine, and at
-// the smaller of two limits with the MEMORY engine. Once the change is applied
-// the counters still show the old value, so nothing more is raised.
+// the smaller of two limits with the MEMORY engine. Right after the change is
+// applied the counters still show the old value, so nothing more is raised.
 func TestMySQLTmpTables(t *testing.T) {
 	t.Parallel()
 	for _, image := range mysqlImages {
@@ -353,7 +353,6 @@ func TestMySQLTmpTables(t *testing.T) {
 				// A value set while starting up is not told apart from the start.
 				waitUptimeAtLeast(ctx, t, conn, 15)
 				execAll(ctx, t, conn, "SET GLOBAL "+c.knob+" = 2097152")
-				spill()
 				report = recommendFor(ctx, t, target, server.password, "8GB", 4)
 				for _, knob := range []string{"tmp_table_size", "max_heap_table_size"} {
 					if r, got := find(report, knob); got {

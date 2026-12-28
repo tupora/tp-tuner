@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/engine/fake"
+	"github.com/tupora/tp-tuner/internal/recommend"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+// useFake points the CLI at a fake adapter behind a remote PostgreSQL target
+// named "prod".
+func useFake(t *testing.T, a *fake.Adapter) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	err := config.Save(path, &config.Config{Targets: map[string]config.Target{
+		"prod": {Engine: "postgres", Host: "db.example.com"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvPath, path)
+	oldOpen, oldNow := openAdapter, now
+	t.Cleanup(func() { openAdapter, now = oldOpen, oldNow })
+	openAdapter = func(context.Context, string, engine.Params) (engine.Adapter, error) { return a, nil }
+	now = func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+}
+
+var hostArgs = []string{"--ram", "8GB", "--cpus", "4", "--storage", "ssd"}
+
+func TestRecommendGolden(t *testing.T) {
+	useFake(t, fake.New())
+	out, err := run(t, append([]string{"recommend", "prod"}, hostArgs...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const golden = "testdata/recommend.table.golden"
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != string(want) {
+		t.Fatalf("output differs from %s (run with -update):\n%s", golden, out)
+	}
+}
+
+func TestRecommendManagedAndYoungServer(t *testing.T) {
+	a := fake.New()
+	a.Info.ManagedService = "Amazon RDS/Aurora"
+	a.Info.MissingPrivileges = []engine.Privilege{{Name: "pg_read_all_stats", Detail: "d"}}
+	a.Snapshot.Uptime = time.Hour
+	useFake(t, a)
+	out, err := run(t, append([]string{"recommend", "prod", "--format", "json"}, hostArgs...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r recommend.Report
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Recommendations) == 0 {
+		t.Fatal("no recommendations")
+	}
+	for _, rec := range r.Recommendations {
+		if rec.ApplyMethod != recommend.ApplyAdviceOnly || rec.Confidence != recommend.ConfidenceLow {
+			t.Errorf("%s: %s, %s", rec.Knob, rec.ApplyMethod, rec.Confidence)
+		}
+	}
+	all := strings.Join(r.Warnings, "\n")
+	for _, want := range []string{"pg_read_all_stats", "under 24h", "managed service"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("warnings miss %q: %v", want, r.Warnings)
+		}
+	}
+}
+
+func TestRecommendErrors(t *testing.T) {
+	useFake(t, fake.New())
+	cases := map[string][]string{
+		"--ram":             {"recommend", "prod", "--cpus", "4"},
+		"unknown format":    {"recommend", "prod", "--format", "xml"},
+		"unknown profile":   {"recommend", "prod", "--profile", "batch"},
+		"not defined":       {"recommend", "staging"},
+		"unknown flag: --s": {"recommend", "prod", "--source", "live"},
+		"unknown flag: --w": {"recommend", "prod", "--window", "7d"},
+	}
+	for want, args := range cases {
+		if _, err := run(t, args...); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: err = %v, want %q", args, err, want)
+		}
+	}
+}
+
+func TestInspectNamesMissingPrivileges(t *testing.T) {
+	a := fake.New()
+	a.Info.MissingPrivileges = []engine.Privilege{
+		{Name: "pg_read_all_stats", Detail: "stats"},
+		{Name: "pg_read_all_settings", Detail: "settings"},
+		{Name: "pg_stat_statements", Detail: "extension"},
+	}
+	useFake(t, a)
+	out, err := run(t, "inspect", "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Connection:      ok", "16.4", "primary", "Replicas:        1",
+		"  - pg_read_all_stats: stats", "  - pg_read_all_settings: settings", "  - pg_stat_statements: extension"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output misses %q:\n%s", want, out)
+		}
+	}
+
+	a.Info.MissingPrivileges = nil
+	if out, err = run(t, "inspect", "prod"); err != nil || !strings.Contains(out, "Missing privileges: none") {
+		t.Fatalf("out = %s, err = %v", out, err)
+	}
+}

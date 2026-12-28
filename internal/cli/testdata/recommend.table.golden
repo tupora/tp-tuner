@@ -1,0 +1,60 @@
+Target: prod (postgres 16.4)
+Generated: 2026-01-01T00:00:00Z
+
+KNOB                             CURRENT  RECOMMENDED  UNIT  CONFIDENCE  RISK     RESTART  APPLY
+autovacuum_analyze_scale_factor  0.1      0.05         -     medium      safe     no       alter-system
+autovacuum_vacuum_cost_limit     200      400          -     medium      caution  no       alter-system
+autovacuum_vacuum_scale_factor   0.2      0.1          -     medium      safe     no       alter-system
+effective_cache_size             4096     6144         MB    medium      safe     no       alter-system
+maintenance_work_mem             64       128          MB    medium      safe     no       alter-system
+shared_buffers                   128      256          MB    high        caution  yes      alter-system
+work_mem                         4096     8192         kB    medium      caution  no       alter-system
+max_parallel_workers             8        4            -     medium      safe     no       alter-system
+effective_io_concurrency         1        2            -     medium      safe     no       alter-system
+random_page_cost                 4        2            -     medium      safe     no       alter-system
+checkpoint_completion_target     0.5      0.9          -     medium      safe     no       alter-system
+max_wal_size                     1024     2048         MB    high        safe     no       alter-system
+
+Details:
+autovacuum_analyze_scale_factor: tables with many updates and deletes should be analyzed sooner
+  evidence: pg_stat_database.tup_updated = 300000 (since server start 72h0m0s ago)
+  evidence: pg_stat_database.tup_deleted = 50000 (since server start 72h0m0s ago)
+autovacuum_vacuum_cost_limit: fast storage lets autovacuum do more work between pauses
+  evidence: pg_stat_database.tup_updated = 300000 (since server start 72h0m0s ago)
+  evidence: pg_stat_database.tup_deleted = 50000 (since server start 72h0m0s ago)
+  evidence: host.storage = ssd (current)
+  note: autovacuum_vacuum_cost_limit is -1; the current value shown is vacuum_cost_limit
+  note: capped to 2x per run; the target is 1000, run again after applying
+autovacuum_vacuum_scale_factor: tables with many updates and deletes should be vacuumed sooner
+  evidence: pg_stat_database.tup_updated = 300000 (since server start 72h0m0s ago)
+  evidence: pg_stat_database.tup_deleted = 50000 (since server start 72h0m0s ago)
+  note: capped to 2x per run; the target is 0.05, run again after applying
+effective_cache_size: effective_cache_size should reflect the RAM available for caching, about 75% on a dedicated server
+  evidence: host.ram_mb = 8192 (current)
+maintenance_work_mem: more memory speeds up VACUUM and index builds
+  evidence: host.ram_mb = 8192 (current)
+  evidence: autovacuum_max_workers = 3 (current)
+  note: capped to 2x per run; the target is 512, run again after applying
+shared_buffers: shared_buffers should be about 25% of RAM; the buffer cache hit ratio is below 99%
+  evidence: host.ram_mb = 8192 (current)
+  evidence: cache_hit_ratio = 0.9 (since server start 72h0m0s ago)
+  note: capped to 2x per run; the target is 2048, run again after applying
+work_mem: queries spill sorts or hashes to temporary files
+  evidence: pg_stat_database.temp_files = 200 (since server start 72h0m0s ago)
+  evidence: pg_stat_database.temp_bytes = 4294967296 (since server start 72h0m0s ago)
+  note: capped to 2x per run; the target is 20971, run again after applying
+max_parallel_workers: parallel query workers should match the CPU count (profile: oltp)
+  evidence: host.cpus = 4 (current)
+effective_io_concurrency: effective_io_concurrency should match the parallel reads ssd storage can serve
+  evidence: host.storage = ssd (current)
+  note: capped to 2x per run; the target is 200, run again after applying
+random_page_cost: random_page_cost should match the cost of random reads on ssd storage
+  evidence: host.storage = ssd (current)
+  note: capped to 2x per run; the target is 1.1, run again after applying
+checkpoint_completion_target: spreading checkpoint writes over the interval smooths I/O
+  evidence: pg_stat_checkpointer.num_requested = 40 (since server start 72h0m0s ago)
+  evidence: pg_stat_checkpointer.num_timed = 60 (since server start 72h0m0s ago)
+max_wal_size: checkpoints are requested before checkpoint_timeout, so WAL fills up too fast
+  evidence: pg_stat_checkpointer.num_requested = 40 (since server start 72h0m0s ago)
+  evidence: pg_stat_checkpointer.num_timed = 60 (since server start 72h0m0s ago)
+  evidence: pg_stat_wal.wal_bytes = 21474836480 (since server start 72h0m0s ago)

@@ -141,7 +141,7 @@ func guardMemory(recs []recommend.Recommendation, c Context) ([]recommend.Recomm
 		}
 		warnings = append(warnings, fmt.Sprintf(
 			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM); review %s",
-			total()/(1<<20), budget/(1<<20), ratio, behindExcess(terms, total()-budget)))
+			total()/(1<<20), budget/(1<<20), ratio, behindExcess(terms, budget, total()-budget)))
 	}
 	return recs, warnings
 }
@@ -152,16 +152,15 @@ type budgetTerm struct {
 	bytes    float64
 }
 
-// behindExcess names the terms that account for the excess: each one that is
-// at least as large, or else the largest ones that together are.
-func behindExcess(terms []budgetTerm, excess float64) string {
+// behindExcess names the terms worth reviewing, largest first: each one that
+// takes at least a quarter of the budget or is as large as the excess. With
+// three terms over budget, the largest always does.
+func behindExcess(terms []budgetTerm, budget, excess float64) string {
 	slices.SortStableFunc(terms, func(a, b budgetTerm) int { return cmp.Compare(b.bytes, a.bytes) })
 	var names []string
-	var covered float64
 	for _, t := range terms {
-		if covered < excess || t.bytes >= excess {
+		if t.bytes >= min(budget/4, excess) {
 			names = append(names, fmt.Sprintf("%s (%.0f MB)", t.settings, t.bytes/(1<<20)))
-			covered += t.bytes
 		}
 	}
 	return strings.Join(names, ", ")

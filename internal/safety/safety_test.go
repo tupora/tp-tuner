@@ -364,7 +364,11 @@ func TestMemoryBudgetWarningNamesTheExcess(t *testing.T) {
 			"max_connections and work_mem (10000 MB)"},
 		// No single term covers the excess: 4096 + 3200 + 3072 MB.
 		{"several", map[string]string{"shared_buffers": "524288", "work_mem": "32768", "autovacuum_work_mem": "1048576"},
-			"shared_buffers (4096 MB), max_connections and work_mem (3200 MB)"},
+			"shared_buffers (4096 MB), max_connections and work_mem (3200 MB), " +
+				"autovacuum_max_workers and autovacuum_work_mem (3072 MB)"},
+		// 128 + 6000 + 192 MB: a small term that alone covers the excess counts.
+		{"small but enough", map[string]string{"work_mem": "61440"},
+			"max_connections and work_mem (6000 MB), autovacuum_max_workers and maintenance_work_mem (192 MB)"},
 	} {
 		if got := review(tc.set); got != tc.want {
 			t.Errorf("%s: review %q, want %q", tc.name, got, tc.want)

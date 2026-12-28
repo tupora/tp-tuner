@@ -76,6 +76,24 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	return &Adapter{q: pgxQuerier{conn}, host: cfg.Host, now: time.Now, close: conn.Close}, nil
 }
 
+// TargetHost returns the host the driver would connect to, taking PGHOST and
+// service files into account. When it may try several, one that is not this
+// machine is preferred.
+func TargetHost(p engine.Params) (string, error) {
+	cfg, err := pgx.ParseConfig(connString(p))
+	if err != nil {
+		return "", fmt.Errorf("postgres connection settings: %w", err)
+	}
+	if hostinfo.IsLocal(cfg.Host) {
+		for _, f := range cfg.Fallbacks {
+			if !hostinfo.IsLocal(f.Host) {
+				return f.Host, nil
+			}
+		}
+	}
+	return cfg.Host, nil
+}
+
 // connConfig parses the connection settings. When the target sets no sslmode,
 // TLS is required for any server that is not on this machine, because the
 // driver's default would fall back to sending the password unencrypted.

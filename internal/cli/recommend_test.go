@@ -200,3 +200,31 @@ func TestRecommendYoungStatisticsSource(t *testing.T) {
 		t.Errorf("warnings = %v", r.Warnings)
 	}
 }
+
+// The driver also takes the host from a service file.
+func TestServiceFileHostIsNotTreatedAsLocal(t *testing.T) {
+	for name, host := range map[string]string{
+		"remote":              "db.example.com",
+		"remote in host list": "localhost,db.example.com",
+	} {
+		t.Run(name, func(t *testing.T) {
+			useFake(t, fake.New())
+			err := config.Save(os.Getenv(config.EnvPath), &config.Config{Targets: map[string]config.Target{"svc": {Engine: "postgres"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			services := filepath.Join(t.TempDir(), "pg_service.conf")
+			if err := os.WriteFile(services, []byte("[prod]\nhost="+host+"\nuser=u\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("PGHOST", "")
+			t.Setenv("PGSERVICE", "prod")
+			t.Setenv("PGSERVICEFILE", services)
+			_, err = run(t, "recommend", "svc")
+			if err == nil || !strings.Contains(err.Error(), `"db.example.com"`) || !strings.Contains(err.Error(), "--ram and --cpus") {
+				t.Fatalf("err = %v, want it to name the host, --ram and --cpus", err)
+			}
+		})
+	}
+}

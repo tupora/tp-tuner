@@ -4,12 +4,17 @@ package postgres
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -222,5 +227,118 @@ func TestConnStringOmitsPassword(t *testing.T) {
 	want := `host='h' port='5433' user='o\'brien' dbname='d' sslmode='require'`
 	if got != want {
 		t.Fatalf("connString = %s", got)
+	}
+}
+
+// isolatePGEnv keeps the developer's libpq environment and files out of a test.
+func isolatePGEnv(t *testing.T) {
+	t.Helper()
+	// pgx ignores empty environment settings.
+	for _, name := range []string{"PGHOST", "PGPORT", "PGSSLMODE", "PGSSLROOTCERT", "PGSERVICE", "PGPASSWORD"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("HOME", t.TempDir())
+}
+
+// tlsModes describes each connection attempt of cfg as "tls" or "plain".
+func tlsModes(cfg *pgx.ConnConfig) []string {
+	mode := func(c *tls.Config) string {
+		if c == nil {
+			return "plain"
+		}
+		return "tls"
+	}
+	modes := []string{mode(cfg.TLSConfig)}
+	for _, f := range cfg.Fallbacks {
+		modes = append(modes, mode(f.TLSConfig))
+	}
+	return modes
+}
+
+func TestConnConfigTLS(t *testing.T) {
+	prefer := []string{"tls", "plain"}
+	require := []string{"tls"}
+	disable := []string{"plain"}
+	cases := []struct {
+		name      string
+		host      string
+		sslmode   string
+		pgHost    string
+		pgSSLMode string
+		want      []string
+	}{
+		{name: "remote name", host: "db.example.com", want: require},
+		{name: "remote address", host: "10.0.0.5", want: require},
+		{name: "remote from PGHOST", pgHost: "db.example.com", want: require},
+		{name: "remote in a host list", host: "localhost,db.example.com", want: []string{"tls", "tls"}},
+		{name: "localhost", host: "localhost", want: prefer},
+		{name: "loopback", host: "127.0.0.1", want: prefer},
+		{name: "unix socket", host: "/var/run/postgresql", want: disable},
+		{name: "local from PGHOST", pgHost: "127.0.0.1", want: prefer},
+		{name: "explicit disable", host: "db.example.com", sslmode: "disable", want: disable},
+		{name: "explicit prefer", host: "db.example.com", sslmode: "prefer", want: prefer},
+		{name: "PGSSLMODE disable", host: "db.example.com", pgSSLMode: "disable", want: require},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			isolatePGEnv(t)
+			t.Setenv("PGHOST", c.pgHost)
+			t.Setenv("PGSSLMODE", c.pgSSLMode)
+			cfg, err := connConfig(engine.Params{Host: c.host, User: "u", SSLMode: c.sslmode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tlsModes(cfg); !slices.Equal(got, c.want) {
+				t.Errorf("attempts = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestConnConfigKeepsStricterEnvironmentMode(t *testing.T) {
+	isolatePGEnv(t)
+	t.Setenv("PGSSLMODE", "verify-full")
+	cfg, err := connConfig(engine.Params{Host: "db.example.com", User: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.example.com" {
+		t.Fatalf("TLS config = %+v, want full verification", cfg.TLSConfig)
+	}
+}
+
+func TestOpenServerWithoutTLS(t *testing.T) {
+	isolatePGEnv(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	// Answer the TLS request with "N", as a server without TLS does.
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := io.ReadFull(conn, make([]byte, 8)); err == nil {
+			_, _ = conn.Write([]byte("N"))
+		}
+	}()
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	_, err = Open(context.Background(), engine.Params{
+		Host: "127.0.0.1", Port: port, User: "u", SSLMode: "require", Password: "hunter2",
+	})
+	if err == nil {
+		t.Fatal("want error")
+	}
+	for _, want := range []string{"does not offer TLS", "sslmode: disable"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("error contains the password: %v", err)
 	}
 }

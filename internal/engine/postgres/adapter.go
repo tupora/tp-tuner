@@ -7,12 +7,15 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/hostinfo"
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
@@ -51,7 +54,7 @@ var _ engine.Adapter = (*Adapter)(nil)
 
 // Open connects to the server. The session is read-only.
 func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
-	cfg, err := pgx.ParseConfig(connString(p))
+	cfg, err := connConfig(p)
 	if err != nil {
 		return nil, fmt.Errorf("postgres connection settings: %w", err)
 	}
@@ -67,9 +70,44 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	}
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("connect to postgres: %w", err)
+		return nil, connectError(err)
 	}
 	return &Adapter{q: pgxQuerier{conn}, host: cfg.Host, now: time.Now, close: conn.Close}, nil
+}
+
+// connConfig parses the connection settings. When the target sets no sslmode,
+// TLS is required for any server that is not on this machine, because the
+// driver's default would fall back to sending the password unencrypted.
+func connConfig(p engine.Params) (*pgx.ConnConfig, error) {
+	cfg, err := pgx.ParseConfig(connString(p))
+	if err != nil || p.SSLMode != "" || !remotePlaintext(cfg) {
+		return cfg, err
+	}
+	p.SSLMode = "require"
+	return pgx.ParseConfig(connString(p))
+}
+
+// remotePlaintext reports whether cfg may connect to another machine without
+// TLS. It looks at the hosts the driver resolved, so that PGHOST and service
+// files are covered. A stricter mode from the environment, such as
+// PGSSLMODE=verify-full, never connects in plain text and so is kept.
+func remotePlaintext(cfg *pgx.ConnConfig) bool {
+	if cfg.TLSConfig == nil && !hostinfo.IsLocal(cfg.Host) {
+		return true
+	}
+	return slices.ContainsFunc(cfg.Fallbacks, func(f *pgconn.FallbackConfig) bool {
+		return f.TLSConfig == nil && !hostinfo.IsLocal(f.Host)
+	})
+}
+
+// connectError explains how to opt out when the server does not offer TLS.
+func connectError(err error) error {
+	// pgx has no sentinel error for this case.
+	if strings.Contains(err.Error(), "server refused TLS connection") {
+		return fmt.Errorf("connect to postgres: the server does not offer TLS; enable TLS on the server, "+
+			"or set sslmode: disable on the target to connect without encryption: %w", err)
+	}
+	return fmt.Errorf("connect to postgres: %w", err)
 }
 
 // connString builds a keyword/value connection string without the password.

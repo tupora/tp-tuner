@@ -73,6 +73,7 @@ func testRecommend(t *testing.T, image string) {
 		t.Errorf("reported version %q, want major %s", report.Version, major)
 	}
 	checkLocalErrors(ctx, t, server, password)
+	checkNoInherit(ctx, t, image, server)
 
 	// Statistics survive a clean restart, so their age is never the uptime.
 	if strings.Contains(out, "since server start") {
@@ -181,6 +182,64 @@ func checkLocalErrors(ctx context.Context, t *testing.T, server *pgx.ConnConfig,
 		headline, _, _ := strings.Cut(err.Error(), "\n")
 		if !strings.Contains(headline, want) || strings.Contains(headline, "TLS") {
 			t.Errorf("headline = %q, want %q", headline, want)
+		}
+	}
+}
+
+// checkNoInherit compares what Inspect reports for a NOINHERIT member of
+// pg_monitor with what the server lets it read: PostgreSQL 15 began to require
+// that a predefined role is inherited.
+func checkNoInherit(ctx context.Context, t *testing.T, image string, server *pgx.ConnConfig) {
+	t.Helper()
+	admin, err := pgx.ConnectConfig(ctx, server.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admin.Close(ctx) }()
+	secret := rand.Text()
+	for _, sql := range []string{
+		"CREATE ROLE noinherit LOGIN NOINHERIT PASSWORD '" + secret + "'",
+		"GRANT pg_monitor TO noinherit",
+	} {
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := server.Copy()
+	cfg.User, cfg.Password = "noinherit", secret
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+	var libraries string
+	readable := conn.QueryRow(ctx, "SHOW shared_preload_libraries").Scan(&libraries) == nil
+	if want := image == "postgres:13" || image == "postgres:14"; readable != want {
+		t.Errorf("restricted setting readable = %v, want %v", readable, want)
+	}
+
+	a, err := engine.Open(ctx, "postgres", engine.Params{
+		Host: server.Host, Port: int(server.Port),
+		User: cfg.User, Database: "app", SSLMode: "disable", Password: secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := a.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
+	}
+	info, err := a.Inspect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing []string
+	for _, p := range info.MissingPrivileges {
+		missing = append(missing, p.Name)
+	}
+	for _, name := range []string{"pg_read_all_stats", "pg_read_all_settings"} {
+		if got := slices.Contains(missing, name); got == readable {
+			t.Errorf("%s reported missing = %v, server lets the role read = %v", name, got, readable)
 		}
 	}
 }

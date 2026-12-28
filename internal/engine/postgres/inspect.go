@@ -14,8 +14,12 @@ const (
 	topologySQL = `SELECT pg_is_in_recovery() AS in_recovery,
        (SELECT count(*) FROM pg_stat_replication)::float8 AS replicas`
 
-	rolesSQL = `SELECT pg_has_role(current_user, 'pg_read_all_stats', 'member') AS pg_read_all_stats,
-       pg_has_role(current_user, 'pg_read_all_settings', 'member') AS pg_read_all_settings`
+	// PostgreSQL 15 began to require that a predefined role is inherited.
+	// Before that membership was enough, also for a NOINHERIT role.
+	rolesSQL = `SELECT pg_has_role(current_user, 'pg_read_all_stats', mode) AS pg_read_all_stats,
+       pg_has_role(current_user, 'pg_read_all_settings', mode) AS pg_read_all_settings
+FROM (SELECT CASE WHEN current_setting('server_version_num')::int >= 150000
+                  THEN 'usage' ELSE 'member' END AS mode) AS check_mode`
 
 	managedSQL = `SELECT name FROM pg_settings
 WHERE name LIKE 'rds.%' OR name LIKE 'cloudsql.%' OR name LIKE 'azure.%'

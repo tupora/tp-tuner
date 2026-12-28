@@ -32,6 +32,8 @@ type recommendOptions struct {
 	profile         string
 	host            hostinfo.Flags
 	allowDurability bool
+	source          string
+	window          string
 }
 
 func newRecommendCmd() *cobra.Command {
@@ -47,6 +49,17 @@ func newRecommendCmd() *cobra.Command {
 			profiles := []string{rules.ProfileAuto, rules.ProfileOLTP, rules.ProfileOLAP, rules.ProfileMixed}
 			if !slices.Contains(profiles, o.profile) {
 				return fmt.Errorf("unknown profile %q (want %s)", o.profile, strings.Join(profiles, ", "))
+			}
+			sources := []string{sourceLive, sourceSnapshots, sourcePrometheus}
+			if !slices.Contains(sources, o.source) {
+				return fmt.Errorf("unknown source %q (want %s)", o.source, strings.Join(sources, ", "))
+			}
+			switch {
+			case o.source == sourceLive && cmd.Flags().Changed("window"):
+				return fmt.Errorf("--window applies to history only: --source %s reads the counters as they are now; "+
+					"use --source %s or %s", sourceLive, sourceSnapshots, sourcePrometheus)
+			case o.source != sourceLive && !cmd.Flags().Changed("window"):
+				o.window = defaultWindow
 			}
 			t, err := loadTarget(args[0])
 			if err != nil {
@@ -66,6 +79,8 @@ func newRecommendCmd() *cobra.Command {
 	f.IntVar(&o.host.CPUs, "cpus", 0, "CPU count of the database host")
 	f.StringVar(&o.host.Storage, "storage", "", "storage type of the database host: ssd, nvme or hdd")
 	f.BoolVar(&o.allowDurability, "allow-durability-tradeoffs", false, "allow recommendations that trade durability for speed")
+	f.StringVar(&o.source, "source", sourceLive, "where metrics come from: live, snapshots or prometheus")
+	f.StringVar(&o.window, "window", "", "history to analyze with --source snapshots or prometheus (default "+defaultWindow+")")
 	return cmd
 }
 
@@ -86,6 +101,14 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	if err != nil {
 		return r, err
 	}
+	// Opened before connecting so that a bad source fails fast.
+	var hist *historyInput
+	if o.source != sourceLive {
+		if hist, err = openHistory(o.source, name, t, o.window); err != nil {
+			return r, err
+		}
+		defer hist.close()
+	}
 	a, done, err := connect(ctx, t)
 	if err != nil {
 		return r, err
@@ -100,7 +123,12 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	if err != nil {
 		return r, err
 	}
-	snap, err := a.Collect(ctx)
+	// The settings are always read live; the metrics may come from history.
+	read := a.Collect
+	if hist != nil {
+		read = hist.read
+	}
+	snap, err := read(ctx)
 	if err != nil {
 		return r, err
 	}
@@ -122,9 +150,15 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	for setting, s := range conf.Settings {
 		current[setting] = safety.Setting{Value: s.Value, Unit: s.Unit}
 	}
+	// For history the guardrails judge the span the data covers, not the age
+	// of the server or the window that was asked for.
+	uptime, window := snap.Uptime, snap.Window
+	if snap.Covered > 0 {
+		uptime, window = snap.Covered, 0
+	}
 	recs, guardWarnings := safety.Apply(recs, safety.Context{
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
-		RAMRatio: t.RAMRatio, Uptime: snap.Uptime, Window: snap.Window,
+		RAMRatio: t.RAMRatio, Uptime: uptime, Window: window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
 	})
 

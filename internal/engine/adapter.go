@@ -57,6 +57,16 @@ type InspectResult struct {
 	MissingPrivileges []Privilege
 	Uptime            time.Duration
 	Server            Identity // the connected server
+	// Predecessors are the IDs of servers whose data this one continues. Only
+	// engines whose replicas have IDs of their own need them.
+	Predecessors []string
+}
+
+// Level says since when the samples of a history show a gauge at its last
+// value.
+type Level struct {
+	Since time.Time // the first sample of the unbroken run at that value
+	Other time.Time // the last sample at another value; zero when there is none
 }
 
 // Snapshot is a set of metrics read at one point in time.
@@ -81,6 +91,8 @@ type Snapshot struct {
 	// Sampling is set by history sources: the usual time between the samples
 	// behind Covered.
 	Sampling time.Duration
+	// Levels is set by history sources, for each gauge.
+	Levels map[string]Level
 	// Windows holds, per counter source such as "pg_stat_wal", how long its
 	// counters had been accumulating at collection. Zero means the start is
 	// unknown, which caps confidence at medium. A source without an entry is

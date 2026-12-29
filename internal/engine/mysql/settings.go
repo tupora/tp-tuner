@@ -5,7 +5,9 @@ package mysql
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
@@ -30,10 +32,18 @@ WHERE (SET_TIME IS NOT NULL OR VARIABLE_SOURCE <> 'COMPILED')
 	persistedSQL = `SELECT VARIABLE_NAME AS name FROM performance_schema.persisted_variables
 WHERE VARIABLE_NAME IN ('max_heap_table_size', 'tmp_table_size')`
 
+	// setStatementsSQL reads the SET statements that name a temporary table
+	// limit and succeeded at least once, with how long ago each last ran.
+	setStatementsSQL = `SELECT DIGEST_TEXT AS text, UNIX_TIMESTAMP(NOW()) - UNIX_TIMESTAMP(LAST_SEEN) AS age
+FROM performance_schema.events_statements_summary_by_digest
+WHERE DIGEST_TEXT LIKE 'SET %' AND COUNT_STAR > SUM_ERRORS
+  AND (DIGEST_TEXT LIKE '%tmp_table_size%' OR DIGEST_TEXT LIKE '%max_heap_table_size%')`
+
 	// agesUnreadable holds why changeTimes could not read the settings' ages.
 	agesUnreadable = "variables_info.unreadable"
 
-	// persistedUnreadable holds why changeTimes could not read persistedSQL.
+	// persistedUnreadable holds why changeTimes could not read persistedSQL or
+	// setStatementsSQL.
 	persistedUnreadable = "persisted_variables.unreadable"
 
 	// changedAtSuffix marks the settings changeTimes adds.
@@ -42,6 +52,13 @@ WHERE VARIABLE_NAME IN ('max_heap_table_size', 'tmp_table_size')`
 	// tmpLimitDefault is what tmp_table_size and max_heap_table_size start as.
 	tmpLimitDefault = "16777216"
 )
+
+// judgedByRatios are the settings whose rules rest on ratios, which say nothing
+// about a value set after the counters began.
+var judgedByRatios = []string{"max_heap_table_size", "table_open_cache", "thread_cache_size", "tmp_table_size"}
+
+// variablePrefix keys the settings that Collect records as metrics.
+const variablePrefix = "variables."
 
 // byteVariables are reported in bytes. MySQL does not say so itself.
 var byteVariables = []string{
@@ -115,14 +132,66 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 	return c, nil
 }
 
+// assignment matches one assignment to a system variable in the text of a SET
+// digest, with its scope as a keyword or as an @@ prefix.
+var assignment = regexp.MustCompile("(?i)(?:^SET|,)\\s+(?:(GLOBAL|PERSIST|PERSIST_ONLY|SESSION|LOCAL)\\s+|" +
+	"@@(?:(GLOBAL|PERSIST|PERSIST_ONLY|SESSION|LOCAL)\\s*\\.\\s*)?)?`([^`]+)`\\s*:?=")
+
+// setsGlobally lists the variables whose running global value the SET digest
+// changes, in lower case. A keyword also covers the assignments after it that
+// name no scope; an @@ prefix covers only its own. PERSIST_ONLY leaves the
+// running value alone.
+func setsGlobally(digest string) []string {
+	var out []string
+	keyword := ""
+	for _, m := range assignment.FindAllStringSubmatch(digest, -1) {
+		scope := m[2]
+		switch {
+		case m[1] != "":
+			keyword = m[1]
+			scope = keyword
+		case scope == "" && !strings.Contains(m[0], "@@"):
+			scope = keyword
+		}
+		if s := strings.ToUpper(scope); s == "GLOBAL" || s == "PERSIST" {
+			out = append(out, strings.ToLower(m[3]))
+		}
+	}
+	return out
+}
+
+// globalSets returns how many seconds ago each temporary table limit was last
+// set by a SET GLOBAL or SET PERSIST statement the server still has on record.
+func (a *Adapter) globalSets(ctx context.Context) (map[string]float64, error) {
+	rows, err := a.q.Query(ctx, setStatementsSQL)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]float64{}
+	for _, r := range rows {
+		age, ok := number(r["age"])
+		if !ok {
+			continue
+		}
+		for _, name := range setsGlobally(text(r["text"])) {
+			if known, found := out[name]; !found || age < known {
+				out[name] = age
+			}
+		}
+	}
+	return out, nil
+}
+
 // changeTimes records when the settings judged by ratios were set, as
 // "<name>.changed_at" on this machine's clock, the one samples are dated by.
 // The server computes the age, so its own clock and time zone do not matter;
 // Context keeps that age for messages. A value from an option file has no time
 // of its own: it has been in effect since the server started, which a history
-// may reach back beyond. When the ages cannot be read, that is recorded
-// instead, unless Inspect has already named the grant; so is a failure to read
-// which limits were persisted.
+// may reach back beyond. The same goes for a persisted value set before the
+// start: SET PERSIST_ONLY only takes effect there, and the server does not say
+// which of the two it was. A history that saw the value earlier knows better.
+// When the ages cannot be read, that is recorded instead, unless Inspect has
+// already named the grant; so is a failure to read how the limits were set.
 func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config) {
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {
@@ -132,19 +201,26 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 		return
 	}
 	// SET PERSIST, which is how our advice is applied, adds a row here and SET
-	// SESSION never does. If the table cannot be read, any default may be one
-	// that was just applied, and holding back beats raising twice.
+	// SESSION never does. SET GLOBAL leaves its digest. If either cannot be
+	// read, any default may be one that was just applied, and holding back beats
+	// raising twice.
 	persisted := map[string]bool{}
 	kept, keptErr := a.q.Query(ctx, persistedSQL)
 	for _, r := range kept {
 		persisted[text(r["name"])] = true
+	}
+	global, globalErr := a.globalSets(ctx)
+	if keptErr == nil {
+		keptErr = globalErr
 	}
 	if keptErr != nil && (!accessDenied(keptErr) || !a.named([]string{grantPerfSchema})) {
 		c.Settings[persistedUnreadable] = engine.Setting{Value: firstLine(keptErr)}
 	}
 	var uptime float64
 	if row, err := a.one(ctx, uptimeSQL); err == nil {
-		uptime, _ = number(row["Value"])
+		if n, ok := number(row["Value"]); ok {
+			uptime = max(n, 1) // zero is the first second, not unknown
+		}
 	}
 	now := a.now().UTC()
 	for _, r := range rows {
@@ -153,16 +229,20 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 		if !ok {
 			// SET_TIME is NULL.
 			n, ok = uptime, uptime > 0
+		} else if uptime > 0 {
+			n = min(n, uptime)
 		}
 		if !ok {
 			continue
 		}
 		// SET SESSION moves SET_TIME too, and any application may run it. A
-		// global value still at its default, and never persisted, was not
-		// changed by it.
+		// global value at its default that was not persisted was changed only if
+		// a statement says so, and then at the time of that statement.
 		if (name == "tmp_table_size" || name == "max_heap_table_size") && vars[name] == tmpLimitDefault &&
 			keptErr == nil && !persisted[name] {
-			continue
+			if n, ok = global[name]; !ok {
+				continue
+			}
 		}
 		age := seconds(n)
 		c.Settings[name+changedAtSuffix] = engine.Setting{

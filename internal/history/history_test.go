@@ -269,7 +269,7 @@ func TestFilterServer(t *testing.T) {
 		of(2, func(i *engine.Identity) { i.Role = engine.RoleReplica }),
 		of(3, func(i *engine.Identity) { i.ID = "9" }),
 		of(4, func(i *engine.Identity) { i.Instance = "before" }),
-	}}, connected)
+	}}, connected, nil)
 	if len(kept.Samples) != 2 || kept.Samples[1].Metrics["c"] != 4 || excluded != 3 || len(kept.Kinds) != len(kinds) {
 		t.Errorf("kept %+v, excluded %d", kept, excluded)
 	}
@@ -322,5 +322,84 @@ func TestViewSpansFromTheFirstSample(t *testing.T) {
 	view := a.View()
 	if !view.From.Equal(start) {
 		t.Errorf("From = %v, want %v", view.From, start)
+	}
+}
+
+// A failover keeps the history of the earlier primary at the same address, and
+// of no other server.
+func TestFilterServerPredecessor(t *testing.T) {
+	connected := engine.Identity{ID: "b", Endpoint: "db:3306", Role: engine.RolePrimary}
+	old := engine.Identity{ID: "a", Endpoint: "db:3306", Role: engine.RolePrimary}
+	with := func(i engine.Identity, change func(*engine.Identity)) engine.Identity {
+		change(&i)
+		return i
+	}
+	replica := func(i *engine.Identity) { i.Role = engine.RoleReplica }
+	for name, tc := range map[string]struct {
+		sample, connected engine.Identity
+		predecessors      []string
+		kept              bool
+	}{
+		"earlier primary":   {old, connected, []string{"x", "a"}, true},
+		"not a predecessor": {old, connected, []string{"x"}, false},
+		"none known":        {old, connected, nil, false},
+		"another address": {
+			with(old, func(i *engine.Identity) { i.Endpoint = "other:3306" }), connected, []string{"a"}, false,
+		},
+		"taken as a replica":          {with(old, replica), connected, []string{"a"}, false},
+		"replicas behind one address": {with(old, replica), with(connected, replica), []string{"a"}, false},
+	} {
+		sample := at(0, 0, c(1))
+		sample.Server = tc.sample
+		s := Series{Samples: []Sample{sample}, Before: []Sample{sample}}
+		kept, excluded, _ := FilterServer(s, tc.connected, tc.predecessors)
+		if (len(kept.Samples) == 1) != tc.kept || (len(kept.Before) == 1) != tc.kept || (excluded == 0) != tc.kept {
+			t.Errorf("%s: kept %+v, excluded %d", name, kept, excluded)
+		}
+	}
+}
+
+// Two servers started together imply the same start time, yet their counters
+// have nothing to do with each other.
+func TestAnotherServerIsARestart(t *testing.T) {
+	sample := func(m int, id string, value float64) Sample {
+		s := at(m, time.Hour+time.Duration(m)*time.Minute, c(value))
+		s.Server.ID = id
+		return s
+	}
+	a, err := Analyze(Series{Kinds: kinds, Samples: []Sample{
+		sample(0, "a", 10), sample(1, "a", 20), sample(2, "b", 5000), sample(3, "b", 5030),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Restarts != 1 || a.Totals["c"] != 40 {
+		t.Errorf("restarts = %d, totals = %v", a.Restarts, a.Totals)
+	}
+}
+
+func TestLevels(t *testing.T) {
+	g := func(m int, metrics map[string]float64) Sample { return at(m, 0, metrics) }
+	when := func(m int) time.Time { return at(m, 0, nil).At }
+	a, err := Analyze(Series{Kinds: map[string]engine.MetricKind{
+		"steady": engine.MetricGauge, "moved": engine.MetricGauge, "back": engine.MetricGauge,
+		"late": engine.MetricGauge, "count": engine.MetricCounter,
+	}, Samples: []Sample{
+		g(0, map[string]float64{"steady": 1, "moved": 1, "back": 1, "count": 1}),
+		g(1, map[string]float64{"steady": 1, "moved": 1, "back": 2, "count": 1}),
+		g(2, map[string]float64{"steady": 1, "moved": 2, "back": 1, "count": 1, "late": 1}),
+		g(3, map[string]float64{"steady": 1, "moved": 2, "back": 1, "count": 1, "late": 1}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]engine.Level{
+		"steady": {Since: when(0)},
+		"moved":  {Since: when(2), Other: when(1)},
+		"back":   {Since: when(2), Other: when(1)},
+		"late":   {Since: when(2)},
+	}
+	if got := a.View().Levels; !maps.Equal(got, want) {
+		t.Errorf("levels = %+v, want %+v", got, want)
 	}
 }

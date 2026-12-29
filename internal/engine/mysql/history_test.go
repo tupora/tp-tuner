@@ -3,6 +3,7 @@
 package mysql
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -31,5 +32,19 @@ func TestHistoryRestartsByUptime(t *testing.T) {
 	}
 	if a.Restarts != 1 || a.Totals["status.Threads_created"] != 20 {
 		t.Errorf("restarts = %d, totals = %v", a.Restarts, a.Totals)
+	}
+}
+
+// A server in its first second reports an uptime of zero. That is not an
+// unknown one, which would hide the restart.
+func TestCollectInTheFirstSecond(t *testing.T) {
+	q := server("8.4.3")
+	q.results[statusSQL] = rows{variable("Uptime", "0")}
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Uptime != time.Second {
+		t.Errorf("uptime = %v", snap.Uptime)
 	}
 }

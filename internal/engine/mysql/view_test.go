@@ -397,7 +397,7 @@ func TestUnreadableChangeTimesWarn(t *testing.T) {
 // Without the list of persisted limits a default one is held back, so the
 // report says the check was skipped, unless Inspect has named the grant.
 func TestUnreadablePersistedVariablesWarn(t *testing.T) {
-	const want = "could not read which settings were persisted: "
+	const want = "could not read which settings were persisted or set globally: "
 	denied := &mysqldriver.MySQLError{Number: 1142, Message: "SELECT command denied"}
 	for name, c := range map[string]struct {
 		err   error
@@ -442,8 +442,18 @@ func TestPersistedDefaultIsAChange(t *testing.T) {
 		edit    func(*canned)
 		changed bool
 	}{
-		"persisted":   {func(q *canned) { q.results[persistedSQL] = rows{{"name": "tmp_table_size"}} }, true},
-		"unreadable":  {func(q *canned) { q.errs[persistedSQL] = denied }, true},
+		"persisted":             {func(q *canned) { q.results[persistedSQL] = rows{{"name": "tmp_table_size"}} }, true},
+		"unreadable":            {func(q *canned) { q.errs[persistedSQL] = denied }, true},
+		"statements unreadable": {func(q *canned) { q.errs[setStatementsSQL] = denied }, true},
+		"set globally": {func(q *canned) {
+			q.results[setStatementsSQL] = rows{{"text": "SET GLOBAL `tmp_table_size` = ?", "age": "600.5"}}
+		}, true},
+		"set in the session": {func(q *canned) {
+			q.results[setStatementsSQL] = rows{{"text": "SET SESSION `tmp_table_size` = ?", "age": "600.5"}}
+		}, false},
+		"other limit set globally": {func(q *canned) {
+			q.results[setStatementsSQL] = rows{{"text": "SET GLOBAL `max_heap_table_size` = ?", "age": "600.5"}}
+		}, false},
 		"other limit": {func(q *canned) { q.results[persistedSQL] = rows{{"name": "max_heap_table_size"}} }, false},
 	} {
 		in := report(t, func(q *canned) {
@@ -553,6 +563,8 @@ func TestCurrentConfigChangeTimes(t *testing.T) {
 	}{
 		"set":         {"90.500000", serverNow.Add(-90500 * time.Millisecond), "1m31s"},
 		"option file": {nil, serverNow.Add(-72 * time.Hour), "72h0m0s"},
+		// SET PERSIST_ONLY takes effect at the start, whenever it was run.
+		"persisted before the start": {"864000.0", serverNow.Add(-72 * time.Hour), "72h0m0s"},
 	} {
 		got := report(t, aged(c.age)).Config.Settings[tmp]
 		want := engine.Setting{Value: c.want.Format(time.RFC3339Nano), Context: c.context}
@@ -663,6 +675,159 @@ func TestInspectUnknownRoleText(t *testing.T) {
 		if strings.Contains(text, "group") != want || !strings.Contains(text, "whether the server is a replica") ||
 			res.Topology.Role != roleUnknown {
 			t.Errorf("group %q: role %s, details %q", group, res.Topology.Role, text)
+		}
+	}
+}
+
+// The digest texts are as MySQL 8.0 and 8.4 record them.
+func TestSetsGlobally(t *testing.T) {
+	const tmp, heap = "tmp_table_size", "max_heap_table_size"
+	for digest, want := range map[string][]string{
+		"SET GLOBAL `tmp_table_size` = ?":                                                  {tmp},
+		"SET GLOBAL `TMP_TABLE_SIZE` = ?":                                                  {tmp},
+		"SET @@GLOBAL . `tmp_table_size` = DEFAULT":                                        {tmp},
+		"SET PERSIST `tmp_table_size` = ?":                                                 {tmp},
+		"SET @@PERSIST . `tmp_table_size` = ?":                                             {tmp},
+		"SET GLOBAL `tmp_table_size` = ? * ? * ?":                                          {tmp},
+		"SET @? = ? , GLOBAL `tmp_table_size` := ?":                                        {tmp},
+		"SET GLOBAL `tmp_table_size` = ? , `max_heap_table_size` = ?":                      {tmp, heap},
+		"SET @@GLOBAL . `tmp_table_size` = ? , `max_heap_table_size` = ?":                  {tmp},
+		"SET GLOBAL `tmp_table_size` = `GREATEST` (...) , `max_heap_table_size` = ?":       {tmp, heap},
+		"SET GLOBAL `tmp_table_size` = ? , SESSION `max_heap_table_size` = ?":              {tmp},
+		"SET GLOBAL `tmp_table_size` = ? , @@`max_heap_table_size` = ?":                    {tmp},
+		"SET SESSION `sort_buffer_size` = ? , @@GLOBAL . `tmp_table_size` = ? , `x` = ?":   {tmp},
+		"SET PERSIST_ONLY `tmp_table_size` = ?":                                            nil,
+		"SET @@PERSIST_ONLY . `tmp_table_size` = ?":                                        nil,
+		"SET SESSION `tmp_table_size` = ?":                                                 nil,
+		"SET LOCAL `tmp_table_size` = ?":                                                   nil,
+		"SET `tmp_table_size` = ?":                                                         nil,
+		"SET @@`tmp_table_size` = ?":                                                       nil,
+		"SET `tmp_table_size` = @@GLOBAL . `tmp_table_size`":                               nil,
+		"SET `sort_buffer_size` = ? , `tmp_table_size` = @@GLOBAL . `max_heap_table_size`": nil,
+	} {
+		if got := setsGlobally(digest); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", digest, got, want)
+		}
+	}
+}
+
+// A default set globally is dated by that statement, not by the later SET
+// SESSION that moved the server's own time.
+func TestDefaultIsDatedByTheLastGlobalSet(t *testing.T) {
+	in := report(t, func(q *canned) {
+		aged(int64(5))(q)
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "16777216"))
+		q.results[setStatementsSQL] = rows{
+			{"text": "SET GLOBAL `tmp_table_size` = ?", "age": "7200"},
+			{"text": "SET @@GLOBAL . `tmp_table_size` = ?", "age": "3600"},
+			{"text": "SET SESSION `tmp_table_size` = ?", "age": "5"},
+		}
+	})
+	if got, ok := changedAt(in, "tmp_table_size"); !ok || !got.Equal(serverNow.Add(-time.Hour)) {
+		t.Errorf("changed at %v, %v", got, ok)
+	}
+}
+
+// What the samples show of a setting corrects the time the server gives.
+func TestInEffectSince(t *testing.T) {
+	const knob = "thread_cache_size"
+	base := historyInput(t, 48*time.Hour)
+	end := base.Snapshot.CollectedAt
+	ago := func(d time.Duration) time.Time { return end.Add(-d) }
+	const hour = time.Hour
+	for name, c := range map[string]struct {
+		age   time.Duration // since the server's own time, zero when it gives none
+		last  float64       // in the last sample; the setting is 9
+		level engine.Level
+		want  time.Time // zero when there is no change to speak of
+	}{
+		// SET PERSIST, then a restart an hour ago, or a SET SESSION.
+		"seen all along": {hour, 9, engine.Level{Since: ago(48 * hour)}, ago(48 * hour)},
+		// SET PERSIST_ONLY, activated by that restart.
+		"activated by a restart":  {hour, 9, engine.Level{Since: ago(hour / 2), Other: ago(2 * hour)}, ago(hour)},
+		"another server's before": {200 * hour, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(2 * hour)},
+		"set before the samples":  {200 * hour, 9, engine.Level{Since: ago(48 * hour)}, ago(200 * hour)},
+		"only the samples tell":   {0, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(hour)},
+		"never changed":           {0, 9, engine.Level{Since: ago(48 * hour)}, time.Time{}},
+		"since the last sample":   {-hour, 8, engine.Level{Since: ago(48 * hour)}, ago(-hour)},
+		"since, time not given":   {0, 8, engine.Level{Since: ago(48 * hour)}, end},
+	} {
+		in := historyInput(t, 48*time.Hour)
+		set(&in, knob, "9")
+		if c.age != 0 {
+			setChanged(&in, knob, c.age)
+		}
+		setMetrics(&in, map[string]float64{variablePrefix + knob: c.last})
+		in.Snapshot.Levels = map[string]engine.Level{variablePrefix + knob: c.level}
+		got, ok := inEffectSince(in, knob)
+		if ok == c.want.IsZero() || !got.Equal(c.want) && ok {
+			t.Errorf("%s: %v, %v, want %v", name, got, ok, c.want)
+		}
+	}
+}
+
+// A raise activated by a restart is not repeated on the history before it,
+// while one that was in effect before the restart keeps that history.
+func TestPersistedValueAcrossARestart(t *testing.T) {
+	const knob, metric = "tmp_table_size", variablePrefix + "tmp_table_size"
+	for name, c := range map[string]struct {
+		level  engine.Level
+		raised bool
+	}{
+		"SET PERSIST":      {engine.Level{}, true},
+		"SET PERSIST_ONLY": {engine.Level{Other: time.Unix(1, 0)}, false},
+	} {
+		in := historyInput(t, 48*time.Hour)
+		setMetrics(&in, spills(500, 1000))
+		setMetrics(&in, map[string]float64{metric: 16 * mib})
+		setChanged(&in, knob, time.Hour) // the restart
+		c.level.Since = in.Snapshot.From
+		if !c.level.Other.IsZero() {
+			c.level = engine.Level{Since: in.Snapshot.CollectedAt.Add(-59 * time.Minute),
+				Other: in.Snapshot.CollectedAt.Add(-61 * time.Minute)}
+		}
+		in.Snapshot.Levels = map[string]engine.Level{metric: c.level}
+		_, raised := run(t, in)[knob]
+		warned := strings.Contains(strings.Join(rules.Warnings(Name, in), "\n"), "tmp_table_size: set")
+		if raised != c.raised || warned == c.raised {
+			t.Errorf("%s: raised %v, warned %v", name, raised, warned)
+		}
+	}
+}
+
+// A time that comes from the samples is not given the age of the last SET.
+func TestHeldBackWarningDatesByTheSamples(t *testing.T) {
+	in := historyInput(t, 48*time.Hour)
+	setMetrics(&in, spills(500, 1000))
+	setMetrics(&in, map[string]float64{variablePrefix + "tmp_table_size": 32 * mib})
+	set(&in, "tmp_table_size", "33554432")
+	setChanged(&in, "tmp_table_size", time.Second) // a SET SESSION
+	since := in.Snapshot.CollectedAt.Add(-time.Hour)
+	in.Snapshot.Levels = map[string]engine.Level{
+		variablePrefix + "tmp_table_size": {Since: since, Other: since.Add(-time.Minute)}}
+	got := strings.Join(rules.Warnings(Name, in), "\n")
+	if want := "around " + since.UTC().Format("2006-01-02 15:04") + " UTC, after"; !strings.Contains(got, want) {
+		t.Errorf("warnings = %q, want %q", got, want)
+	}
+}
+
+func TestPredecessors(t *testing.T) {
+	const self, a, b = serverUUID, "11111111-71ca-11e1-9e33-c80aa9429562", "22222222-71ca-11e1-9e33-c80aa9429562"
+	for executed, want := range map[string][]string{
+		"":            nil,
+		self + ":1-5": nil,
+		a + ":1-5:7-9,\n" + strings.ToUpper(self) + ":1-3,\n" + strings.ToUpper(b) + ":1": {a, b},
+		// Tagged GTIDs, from 8.3.
+		a + ":1-5:tag:1-3, " + a + ":other:1": {a},
+	} {
+		q := server("8.4.3")
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("gtid_executed", executed))
+		res, err := adapter(q).Inspect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(res.Predecessors, want) {
+			t.Errorf("%q: %q, want %q", executed, res.Predecessors, want)
 		}
 	}
 }

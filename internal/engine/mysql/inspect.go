@@ -88,6 +88,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	var repl replication
 	res.Server, repl = a.identity(ctx, v, vars)
 	res.Topology.Role = res.Server.Role
+	res.Predecessors = predecessors(vars["gtid_executed"], res.Server.ID)
 	if !repl.statusRead {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
@@ -146,7 +147,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 //
 // The ID is @@server_uuid, which SHOW GLOBAL VARIABLES lists. It belongs to one
 // server, so after an asynchronous replication failover the new primary has
-// another ID and its history starts afresh.
+// another ID; predecessors ties the two together.
 //
 // Instance stays empty: MySQL reports its uptime in whole seconds, so a start
 // time computed from it would wobble by a second and look like a restart in
@@ -163,6 +164,21 @@ func (a *Adapter) identity(ctx context.Context, v serverVersion, vars map[string
 		id.Role = roleUnknown
 	}
 	return id, repl
+}
+
+// predecessors lists the servers whose transactions the set of executed GTIDs
+// holds, other than the server itself: a new primary has those of the one it
+// took over from. Without GTIDs there is none. Group replication writes under
+// the ID of the group, so there the set does not name the members.
+func predecessors(executed, self string) []string {
+	var out []string
+	for _, set := range strings.Split(executed, ",") {
+		id, _, ok := strings.Cut(strings.TrimSpace(set), ":")
+		if id = strings.ToLower(id); ok && id != strings.ToLower(self) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // endpoint formats the address that is dialled. A Unix socket is its path.

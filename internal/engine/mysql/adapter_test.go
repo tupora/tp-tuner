@@ -61,6 +61,8 @@ func server(version string) *canned {
 			variable("temptable_max_ram", "1073741824"),
 			variable("tmp_table_size", "16777216"),
 			variable("max_heap_table_size", "16777216"),
+			variable("table_open_cache", "4000"),
+			variable("thread_cache_size", "9"),
 		},
 		statusSQL: {
 			variable("Uptime", "259200"),
@@ -82,6 +84,7 @@ func server(version string) *canned {
 		},
 		variableAgesSQL:  {},
 		persistedSQL:     {},
+		setStatementsSQL: {},
 		redoCapacitySQL:  {},
 		sysGrantProbeSQL: one,
 		processProbeSQL:  one,

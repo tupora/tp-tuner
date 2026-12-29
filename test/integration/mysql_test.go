@@ -129,24 +129,42 @@ func testMySQLRecommend(t *testing.T, image string) {
 		testMySQLSnapshots(ctx, t, server, target, password)
 	})
 
+	// SET GLOBAL to the default leaves the server's records of the value as a
+	// SET SESSION does, but for the digest of the statement.
+	t.Run("a default set globally is not raised again", func(t *testing.T) {
+		execAll(ctx, t, server.root(ctx, t),
+			`SET GLOBAL tmp_table_size = 8388608`, `SET GLOBAL tmp_table_size = 16777216`)
+		target.User = "tuner"
+		assertHeldBack(ctx, t, target, password)
+	})
+
 	// SET PERSIST back to the default, as applying a raise from 8 MB would, is
 	// a change, so it is not raised again at once.
 	t.Run("a persisted default is not raised again", func(t *testing.T) {
-		execAll(ctx, t, server.root(ctx, t), `SET PERSIST tmp_table_size = 16777216`)
+		// Without the digests, only the persisted settings can tell.
+		execAll(ctx, t, server.root(ctx, t), `SET PERSIST tmp_table_size = 16777216`,
+			`TRUNCATE TABLE performance_schema.events_statements_summary_by_digest`)
 		target.User = "tuner"
-		out, err := runRecommend(ctx, t, target, password)
-		if err != nil {
-			t.Fatal(err)
-		}
-		report := decodeReport(t, out)
-		t.Logf("warnings: %q", report.Warnings)
-		if r, ok := find(report, "tmp_table_size"); ok {
-			t.Errorf("raised again: %+v", r)
-		}
-		if !warned(report, "tmp_table_size: set ") || warned(report, "could not read") {
-			t.Errorf("warnings = %q", report.Warnings)
-		}
+		assertHeldBack(ctx, t, target, password)
 	})
+}
+
+// assertHeldBack checks that a live read does not raise tmp_table_size and says
+// that it was just set.
+func assertHeldBack(ctx context.Context, t *testing.T, target config.Target, password string) {
+	t.Helper()
+	out, err := runRecommend(ctx, t, target, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := decodeReport(t, out)
+	t.Logf("warnings: %q", report.Warnings)
+	if r, ok := find(report, "tmp_table_size"); ok {
+		t.Errorf("raised again: %+v", r)
+	}
+	if !warned(report, "tmp_table_size: set ") || warned(report, "could not read") {
+		t.Errorf("warnings = %q", report.Warnings)
+	}
 }
 
 // testMySQLSnapshots collects before and after a second workload and checks

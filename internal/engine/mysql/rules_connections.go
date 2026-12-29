@@ -110,12 +110,41 @@ func changedAt(in rules.Input, name string) (time.Time, bool) {
 	return t, err == nil
 }
 
+// inEffectSince is when the named setting took its current value, as far as
+// the server and the samples tell. The server's own time is that of the last
+// SET, which may have been a SET SESSION or have come before a restart, so where
+// the samples recorded the value it is held to what they show: no earlier than
+// the last sample at another value, and no later than the first at this one.
+func inEffectSince(in rules.Input, name string) (time.Time, bool) {
+	t, ok := changedAt(in, name)
+	level, seen := in.Snapshot.Levels[variablePrefix+name]
+	last, _ := metric(in, variablePrefix+name)
+	current, known := setting(in, name)
+	switch {
+	case !seen || !known:
+		return t, ok
+	case last != current:
+		// Changed after the last sample.
+		if end := in.Snapshot.CollectedAt; !ok || t.Before(end) {
+			t = end
+		}
+		return t, true
+	case !ok:
+		return level.Since, !level.Other.IsZero()
+	case t.After(level.Since):
+		return level.Since, true
+	case t.Before(level.Other):
+		return level.Other, true
+	}
+	return t, true
+}
+
 // shareSince is the share of the counters' period for which the values of the
 // named settings have all been in effect.
 func shareSince(in rules.Input, names ...string) float64 {
 	f := 1.0
 	for _, name := range names {
-		if t, ok := changedAt(in, name); ok {
+		if t, ok := inEffectSince(in, name); ok {
 			f = min(f, in.Snapshot.ShareSince(t))
 		}
 	}

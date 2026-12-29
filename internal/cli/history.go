@@ -79,7 +79,7 @@ func openHistory(source, name string, t config.Target, window string) (*historyI
 
 // read returns the history as the metrics view the rules use, with the
 // warnings of the source and the analysis.
-func (h *historyInput) read(ctx context.Context, connected engine.Identity) (engine.Snapshot, error) {
+func (h *historyInput) read(ctx context.Context, connected engine.Identity, predecessors []string) (engine.Snapshot, error) {
 	to := now()
 	from := to.Add(-h.window)
 	series, err := h.source.Series(ctx, from, to)
@@ -87,9 +87,10 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity) (eng
 		return engine.Snapshot{}, err
 	}
 	var left string // why samples were left out, when any were
+	var earlier int // samples of a server that was the primary before
 	if h.identified {
 		total := len(series.Samples)
-		kept, excluded, reasons := history.FilterServer(series, connected)
+		kept, excluded, reasons := history.FilterServer(series, connected, predecessors)
 		if excluded > 0 {
 			why := strings.Join(reasons, ", ")
 			if excluded == total {
@@ -100,6 +101,11 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity) (eng
 				"connected one (%s)", excluded, total, why)
 		}
 		series = kept
+		for _, sample := range series.Samples {
+			if sample.Server.ID != connected.ID {
+				earlier++
+			}
+		}
 	}
 	analysis, err := history.Analyze(series.LeadIn(from))
 	if errors.Is(err, history.ErrNeedTwoSamples) {
@@ -119,6 +125,10 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity) (eng
 	}
 	if left != "" {
 		snap.Warnings = append(snap.Warnings, left)
+	}
+	if earlier > 0 {
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%d of %d snapshot(s) are of the server that was the "+
+			"primary at this address before the connected one", earlier, len(series.Samples)))
 	}
 	if s, ok := h.source.(interface{ Warnings() []string }); ok {
 		snap.Warnings = append(snap.Warnings, s.Warnings()...)

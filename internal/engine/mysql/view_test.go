@@ -712,19 +712,22 @@ func TestSetsGlobally(t *testing.T) {
 }
 
 // A default set globally is dated by that statement, not by the later SET
-// SESSION that moved the server's own time.
+// SESSION that moved the server's own time. A refused SET GLOBAL moves the time
+// of the digest and not the server's.
 func TestDefaultIsDatedByTheLastGlobalSet(t *testing.T) {
-	in := report(t, func(q *canned) {
-		aged(int64(5))(q)
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "16777216"))
-		q.results[setStatementsSQL] = rows{
-			{"text": "SET GLOBAL `tmp_table_size` = ?", "age": "7200"},
-			{"text": "SET @@GLOBAL . `tmp_table_size` = ?", "age": "3600"},
-			{"text": "SET SESSION `tmp_table_size` = ?", "age": "5"},
+	for setTime, want := range map[int64]time.Duration{5: time.Hour, 5400: 90 * time.Minute} {
+		in := report(t, func(q *canned) {
+			aged(setTime)(q)
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "16777216"))
+			q.results[setStatementsSQL] = rows{
+				{"text": "SET GLOBAL `tmp_table_size` = ?", "age": "7200"},
+				{"text": "SET @@GLOBAL . `tmp_table_size` = ?", "age": "3600"},
+				{"text": "SET SESSION `tmp_table_size` = ?", "age": "5"},
+			}
+		})
+		if got, ok := changedAt(in, "tmp_table_size"); !ok || !got.Equal(serverNow.Add(-want)) {
+			t.Errorf("SET_TIME %d s ago: changed at %v, %v", setTime, got, ok)
 		}
-	})
-	if got, ok := changedAt(in, "tmp_table_size"); !ok || !got.Equal(serverNow.Add(-time.Hour)) {
-		t.Errorf("changed at %v, %v", got, ok)
 	}
 }
 
@@ -749,8 +752,11 @@ func TestInEffectSince(t *testing.T) {
 		"set before the samples":  {200 * hour, 9, engine.Level{Since: ago(48 * hour)}, ago(200 * hour)},
 		"only the samples tell":   {0, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(hour)},
 		"never changed":           {0, 9, engine.Level{Since: ago(48 * hour)}, time.Time{}},
-		"since the last sample":   {-hour, 8, engine.Level{Since: ago(48 * hour)}, ago(-hour)},
-		"since, time not given":   {0, 8, engine.Level{Since: ago(48 * hour)}, end},
+		"since the last sample":   {-hour, 8, engine.Level{Since: ago(48 * hour), Last: end}, ago(-hour)},
+		// Later samples are of a version that did not record the setting.
+		"last recorded long ago": {20 * hour, 8, engine.Level{Since: ago(48 * hour), Last: ago(21 * hour)}, ago(20 * hour)},
+		"before it was recorded": {30 * hour, 8, engine.Level{Since: ago(48 * hour), Last: ago(21 * hour)}, ago(21 * hour)},
+		"since, time not given":  {0, 8, engine.Level{Since: ago(48 * hour)}, end},
 	} {
 		in := historyInput(t, 48*time.Hour)
 		set(&in, knob, "9")
@@ -788,26 +794,140 @@ func TestPersistedValueAcrossARestart(t *testing.T) {
 		}
 		in.Snapshot.Levels = map[string]engine.Level{metric: c.level}
 		_, raised := run(t, in)[knob]
-		warned := strings.Contains(strings.Join(rules.Warnings(Name, in), "\n"), "tmp_table_size: set")
+		warned := strings.Contains(strings.Join(rules.Warnings(Name, in), "\n"), "tmp_table_size: ")
 		if raised != c.raised || warned == c.raised {
 			t.Errorf("%s: raised %v, warned %v", name, raised, warned)
 		}
 	}
 }
 
-// A time that comes from the samples is not given the age of the last SET.
+// The value may have been another one between two samples that agree on it.
+func TestSetBetweenAgreeingSamples(t *testing.T) {
+	for name, c := range map[string]struct {
+		knob  string
+		width time.Duration // of the interval the setting was set in
+		kept  bool          // whether its counters are used
+		stays bool          // whether the time of that SET stands
+	}{
+		"in a wide interval":          {"tmp_table_size", 40 * time.Hour, true, true},
+		"in a narrow one":             {"tmp_table_size", time.Hour, true, false},
+		"in one with a restart":       {"tmp_table_size", 40 * time.Hour, false, false},
+		"global only":                 {"table_open_cache", time.Hour, true, true},
+		"global only, with a restart": {"thread_cache_size", time.Hour, false, false},
+	} {
+		in := historyInput(t, 48*time.Hour)
+		end := in.Snapshot.CollectedAt
+		set(&in, c.knob, "9")
+		setChanged(&in, c.knob, 30*time.Minute)
+		setMetrics(&in, map[string]float64{variablePrefix + c.knob: 9})
+		in.Snapshot.Levels = map[string]engine.Level{
+			variablePrefix + c.knob: {Since: in.Snapshot.From, Last: end}}
+		in.Snapshot.Kept = []engine.Span{{From: in.Snapshot.From, To: end.Add(-c.width)}}
+		if c.kept {
+			in.Snapshot.Kept = append(in.Snapshot.Kept, engine.Span{From: end.Add(-c.width), To: end})
+		}
+		want := in.Snapshot.From
+		if c.stays {
+			want = end.Add(-30 * time.Minute)
+		}
+		if got, ok := inEffectSince(in, c.knob); !ok || !got.Equal(want) {
+			t.Errorf("%s: %v, %v, want %v", name, got, ok, want)
+		}
+	}
+}
+
+// What a server that handed over was running with is known only if its samples
+// say so.
+func TestInEffectSinceAHandover(t *testing.T) {
+	const knob, metric = "thread_cache_size", variablePrefix + "thread_cache_size"
+	for name, c := range map[string]struct {
+		age   time.Duration // zero when the server gives no time
+		since time.Duration // the first sample of the value, zero when it was not recorded
+		want  time.Duration
+	}{
+		"same value before":              {200 * time.Hour, 48 * time.Hour, 200 * time.Hour},
+		"not recorded before":            {200 * time.Hour, 10 * time.Hour, 10 * time.Hour},
+		"not recorded before, no time":   {0, 10 * time.Hour, 10 * time.Hour},
+		"not recorded at all":            {200 * time.Hour, 0, 10 * time.Hour},
+		"not recorded at all, no time":   {0, 0, 10 * time.Hour},
+		"not recorded, set since":        {time.Hour, 0, time.Hour},
+		"same value before, set earlier": {20 * time.Hour, 48 * time.Hour, 48 * time.Hour},
+	} {
+		in := historyInput(t, 48*time.Hour)
+		end := in.Snapshot.CollectedAt
+		in.Snapshot.Handover = end.Add(-10 * time.Hour)
+		if c.age != 0 {
+			setChanged(&in, knob, c.age)
+		}
+		if c.since != 0 {
+			setMetrics(&in, map[string]float64{metric: 9})
+			in.Snapshot.Levels = map[string]engine.Level{metric: {Since: end.Add(-c.since), Last: end}}
+		}
+		if got, ok := inEffectSince(in, knob); !ok || !got.Equal(end.Add(-c.want)) {
+			t.Errorf("%s: %v, %v, want %v before the end", name, got, ok, c.want)
+		}
+	}
+}
+
+// The low peak of an idle replica does not lower max_connections right after it
+// became the primary.
+func TestPeakAfterAHandover(t *testing.T) {
+	for since, lowered := range map[time.Duration]bool{5 * time.Minute: false, 25 * time.Hour: true} {
+		in := historyInput(t, 100*time.Hour)
+		in.Snapshot.Uptime = 720 * time.Hour
+		in.Snapshot.Handover = in.Snapshot.CollectedAt.Add(-since)
+		set(&in, "max_connections", "1000")
+		setMetrics(&in, map[string]float64{"status.Max_used_connections": 20})
+		if _, ok := run(t, in)["max_connections"]; ok != lowered {
+			t.Errorf("primary for %v: lowered %v", since, ok)
+		}
+		if got := rules.SourceWindows(Name, in)[flushSource]; got != since {
+			t.Errorf("primary for %v: window %v", since, got)
+		}
+	}
+	in := historyInput(t, time.Hour)
+	in.Snapshot.Handover = in.Snapshot.CollectedAt
+	if got := rules.SourceWindows(Name, in)[flushSource]; got != time.Second {
+		t.Errorf("one sample since: window %v", got)
+	}
+}
+
+// A value that took effect at the start was not set then.
+func TestHeldBackSinceTheStart(t *testing.T) {
+	for name, age := range map[string]any{"option file": nil, "persisted before": "864000"} {
+		in := report(t, aged(age))
+		// A history that reaches back beyond the start.
+		in.Snapshot.Covered, in.Snapshot.Uptime = 200*time.Hour, 72*time.Hour
+		in.Snapshot.From = in.Snapshot.CollectedAt.Add(-200 * time.Hour)
+		got := strings.Join(rules.Warnings(Name, in), "\n")
+		if !strings.Contains(got, "tmp_table_size: in effect since the server start 72h0m0s ago, after") {
+			t.Errorf("%s: warnings = %q", name, got)
+		}
+	}
+}
+
+// A time that comes from the samples is not given the age of the last SET, and
+// is reported too when the server gives none.
 func TestHeldBackWarningDatesByTheSamples(t *testing.T) {
-	in := historyInput(t, 48*time.Hour)
-	setMetrics(&in, spills(500, 1000))
-	setMetrics(&in, map[string]float64{variablePrefix + "tmp_table_size": 32 * mib})
-	set(&in, "tmp_table_size", "33554432")
-	setChanged(&in, "tmp_table_size", time.Second) // a SET SESSION
-	since := in.Snapshot.CollectedAt.Add(-time.Hour)
-	in.Snapshot.Levels = map[string]engine.Level{
-		variablePrefix + "tmp_table_size": {Since: since, Other: since.Add(-time.Minute)}}
-	got := strings.Join(rules.Warnings(Name, in), "\n")
-	if want := "around " + since.UTC().Format("2006-01-02 15:04") + " UTC, after"; !strings.Contains(got, want) {
-		t.Errorf("warnings = %q, want %q", got, want)
+	const knob, metric = "tmp_table_size", variablePrefix + "tmp_table_size"
+	for _, timed := range []bool{true, false} {
+		in := historyInput(t, 48*time.Hour)
+		setMetrics(&in, spills(500, 1000))
+		setMetrics(&in, map[string]float64{metric: 16 * mib})
+		if timed {
+			setChanged(&in, knob, time.Second) // a SET SESSION
+		}
+		end := in.Snapshot.CollectedAt
+		since := end.Add(-time.Hour)
+		in.Snapshot.Levels = map[string]engine.Level{metric: {Since: since, Other: since.Add(-time.Minute), Last: end}}
+		if r, ok := run(t, in)[knob]; ok {
+			t.Errorf("timed %v: raised %+v", timed, r)
+		}
+		got := strings.Join(rules.Warnings(Name, in), "\n")
+		want := knob + ": in effect since around " + since.UTC().Format("2006-01-02 15:04") + " UTC, after"
+		if !strings.Contains(got, want) {
+			t.Errorf("timed %v: warnings = %q, want %q", timed, got, want)
+		}
 	}
 }
 
@@ -816,12 +936,12 @@ func TestPredecessors(t *testing.T) {
 	for executed, want := range map[string][]string{
 		"":            nil,
 		self + ":1-5": nil,
-		a + ":1-5:7-9,\n" + strings.ToUpper(self) + ":1-3,\n" + strings.ToUpper(b) + ":1": {a, b},
+		a + ":1-5:7-9,\n" + strings.ToUpper(self) + ":1-3,\n" + b + ":1": {a, b},
 		// Tagged GTIDs, from 8.3.
 		a + ":1-5:tag:1-3, " + a + ":other:1": {a},
 	} {
 		q := server("8.4.3")
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("gtid_executed", executed))
+		q.results[gtidSQL] = rows{{"executed": executed}}
 		res, err := adapter(q).Inspect(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -829,5 +949,11 @@ func TestPredecessors(t *testing.T) {
 		if !slices.Equal(res.Predecessors, want) {
 			t.Errorf("%q: %q, want %q", executed, res.Predecessors, want)
 		}
+	}
+	// It only matters to a history, so it does not fail inspect.
+	q := server("8.4.3")
+	q.errs[gtidSQL] = errors.New("denied")
+	if res, err := adapter(q).Inspect(context.Background()); err != nil || res.Predecessors != nil {
+		t.Errorf("unreadable: %q, %v", res.Predecessors, err)
 	}
 }

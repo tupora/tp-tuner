@@ -96,3 +96,15 @@ func (s Snapshot) ShareSince(t time.Time) float64 {
 	}
 	return max(0, float64(span-before)/float64(span))
 }
+
+// ShareAround is the share of the counters' period taken by the one interval
+// between samples that t falls in. It is zero when there is none, or when its
+// counters are not used.
+func (s Snapshot) ShareAround(t time.Time) float64 {
+	for _, k := range s.Kept {
+		if t.After(k.From) && !t.After(k.To) && s.Covered > 0 {
+			return min(1, float64(k.To.Sub(k.From))/float64(s.Covered))
+		}
+	}
+	return 0
+}

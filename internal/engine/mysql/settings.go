@@ -49,6 +49,9 @@ WHERE DIGEST_TEXT LIKE 'SET %' AND COUNT_STAR > SUM_ERRORS
 	// changedAtSuffix marks the settings changeTimes adds.
 	changedAtSuffix = ".changed_at"
 
+	// loadedSuffix marks those among them that took effect at the server start.
+	loadedSuffix = ".loaded_at_start"
+
 	// tmpLimitDefault is what tmp_table_size and max_heap_table_size start as.
 	tmpLimitDefault = "16777216"
 )
@@ -201,9 +204,11 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 		return
 	}
 	// SET PERSIST, which is how our advice is applied, adds a row here and SET
-	// SESSION never does. SET GLOBAL leaves its digest. If either cannot be
-	// read, any default may be one that was just applied, and holding back beats
-	// raising twice.
+	// SESSION never does. If the table cannot be read, any default may be one
+	// that was just applied, and holding back beats raising twice. SET GLOBAL
+	// leaves a digest, unless the digests are off, full or were truncated. That
+	// alone does not hold advice back: it can last, and then SET SESSION in any
+	// application would silence the rule for good.
 	persisted := map[string]bool{}
 	kept, keptErr := a.q.Query(ctx, persistedSQL)
 	for _, r := range kept {
@@ -226,11 +231,10 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 	for _, r := range rows {
 		name := text(r["name"])
 		n, ok := number(r["age"])
-		if !ok {
-			// SET_TIME is NULL.
-			n, ok = uptime, uptime > 0
-		} else if uptime > 0 {
-			n = min(n, uptime)
+		loaded := false
+		if uptime > 0 && (!ok || n > uptime) {
+			// SET_TIME is NULL, or from before the start.
+			n, ok, loaded = uptime, true, true
 		}
 		if !ok {
 			continue
@@ -240,13 +244,20 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 		// a statement says so, and then at the time of that statement.
 		if (name == "tmp_table_size" || name == "max_heap_table_size") && vars[name] == tmpLimitDefault &&
 			keptErr == nil && !persisted[name] {
-			if n, ok = global[name]; !ok {
+			g, found := global[name]
+			if !found {
 				continue
 			}
+			// A refused statement counts in the digest too. It does not move
+			// SET_TIME, and every one that worked does.
+			n = max(n, g)
 		}
 		age := seconds(n)
 		c.Settings[name+changedAtSuffix] = engine.Setting{
 			Value: now.Add(-age).Format(time.RFC3339Nano), Context: age.Round(time.Second).String(),
+		}
+		if loaded {
+			c.Settings[name+loadedSuffix] = engine.Setting{Value: "ON"}
 		}
 	}
 }

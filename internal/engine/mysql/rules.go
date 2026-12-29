@@ -106,6 +106,19 @@ func differs(current, want float64) bool {
 // The other counters keep counting from server start, as seen on 8.0 and 8.4.
 var flushed = map[string]bool{"status.Max_used_connections": true}
 
+// peakWindow is how long the values FLUSH STATUS resets have been accumulating
+// under the present workload: peakAge, or less when the samples show that the
+// server took over from another. What it saw as a replica says little about
+// what a primary needs.
+func peakWindow(s engine.Snapshot) time.Duration {
+	age := peakAge(s)
+	if s.Handover.IsZero() {
+		return age
+	}
+	// Zero would mean that the start is unknown.
+	return min(age, max(s.CollectedAt.Sub(s.Handover), time.Second))
+}
+
 // flushSource keys the age of the counters that FLUSH STATUS resets, in the
 // snapshot's Windows and in their evidence.
 const flushSource = "Max_used_connections"

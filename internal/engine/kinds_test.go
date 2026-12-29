@@ -96,3 +96,17 @@ func TestShareSince(t *testing.T) {
 		t.Errorf("0.1s ago: ShareSince = %v", got)
 	}
 }
+
+func TestShareAround(t *testing.T) {
+	at := func(h int) time.Time { return time.Date(2026, 1, 1, h, 0, 0, 0, time.UTC) }
+	s := Snapshot{Covered: 4 * time.Hour, Kept: []Span{{at(0), at(1)}, {at(2), at(5)}}}
+	for hour, want := range map[int]float64{0: 0, 1: 0.25, 2: 0, 3: 0.75, 5: 0.75, 6: 0} {
+		if got := s.ShareAround(at(hour)); got != want {
+			t.Errorf("hour %d: %v, want %v", hour, got, want)
+		}
+	}
+	s.Covered = 0
+	if got := s.ShareAround(at(3)); got != 0 {
+		t.Errorf("live: %v", got)
+	}
+}

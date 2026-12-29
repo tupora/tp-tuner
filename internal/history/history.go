@@ -45,15 +45,17 @@ type Sample struct {
 // predecessors took as the primary at the same address: a failover then keeps
 // the history of both sides. It also says why the others were left out, and how
 // many of them there are in the requested range.
+//
+// A predecessor is only a server whose data the connected one holds, which a
+// copy of a running server does too. So its samples must look like a handover:
+// one unbroken run, with samples of the connected server after it.
 func FilterServer(s Series, connected engine.Identity, predecessors []string) (kept Series, excluded int, reasons []string) {
 	kept = Series{Kinds: s.Kinds}
 	seen := map[string]bool{}
+	handedOver := handovers(s.Samples, connected, predecessors)
 	mismatch := func(server engine.Identity) string {
-		// Replicas behind one address have predecessors too, but there the
-		// samples would be of whichever server answered.
-		if connected.Role == engine.RolePrimary && slices.Contains(predecessors, server.ID) &&
-			server.Endpoint == connected.Endpoint {
-			server.ID = connected.ID
+		if handedOver[server] {
+			return ""
 		}
 		return server.Mismatch(connected)
 	}
@@ -71,6 +73,42 @@ func FilterServer(s Series, connected engine.Identity, predecessors []string) (k
 		}
 	}
 	return kept, excluded, slices.Sorted(maps.Keys(seen))
+}
+
+// handovers returns the predecessors that handed the address over to the
+// connected server, as far as the samples show.
+func handovers(samples []Sample, connected engine.Identity, predecessors []string) map[engine.Identity]bool {
+	out := map[engine.Identity]bool{}
+	// Replicas behind one address have predecessors too, but there the samples
+	// would be of whichever server answered.
+	if connected.Role != engine.RolePrimary {
+		return out
+	}
+	runs := map[engine.Identity]int{}
+	var last engine.Identity
+	for _, sample := range samples {
+		server := sample.Server
+		own := server.Mismatch(connected) == ""
+		if !own && (server.Role != connected.Role || server.Endpoint != connected.Endpoint ||
+			!slices.ContainsFunc(predecessors, func(id string) bool { return strings.EqualFold(id, server.ID) })) {
+			continue
+		}
+		if server != last {
+			runs[server]++
+			last = server
+		}
+		if own {
+			for id := range runs {
+				out[id] = true
+			}
+		}
+	}
+	for id := range out {
+		if runs[id] > 1 {
+			delete(out, id)
+		}
+	}
+	return out
 }
 
 // Series is a set of samples of one server.
@@ -129,6 +167,9 @@ type Analysis struct {
 	// Partial names the counters View leaves out.
 	Partial []string
 	Levels  map[string]engine.Level // of each gauge
+	// Handover is the first of the unbroken run of the last server's samples,
+	// zero when all of them are of one server.
+	Handover time.Time
 	// MinCovered is the shortest coverage among the other counters, or Covered
 	// when there is no counter.
 	MinCovered time.Duration
@@ -149,15 +190,24 @@ func Analyze(s Series) (Analysis, error) {
 	}
 
 	undeclared, counters := map[string]bool{}, map[string]bool{}
-	seen := map[string]time.Time{} // when each gauge was last read
-	for _, sample := range s.Samples {
+	var other time.Time // the last sample of another server than this one
+	for i, sample := range s.Samples {
+		if i > 0 && anotherServer(s.Samples[i-1], sample) {
+			other, a.Handover = s.Samples[i-1].At, sample.At
+		}
 		for name, value := range sample.Metrics {
 			switch s.Kinds[name] {
 			case engine.MetricGauge:
-				if before, ok := a.Totals[name]; !ok || before != value {
-					a.Levels[name] = engine.Level{Since: sample.At, Other: seen[name]}
+				level, ok := a.Levels[name]
+				switch {
+				case !ok:
+					// Another server's value is unknown, which is not the same.
+					level = engine.Level{Since: sample.At, Other: other}
+				case a.Totals[name] != value:
+					level = engine.Level{Since: sample.At, Other: level.Last}
 				}
-				a.Totals[name], seen[name] = value, sample.At
+				level.Last = sample.At
+				a.Totals[name], a.Levels[name] = value, level
 			case engine.MetricCounter:
 				counters[name] = true
 			default:
@@ -243,6 +293,12 @@ func Analyze(s Series) (Analysis, error) {
 // View returns the analysis as a snapshot the rules can read. It leaves out
 // the partial counters and claims no more than every other one covers.
 func (a Analysis) View() engine.Snapshot {
+	var kept []engine.Span
+	for _, iv := range a.Intervals {
+		if !iv.Restart && !iv.Reset {
+			kept = append(kept, engine.Span{From: iv.From, To: iv.To})
+		}
+	}
 	metrics := maps.Clone(a.Totals)
 	for _, name := range a.Partial {
 		delete(metrics, name)
@@ -257,6 +313,8 @@ func (a Analysis) View() engine.Snapshot {
 		Covered:     a.MinCovered,
 		Sampling:    a.Sampling,
 		Levels:      maps.Clone(a.Levels),
+		Kept:        kept,
+		Handover:    a.Handover,
 	}
 }
 
@@ -329,7 +387,7 @@ func restarted(prev, cur Sample) bool {
 	if prev.Server.Instance != "" && cur.Server.Instance != "" {
 		return prev.Server.Instance != cur.Server.Instance
 	}
-	if prev.Server.ID != "" && cur.Server.ID != "" && prev.Server.ID != cur.Server.ID {
+	if anotherServer(prev, cur) {
 		return true
 	}
 	if prev.Uptime <= 0 || cur.Uptime <= 0 {
@@ -337,6 +395,12 @@ func restarted(prev, cur Sample) bool {
 	}
 	moved := cur.At.Add(-cur.Uptime).Sub(prev.At.Add(-prev.Uptime))
 	return moved.Abs() > restartTolerance
+}
+
+// anotherServer reports whether the two samples are of servers with different
+// IDs.
+func anotherServer(prev, cur Sample) bool {
+	return prev.Server.ID != "" && cur.Server.ID != "" && prev.Server.ID != cur.Server.ID
 }
 
 // wentDown reports whether any counter is lower than in the previous sample.

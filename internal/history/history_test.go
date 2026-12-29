@@ -326,35 +326,60 @@ func TestViewSpansFromTheFirstSample(t *testing.T) {
 }
 
 // A failover keeps the history of the earlier primary at the same address, and
-// of no other server.
+// of no other server. Each letter is a sample of that server, in order; "b" is
+// the connected one.
 func TestFilterServerPredecessor(t *testing.T) {
-	connected := engine.Identity{ID: "b", Endpoint: "db:3306", Role: engine.RolePrimary}
-	old := engine.Identity{ID: "a", Endpoint: "db:3306", Role: engine.RolePrimary}
-	with := func(i engine.Identity, change func(*engine.Identity)) engine.Identity {
-		change(&i)
-		return i
-	}
+	primary := engine.Identity{Endpoint: "db:3306", Role: engine.RolePrimary}
+	same := func(*engine.Identity) {}
 	replica := func(i *engine.Identity) { i.Role = engine.RoleReplica }
 	for name, tc := range map[string]struct {
-		sample, connected engine.Identity
-		predecessors      []string
-		kept              bool
+		samples      string
+		other, self  func(*engine.Identity) // changes to the servers
+		predecessors []string
+		kept         string
 	}{
-		"earlier primary":   {old, connected, []string{"x", "a"}, true},
-		"not a predecessor": {old, connected, []string{"x"}, false},
-		"none known":        {old, connected, nil, false},
+		"handover":          {"aaabb", same, same, []string{"x", "a"}, "aaabb"},
+		"upper case":        {"aaabb", same, same, []string{"x", "A"}, "aaabb"},
+		"not a predecessor": {"aaabb", same, same, []string{"x"}, "bb"},
+		"none known":        {"aaabb", same, same, nil, "bb"},
+		"chain":             {"aacbb", same, same, []string{"a", "c"}, "aacbb"},
+		"failback":          {"baabb", same, same, []string{"a"}, "baabb"},
+		// A copy that was never sampled: nothing shows that a handed over.
+		"no samples of its own":  {"aaa", same, same, []string{"a"}, ""},
+		"none after the other's": {"bbaa", same, same, []string{"a"}, "bb"},
+		// Both are running, behind one address.
+		"alternating":        {"ababb", same, same, []string{"a"}, "bbb"},
+		"one of them steady": {"cababb", same, same, []string{"a", "c"}, "cbbb"},
 		"another address": {
-			with(old, func(i *engine.Identity) { i.Endpoint = "other:3306" }), connected, []string{"a"}, false,
+			"aabb", func(i *engine.Identity) { i.Endpoint = "other:3306" }, same, []string{"a"}, "bb",
 		},
-		"taken as a replica":          {with(old, replica), connected, []string{"a"}, false},
-		"replicas behind one address": {with(old, replica), with(connected, replica), []string{"a"}, false},
+		"taken as a replica":          {"aabb", replica, same, []string{"a"}, "bb"},
+		"replicas behind one address": {"aabb", replica, replica, []string{"a"}, "bb"},
 	} {
-		sample := at(0, 0, c(1))
-		sample.Server = tc.sample
-		s := Series{Samples: []Sample{sample}, Before: []Sample{sample}}
-		kept, excluded, _ := FilterServer(s, tc.connected, tc.predecessors)
-		if (len(kept.Samples) == 1) != tc.kept || (len(kept.Before) == 1) != tc.kept || (excluded == 0) != tc.kept {
-			t.Errorf("%s: kept %+v, excluded %d", name, kept, excluded)
+		connected := primary
+		connected.ID = "b"
+		tc.self(&connected)
+		s := Series{}
+		for i, id := range tc.samples {
+			sample := at(i, 0, c(0))
+			sample.Server = connected
+			if id != 'b' {
+				sample.Server = primary
+				sample.Server.ID = string(id)
+				tc.other(&sample.Server)
+			}
+			s.Samples = append(s.Samples, sample)
+		}
+		// The newest sample of the other server before the range goes with it.
+		s.Before = s.Samples[:1]
+		kept, excluded, _ := FilterServer(s, connected, tc.predecessors)
+		got := ""
+		for _, sample := range kept.Samples {
+			got += sample.Server.ID
+		}
+		if got != tc.kept || excluded != len(tc.samples)-len(got) ||
+			(len(kept.Before) == 1) != strings.Contains(got, tc.samples[:1]) {
+			t.Errorf("%s: kept %q (before %d), excluded %d, want %q", name, got, len(kept.Before), excluded, tc.kept)
 		}
 	}
 }
@@ -376,6 +401,12 @@ func TestAnotherServerIsARestart(t *testing.T) {
 	if a.Restarts != 1 || a.Totals["c"] != 40 {
 		t.Errorf("restarts = %d, totals = %v", a.Restarts, a.Totals)
 	}
+	when := func(m int) time.Time { return at(m, 0, nil).At }
+	view := a.View()
+	if want := []engine.Span{{From: when(0), To: when(1)}, {From: when(2), To: when(3)}}; !slices.Equal(view.Kept, want) ||
+		!view.Handover.Equal(when(2)) {
+		t.Errorf("kept %v, handover %v", view.Kept, view.Handover)
+	}
 }
 
 func TestLevels(t *testing.T) {
@@ -383,10 +414,10 @@ func TestLevels(t *testing.T) {
 	when := func(m int) time.Time { return at(m, 0, nil).At }
 	a, err := Analyze(Series{Kinds: map[string]engine.MetricKind{
 		"steady": engine.MetricGauge, "moved": engine.MetricGauge, "back": engine.MetricGauge,
-		"late": engine.MetricGauge, "count": engine.MetricCounter,
+		"late": engine.MetricGauge, "gone": engine.MetricGauge, "count": engine.MetricCounter,
 	}, Samples: []Sample{
-		g(0, map[string]float64{"steady": 1, "moved": 1, "back": 1, "count": 1}),
-		g(1, map[string]float64{"steady": 1, "moved": 1, "back": 2, "count": 1}),
+		g(0, map[string]float64{"steady": 1, "moved": 1, "back": 1, "count": 1, "gone": 1}),
+		g(1, map[string]float64{"steady": 1, "moved": 1, "back": 2, "count": 1, "gone": 1}),
 		g(2, map[string]float64{"steady": 1, "moved": 2, "back": 1, "count": 1, "late": 1}),
 		g(3, map[string]float64{"steady": 1, "moved": 2, "back": 1, "count": 1, "late": 1}),
 	}})
@@ -394,12 +425,35 @@ func TestLevels(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]engine.Level{
-		"steady": {Since: when(0)},
-		"moved":  {Since: when(2), Other: when(1)},
-		"back":   {Since: when(2), Other: when(1)},
-		"late":   {Since: when(2)},
+		"steady": {Since: when(0), Last: when(3)},
+		"moved":  {Since: when(2), Other: when(1), Last: when(3)},
+		"back":   {Since: when(2), Other: when(1), Last: when(3)},
+		"late":   {Since: when(2), Last: when(3)},
+		"gone":   {Since: when(0), Last: when(1)},
 	}
 	if got := a.View().Levels; !maps.Equal(got, want) {
 		t.Errorf("levels = %+v, want %+v", got, want)
+	}
+	if view := a.View(); !view.Handover.IsZero() {
+		t.Errorf("handover = %v", view.Handover)
+	}
+}
+
+// A gauge that another server did not record had an unknown value there.
+func TestLevelAfterAHandover(t *testing.T) {
+	sample := func(m int, id string, metrics map[string]float64) Sample {
+		s := at(m, 0, metrics)
+		s.Server.ID = id
+		return s
+	}
+	a, err := Analyze(Series{Kinds: map[string]engine.MetricKind{"g": engine.MetricGauge}, Samples: []Sample{
+		sample(0, "a", nil), sample(1, "a", nil), sample(2, "b", nil), sample(3, "b", map[string]float64{"g": 1}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := engine.Level{Since: at(3, 0, nil).At, Other: at(1, 0, nil).At, Last: at(3, 0, nil).At}
+	if got := a.Levels["g"]; got != want {
+		t.Errorf("level = %+v, want %+v", got, want)
 	}
 }

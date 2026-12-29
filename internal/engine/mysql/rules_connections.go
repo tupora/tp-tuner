@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,7 +47,7 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 	}
 	refused, _ := metric(in, "status.Connection_errors_max_connections")
 	// The peak starts again at FLUSH STATUS, however long the other data covers.
-	window := peakAge(in.Snapshot)
+	window := peakWindow(in.Snapshot)
 	p := proposal{
 		knob: "max_connections", current: current,
 		evidence: counters(in, "status.Max_used_connections", "status.Connection_errors_max_connections"),
@@ -110,12 +111,31 @@ func changedAt(in rules.Input, name string) (time.Time, bool) {
 	return t, err == nil
 }
 
+// maxDoubt is the share of the counters' period that an interval may take for
+// the samples around it to speak for what happened within it.
+const maxDoubt = 0.1
+
+// sessionSettings are those judgedByRatios that SET SESSION can set too, which
+// moves the server's time without changing the global value.
+var sessionSettings = []string{"max_heap_table_size", "tmp_table_size"}
+
 // inEffectSince is when the named setting took its current value, as far as
 // the server and the samples tell. The server's own time is that of the last
 // SET, which may have been a SET SESSION or have come before a restart, so where
 // the samples recorded the value it is held to what they show: no earlier than
-// the last sample at another value, and no later than the first at this one.
+// the last sample at another value, and no later than the first at this one. It
+// says nothing about a server that handed over to this one, so unless that
+// one's samples show the same value, the handover is the earliest.
 func inEffectSince(in rules.Input, name string) (time.Time, bool) {
+	t, ok := sampledSince(in, name)
+	level, seen := in.Snapshot.Levels[variablePrefix+name]
+	if h := in.Snapshot.Handover; !h.IsZero() && (!seen || !level.Since.Before(h)) && (!ok || t.Before(h)) {
+		return h, true
+	}
+	return t, ok
+}
+
+func sampledSince(in rules.Input, name string) (time.Time, bool) {
 	t, ok := changedAt(in, name)
 	level, seen := in.Snapshot.Levels[variablePrefix+name]
 	last, _ := metric(in, variablePrefix+name)
@@ -124,14 +144,24 @@ func inEffectSince(in rules.Input, name string) (time.Time, bool) {
 	case !seen || !known:
 		return t, ok
 	case last != current:
-		// Changed after the last sample.
-		if end := in.Snapshot.CollectedAt; !ok || t.Before(end) {
-			t = end
+		// Changed after the last sample that has the value.
+		if !ok {
+			return in.Snapshot.CollectedAt, true
+		}
+		if t.Before(level.Last) {
+			t = level.Last
 		}
 		return t, true
 	case !ok:
 		return level.Since, !level.Other.IsZero()
 	case t.After(level.Since):
+		// The samples on both sides agree, but the value may have been another
+		// one in between. That matters when the interval weighs much, and is
+		// certain for a setting that SET SESSION cannot touch.
+		around := in.Snapshot.ShareAround(t)
+		if around > maxDoubt || around > 0 && !slices.Contains(sessionSettings, name) {
+			return t, true
+		}
 		return level.Since, true
 	case t.Before(level.Other):
 		return level.Other, true

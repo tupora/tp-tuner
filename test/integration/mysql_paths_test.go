@@ -322,7 +322,7 @@ func TestMySQLTmpTables(t *testing.T) {
 			// Equal limits: a rule blind to the engine would raise both.
 			{"TempTable", "1048576", "1048576", "tmp_table_size", "max_heap_table_size"},
 			// The smaller limit governs.
-			{"MEMORY", "8388608", "1048576", "max_heap_table_size", "tmp_table_size"},
+			{"MEMORY", "33554432", "1048576", "max_heap_table_size", "tmp_table_size"},
 		} {
 			t.Run(image+"/"+c.engine, func(t *testing.T) {
 				t.Parallel()
@@ -361,6 +361,14 @@ func TestMySQLTmpTables(t *testing.T) {
 				}
 				if !warned(report, c.knob+": set (GLOBAL or SESSION)") {
 					t.Errorf("no warning about the change: %q", report.Warnings)
+				}
+
+				// So does the default, which only the statement's digest gives
+				// away.
+				execAll(ctx, t, conn, "SET GLOBAL "+c.knob+" = 16777216")
+				report = recommendFor(ctx, t, target, server.password, "8GB", 4)
+				if r, got := find(report, c.knob); got || !warned(report, c.knob+": set (GLOBAL or SESSION)") {
+					t.Errorf("default set globally: %+v, warnings %q", r, report.Warnings)
 				}
 			})
 		}

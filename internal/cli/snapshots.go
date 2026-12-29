@@ -145,7 +145,7 @@ func writeSnapshotTable(out io.Writer, list snapshotList, covered time.Duration)
 		return nil
 	}
 	if _, err := fmt.Fprintf(out, "warning: these snapshots come from %d servers or addresses; "+
-		"recommend uses only those of the server it connects to:\n", len(list.Servers)); err != nil {
+		"recommend uses only those of the server it connects to and, for MySQL, of the primary it took over from:\n", len(list.Servers)); err != nil {
 		return err
 	}
 	for _, s := range list.Servers {

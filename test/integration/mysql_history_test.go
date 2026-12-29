@@ -12,6 +12,7 @@ import (
 	"net"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,7 +164,7 @@ func TestMySQLPersistedAcrossRestart(t *testing.T) {
 				if r, ok := find(report, "tmp_table_size"); ok != raised {
 					t.Errorf("raised = %v, want %v: %+v", ok, raised, r)
 				}
-				if warned(report, "tmp_table_size: set ") == raised {
+				if warned(report, "tmp_table_size: in effect since ") == raised || warned(report, "tmp_table_size: set") {
 					t.Errorf("warnings = %q", report.Warnings)
 				}
 			})
@@ -197,11 +198,17 @@ func TestMySQLFailover(t *testing.T) {
 			execAll(ctx, t, newConn, `STOP REPLICA`, `RESET REPLICA ALL`, `CREATE TABLE app.after_failover (id INT PRIMARY KEY)`)
 			address.point(ctx, t, second)
 
+			// Without a snapshot of its own the server may be a mere copy.
+			out, err := runWithStore(ctx, t, address.target, second.password, address.store, "recommend", "it",
+				"--source", "snapshots", "--ram", "8GB", "--cpus", "4")
+			if err == nil || !strings.Contains(err.Error(), "belong to another server") {
+				t.Errorf("no snapshot of the new primary yet: %v\n%s", err, out)
+			}
 			address.collect(ctx, t, second.password)
 			mysqlSpill(ctx, t, newConn)
 			address.collect(ctx, t, second.password)
 			report := address.recommend(ctx, t, second.password)
-			if !warned(report, "of the server that was the primary at this address before") ||
+			if !warned(report, "4 of 8 snapshot(s) are of an earlier primary at this address") ||
 				!warned(report, "1 with a server restart") || warned(report, "left out") {
 				t.Errorf("warnings = %q", report.Warnings)
 			}
@@ -239,7 +246,7 @@ func TestMySQLFailover(t *testing.T) {
 			// those snapshots are another server's.
 			address.point(ctx, t, first)
 			if report := address.recommend(ctx, t, first.password); !warned(report, "left out ") ||
-				!warned(report, "different server ID") || warned(report, "was the primary") {
+				!warned(report, "different server ID") || warned(report, "earlier primary") {
 				t.Errorf("back on the old primary: warnings = %q", report.Warnings)
 			}
 		})

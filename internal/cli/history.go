@@ -87,7 +87,7 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity, pred
 		return engine.Snapshot{}, err
 	}
 	var left string // why samples were left out, when any were
-	var earlier int // samples of a server that was the primary before
+	var earlier int // samples of another server, which handed over to this one
 	if h.identified {
 		total := len(series.Samples)
 		kept, excluded, reasons := history.FilterServer(series, connected, predecessors)
@@ -127,8 +127,8 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity, pred
 		snap.Warnings = append(snap.Warnings, left)
 	}
 	if earlier > 0 {
-		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%d of %d snapshot(s) are of the server that was the "+
-			"primary at this address before the connected one", earlier, len(series.Samples)))
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%d of %d snapshot(s) are of an earlier primary at "+
+			"this address, whose transactions the connected server holds", earlier, len(series.Samples)))
 	}
 	if s, ok := h.source.(interface{ Warnings() []string }); ok {
 		snap.Warnings = append(snap.Warnings, s.Warnings()...)

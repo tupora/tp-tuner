@@ -29,6 +29,8 @@ const roleUnknown = "unknown"
 const (
 	uptimeSQL = `SHOW GLOBAL STATUS LIKE 'Uptime'`
 
+	gtidSQL = `SELECT @@GLOBAL.gtid_executed AS executed`
+
 	replicationSQL = `SELECT 1 AS ok FROM performance_schema.replication_connection_configuration
 WHERE CHANNEL_NAME NOT IN ('group_replication_applier', 'group_replication_recovery') LIMIT 1`
 	memberRoleSQL = `SELECT MEMBER_ROLE AS role FROM performance_schema.replication_group_members
@@ -88,7 +90,11 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	var repl replication
 	res.Server, repl = a.identity(ctx, v, vars)
 	res.Topology.Role = res.Server.Role
-	res.Predecessors = predecessors(vars["gtid_executed"], res.Server.ID)
+	// SHOW GLOBAL VARIABLES cuts the value at 1024 characters. Without it the
+	// history of an earlier primary is left out, which is reported there.
+	if row, err := a.one(ctx, gtidSQL); err == nil {
+		res.Predecessors = predecessors(text(row["executed"]), res.Server.ID)
+	}
 	if !repl.statusRead {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
@@ -174,7 +180,7 @@ func predecessors(executed, self string) []string {
 	var out []string
 	for _, set := range strings.Split(executed, ",") {
 		id, _, ok := strings.Cut(strings.TrimSpace(set), ":")
-		if id = strings.ToLower(id); ok && id != strings.ToLower(self) && !slices.Contains(out, id) {
+		if ok && !strings.EqualFold(id, self) && !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}

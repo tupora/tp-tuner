@@ -25,9 +25,10 @@ func (view) Evaluate(rules.Input) []recommend.Recommendation { return nil }
 
 // SourceWindows gives the age of the values FLUSH STATUS resets, so that the
 // guardrails judge them by it. It is given without a flush too: a server
-// restarted an hour ago has a young peak beside days of history.
+// restarted an hour ago, or a primary for an hour, has a young peak beside days
+// of history.
 func (view) SourceWindows(in rules.Input) map[string]time.Duration {
-	return map[string]time.Duration{flushSource: peakAge(in.Snapshot)}
+	return map[string]time.Duration{flushSource: peakWindow(in.Snapshot)}
 }
 
 // Warnings reports the advice that was held back and has no recommendation to
@@ -70,8 +71,8 @@ func heldBack(in rules.Input) []string {
 		if _, held := r.since(f); !triggered || f >= 1 || held {
 			return
 		}
-		out = append(out, fmt.Sprintf("%s: set%s %s, after the statistics began, so the current "+
-			"value is not judged yet", name, note, changeAge(in, name)))
+		out = append(out, fmt.Sprintf("%s: %s, after the statistics began, so the current "+
+			"value is not judged yet", name, since(in, name, note)))
 	}
 	memoryEngine := usesMemoryEngine(in)
 	if memoryEngine || parseVersion(in.Version).atLeast(8, 0, 28) {
@@ -97,12 +98,17 @@ func heldBack(in rules.Input) []string {
 	return out
 }
 
-// changeAge words how long ago the setting took its current value. The server's
-// own time comes with an age; one taken from the samples is given as a time.
-func changeAge(in rules.Input, name string) string {
-	since, _ := inEffectSince(in, name)
-	if t, ok := changedAt(in, name); ok && t.Equal(since) {
-		return in.Config.Settings[name+changedAtSuffix].Context + " ago"
+// since words when the setting took its current value. The server's own time
+// comes with an age and is that of a SET, or of the server start; one taken from
+// the samples is given as a time.
+func since(in rules.Input, name, note string) string {
+	t, _ := inEffectSince(in, name)
+	if own, ok := changedAt(in, name); !ok || !own.Equal(t) {
+		return "in effect since around " + t.UTC().Format("2006-01-02 15:04 MST")
 	}
-	return "around " + since.UTC().Format("2006-01-02 15:04 MST")
+	age := in.Config.Settings[name+changedAtSuffix].Context + " ago"
+	if _, loaded := in.Config.Settings[name+loadedSuffix]; loaded {
+		return "in effect since the server start " + age
+	}
+	return "set" + note + " " + age
 }

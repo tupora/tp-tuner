@@ -70,6 +70,7 @@ func server(version string) *canned {
 			variable("Innodb_buffer_pool_load_status", "completed"),
 		},
 		uptimeSQL:            {variable("Uptime", "259200")},
+		gtidSQL:              {{"executed": ""}},
 		performanceSchemaSQL: {variable("performance_schema", "ON")},
 		innodbMetricsSQL:     {{"name": "log_lsn_checkpoint_age", "count": int64(42)}},
 		digestsSQL:           {{"digests": int64(3), "count_star": "50", "sum_created_tmp_disk_tables": "7"}},

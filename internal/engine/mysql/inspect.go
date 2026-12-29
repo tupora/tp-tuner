@@ -33,7 +33,7 @@ const (
 
 	replicationSQL = `SELECT 1 AS ok FROM performance_schema.replication_connection_configuration
 WHERE CHANNEL_NAME NOT IN ('group_replication_applier', 'group_replication_recovery') LIMIT 1`
-	memberRoleSQL = `SELECT MEMBER_ROLE AS role FROM performance_schema.replication_group_members
+	memberRoleSQL = `SELECT MEMBER_ROLE AS role, MEMBER_STATE AS state FROM performance_schema.replication_group_members
 WHERE MEMBER_ID = @@server_uuid`
 	// SHOW REPLICA STATUS exists from 8.0.22; 8.4 removed SHOW SLAVE STATUS.
 	replicaStatusSQL = `SHOW REPLICA STATUS`
@@ -124,6 +124,14 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 			unknown = append(unknown, role)
 		}
 	}
+	if repl.offline {
+		state := ""
+		if repl.memberState != "" {
+			state = " (MEMBER_STATE " + repl.memberState + ")"
+		}
+		res.Warnings = append(res.Warnings, "this server is not online in its replication group"+state+
+			", so its role is unknown")
+	}
 	// The threads table is empty without performance_schema, and Replicas has
 	// no value for unknown, so say so beside the zero.
 	perfSchema := strings.EqualFold(vars["performance_schema"], "ON")
@@ -188,8 +196,12 @@ func (a *Adapter) identity(ctx context.Context, v serverVersion, vars map[string
 	repl := a.role(ctx, v)
 	id := engine.Identity{ID: vars["server_uuid"], Endpoint: a.endpoint, Role: repl.role}
 	repl.grouped = repl.groupChannel || vars["group_replication_group_name"] != ""
-	if repl.grouped && !repl.membersRead && repl.role != engine.RoleReplica {
-		id.Role = roleUnknown
+	if repl.grouped && repl.role != engine.RoleReplica {
+		// Before group replication starts, the server's row has no MEMBER_ID.
+		repl.offline = repl.offline || repl.membersRead && !repl.listed
+		if !repl.membersRead || repl.offline {
+			id.Role = roleUnknown
+		}
 	}
 	return id, repl
 }
@@ -228,6 +240,9 @@ type replication struct {
 	groupChannel bool // a group replication channel was among them
 	grouped      bool // the server is in a replication group
 	membersRead  bool // the group's member table could be read
+	listed       bool // that table has a row for this server
+	offline      bool // the server is not online in its group
+	memberState  string
 	statusErr    error
 	membersErr   error
 }
@@ -238,7 +253,8 @@ type replication struct {
 // A replication channel other than group replication's own makes a replica.
 // Group replication has its channels on the primary too, so a group member
 // takes the role the group gives it. That needs SELECT on performance_schema;
-// Inspect says when a member's role is unknown for lack of it.
+// Inspect says when a member's role is unknown for lack of it. A member that
+// the group gives no role, as in state ERROR or OFFLINE, is unknown too.
 func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 	out := replication{role: engine.RolePrimary}
 	rows, err := a.q.Query(ctx, replicationSQL)
@@ -266,8 +282,15 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 	// Empty when this server is not in a group.
 	members, err := a.q.Query(ctx, memberRoleSQL)
 	out.membersRead, out.membersErr = err == nil, err
-	if err == nil && len(members) > 0 && text(members[0]["role"]) == "SECONDARY" {
-		out.role = engine.RoleReplica
+	if err == nil && len(members) > 0 {
+		out.listed, out.memberState = true, text(members[0]["state"])
+		switch text(members[0]["role"]) {
+		case "PRIMARY":
+		case "SECONDARY":
+			out.role = engine.RoleReplica
+		default:
+			out.role, out.offline = roleUnknown, true
+		}
 	}
 	return out
 }

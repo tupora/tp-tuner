@@ -1053,3 +1053,50 @@ func TestQueriesNameTheirSettings(t *testing.T) {
 		}
 	}
 }
+
+// A member in state ERROR or OFFLINE has no role, and must not pass for the
+// primary. Before group replication starts, the server is not even listed.
+func TestInspectGroupMemberNotOnline(t *testing.T) {
+	const offline = "this server is not online in its replication group"
+	grouped := variable("group_replication_group_name", "g")
+	for name, c := range map[string]struct {
+		grouped bool
+		members rows
+		channel bool // a replication channel of its own
+		role    string
+		warning string
+	}{
+		"error": {true, rows{{"role": "", "state": "ERROR"}}, false, roleUnknown,
+			offline + " (MEMBER_STATE ERROR), so its role is unknown"},
+		"offline": {true, rows{{"role": "", "state": "OFFLINE"}}, false, roleUnknown,
+			offline + " (MEMBER_STATE OFFLINE), so its role is unknown"},
+		"not listed":                   {true, rows{}, false, roleUnknown, offline + ", so its role is unknown"},
+		"not listed, outside a group":  {false, rows{}, false, engine.RolePrimary, ""},
+		"offline with its own channel": {true, rows{{"role": "", "state": "OFFLINE"}}, true, engine.RoleReplica, ""},
+		"online primary":               {true, rows{{"role": "PRIMARY", "state": "ONLINE"}}, false, engine.RolePrimary, ""},
+		"recovering secondary":         {true, rows{{"role": "SECONDARY", "state": "RECOVERING"}}, false, engine.RoleReplica, ""},
+	} {
+		q := server("8.4.3")
+		if c.grouped {
+			q.results[variablesSQL] = append(q.results[variablesSQL], grouped)
+		}
+		q.results[memberRoleSQL] = c.members
+		if c.channel {
+			q.results[replicationSQL] = rows{{"ok": int64(1)}}
+		}
+		var want []string
+		if c.warning != "" {
+			want = []string{c.warning}
+		}
+		a := adapter(q)
+		res, err := a.Inspect(context.Background())
+		if err != nil || res.Server.Role != c.role || res.Topology.Role != c.role ||
+			len(res.MissingPrivileges) != 0 || !slices.Equal(res.Warnings, want) {
+			t.Errorf("%s: %+v, %q, %v", name, res, res.Warnings, err)
+		}
+		snap, err := a.Collect(context.Background())
+		if err != nil || snap.Server.Role != c.role {
+			t.Errorf("%s: Collect = %+v, %v", name, snap.Server, err)
+		}
+	}
+}

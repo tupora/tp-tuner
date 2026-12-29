@@ -42,6 +42,10 @@ const (
 	lossNote = "right after the online change the server may show up to a few chunks less until the next restart"
 )
 
+// MySQLPoolTarget is the buffer pool size in MB that the rules aim for on a
+// host with ram MB of memory.
+func MySQLPoolTarget(ram float64) float64 { return max(math.Floor(0.65*ram/128)*128, 128) }
+
 // MySQLPool models how MySQL 8.0 and 8.4 size the buffer pool.
 //
 // Set online, the size is rounded up to a multiple of the running chunk size
@@ -430,21 +434,44 @@ func (p MySQLPool) rounded(unit int64, want float64) int64 {
 // it is for nothing. The size is the running one, rounded towards want to what
 // the other two keep, and never past it; a raise from 1 GB up also tries the
 // smallest such size at which one instance is no longer ambiguous, the only way
-// there for a managed service. Best is the one from which the runs after the
-// restart get closest to where the advice ends, then the one that changes the
-// running size least, then the first of the running chunk size and instances,
-// chunks from 128 MB down and fewer instances. A want at the 2x cap on a change
-// is not the end: a raise goes on to half of RAM, a reduction to 80% of it.
+// there for a managed service.
+// What the restart can name is ranked by where the advice ends after it, and by
+// how much of the server's layout it keeps, in this order:
+//   - an end from which no further change is due, before one short of that;
+//   - an end closer to the goal, in steps of 5% of it (a capped change is done
+//     anywhere from half of RAM to the goal, or from it to 80% of RAM);
+//   - more instances, so the running number first;
+//   - a size within 12% of the running one;
+//   - at most 1000 chunks;
+//   - the running chunk size, then larger chunks;
+//   - the smaller change of the running size.
+//
+// The goal is want, but a want at the 2x cap on a change is not the end: the
+// advice then goes on to the target of the buffer pool rule.
 func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok bool) {
 	running := p.size()
 	raise := want > float64(running)
-	goal := want
+	// The advice ends at goal. Any end from low to high is as good as it.
+	goal, low, high := want, want, want
+	target := MySQLPoolTarget(ram/(1<<20)) * (1 << 20)
 	switch {
 	case raise && want >= 2*float64(running):
-		goal = max(want, ram/2)
+		goal = max(want, target)
+		low, high = max(want, min(ram/2, goal)), goal
+	// The rule rounded its target down to the running multiple: the next run
+	// asks for the target again.
+	case !raise && want < target && target < float64(running):
+		goal, high = target, target
 	// The cap rounds half of an odd number of MB up.
 	case !raise && want < float64(running)/2+poolChunkStep:
-		goal = min(want, 0.8*ram)
+		goal = min(want, target)
+		low, high = goal, min(want, max(0.8*ram, goal))
+	}
+	// No further change is due from half of RAM up for a raise, and from 80% of
+	// it down for a reduction.
+	due := min(goal, ram/2)
+	if !raise {
+		due = max(goal, 0.8*ram)
 	}
 	// onwards reports a size further towards the goal than x.
 	onwards := func(next, x float64) bool { return next > 0 && next != x && (next > x) == raise }
@@ -455,33 +482,45 @@ func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok
 		}
 		return goal
 	}
-	var miss, change float64
+	// A rank orders what can be named, the smaller first.
+	var best []float64
 	try := func(s, c, n int64) {
 		if s <= 0 || float64(s) < min(float64(running), want) || float64(s) > max(float64(running), want) {
 			return
 		}
-		d := math.Abs(float64(s - running))
-		if ok && miss == 0 && d >= change {
-			return // no better, and choose is slow
+		change := math.Abs(float64(s - running))
+		// The first two places are for the end, at their best until it is known.
+		rank := []float64{0, 0, -float64(n), flag(change > 0.12*float64(running)), flag(s/c > 1000),
+			flag(c != p.chunk()), -float64(c), change}
+		if ok && slices.Compare(rank, best) >= 0 {
+			return // cannot rank higher, and choose is slow
 		}
 		if s2, c2, n2 := p.started(s, c, n, 0); s2 != s || c2 != c || n2 != n {
 			return
 		}
 		after := p.restarted(s, c, n)
-		got := after.choose(float64(s), wanted(float64(s)), ram)
-		if !onwards(got, float64(running)) {
-			return
+		// Another size than the running one that needs no further change is the
+		// end. Otherwise the next run has to be given a size, and the runs after it
+		// set theirs online.
+		got := float64(s)
+		if s == running || onwards(due, got) {
+			if got = after.choose(got, wanted(got), ram); !onwards(got, float64(running)) {
+				return
+			}
 		}
-		// The runs after that one set their size online.
-		for {
+		for onwards(due, got) {
 			next := after.setTo(int64(got)).choose(got, wanted(got), ram)
 			if !onwards(next, got) {
 				break
 			}
 			got = next
 		}
-		if m := math.Abs(got - goal); !ok || m < miss || m == miss && d < change {
-			size, chunk, instances, ok, miss, change = s, c, n, true, m, d
+		if !onwards(got, float64(running)) {
+			return
+		}
+		rank[0], rank[1] = flag(onwards(due, got)), max(math.Ceil(max(low-got, got-high, 0)/(0.05*goal))-1, 0)
+		if !ok || slices.Compare(rank, best) < 0 {
+			size, chunk, instances, ok, best = s, c, n, true, rank
 		}
 	}
 	candidate := func(c, n int64) {
@@ -497,6 +536,13 @@ func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok
 		}
 	}
 	return size, chunk, instances, ok
+}
+
+func flag(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // advice words the request to configure a pool. It names all three settings,

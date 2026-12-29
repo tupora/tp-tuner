@@ -29,7 +29,7 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	if !ok || ram <= 0 {
 		return nil
 	}
-	target := max(math.Floor(0.65*ram/128)*128, 128)
+	target := safety.MySQLPoolTarget(ram)
 	pool := safety.MySQLPool{Version: in.Version,
 		Setting: func(name string) string { return in.Config.Settings[name].Value }}
 	// The server rounds the size up, so round down to one it keeps.

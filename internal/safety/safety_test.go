@@ -407,7 +407,7 @@ func TestMySQLPoolSizeAfterCap(t *testing.T) {
 	if out, warnings := run("1", "576", "5120"); len(out) != 1 || out[0].Recommended != "1024" {
 		t.Errorf("increase: %+v %v", out, warnings)
 	}
-	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, persist(128, 128, 1)) {
+	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, persist(1024, 128, 8)) {
 		t.Errorf("nothing valid: %+v %v", out, warnings)
 	}
 }

@@ -566,7 +566,7 @@ func TestMySQLBufferPoolFollowedReduction(t *testing.T) {
 					t.Fatalf("record = %+v", r)
 				}
 				_, named := followSQL(ctx, t, conn, report)
-				if named != "3145728000 8388608 1" {
+				if named != "3087007744 134217728 1" {
 					t.Errorf("named %s", named)
 				}
 				restartAsNamed(ctx, t, server, named)
@@ -875,7 +875,7 @@ func TestMySQLBufferPoolSmallChunk(t *testing.T) {
 			}
 			// Exactly what the warning says, then run again.
 			_, named := followSQL(ctx, t, conn, report)
-			if want := fmt.Sprintf("%d 8388608 1", running>>23<<23); named != want {
+			if want := fmt.Sprintf("%d 134217728 1", running>>27<<27); named != want {
 				t.Errorf("named %s, want %s", named, want)
 			}
 			restartAsNamed(ctx, t, server, named)

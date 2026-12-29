@@ -3,6 +3,7 @@
 package safety
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -197,6 +198,8 @@ func mysqlContext(t *testing.T) Context {
 			"read_buffer_size":        {Value: "131072", Unit: "B"},
 			"read_rnd_buffer_size":    {Value: "262144", Unit: "B"},
 			"thread_stack":            {Value: "1048576", Unit: "B"},
+			MySQLInstancesSource:      {Value: "COMPILED"},
+			MySQLChunkSource:          {Value: "COMPILED"},
 		},
 	}
 }
@@ -467,6 +470,149 @@ func TestMySQLPoolTruncatedChunk(t *testing.T) {
 		pool := MySQLPool{Version: "8.0.46", Setting: func(n string) string { return settings[n] }}
 		if floor, ceil := pool.Floor(c.want*mib)/mib, pool.Ceil(c.want*mib)/mib; floor != c.floor || ceil != c.ceil {
 			t.Errorf("%+v: floor %v ceil %v", c, floor, ceil)
+		}
+	}
+}
+
+// What the next start uses cannot be told in these setups, all seen on MySQL 8.0
+// and 8.4. Sizes are in MB.
+func TestMySQLPoolDoubt(t *testing.T) {
+	const mib = 1 << 20
+	const pendingChunk, pendingInstances = chunkKnob + MySQLPending, instancesKnob + MySQLPending
+	const restart, byHand, cpus = "restart the server", "by hand", "--cpus"
+	for name, c := range map[string]struct {
+		size, chunk, instances int
+		cpus                   int // zero stands for 8.0
+		settings               map[string]string
+		want, floor            float64
+		doubt                  string // part of it
+	}{
+		"defaults on 8.0": {size: 640, chunk: 128, instances: 1, want: 1500, floor: 1024},
+		"chunk size persisted for later": {size: 640, chunk: 128, instances: 1,
+			settings: map[string]string{pendingChunk: "ON"}, want: 900, doubt: restart},
+		"chunk size reset for later": {size: 2048, chunk: 256, instances: 8,
+			settings: map[string]string{pendingChunk: "ON", MySQLChunkSource: "PERSISTED"}, want: 4096, doubt: restart},
+		"another chunk size persisted": {size: 2048, chunk: 64, instances: 1,
+			settings: map[string]string{pendingChunk: MySQLDiffers, MySQLChunkSource: "PERSISTED"}, want: 4096, doubt: restart},
+		"configured chunk size cut down": {size: 1024, chunk: 128, instances: 8,
+			settings: map[string]string{MySQLChunkSource: "COMMAND_LINE"}, want: 3072, doubt: byHand},
+		"persisted chunk size cut down": {size: 1024, chunk: 128, instances: 8,
+			settings: map[string]string{pendingChunk: MySQLDiffers, MySQLChunkSource: "PERSISTED"}, want: 3072, doubt: byHand},
+		"cut down before a resize": {size: 3072, chunk: 128, instances: 8,
+			settings: map[string]string{MySQLChunkSource: "COMMAND_LINE", MySQLPoolSizeSource: "DYNAMIC"}, want: 4096, doubt: byHand},
+		"configured chunk size with room": {size: 640, chunk: 64, instances: 1,
+			settings: map[string]string{MySQLChunkSource: "COMMAND_LINE"}, want: 1200, floor: 1024},
+
+		// One instance below 1 GB, whatever the next start would use above.
+		"instances persisted for later": {size: 640, chunk: 128, instances: 1,
+			settings: map[string]string{pendingInstances: "ON"}, want: 1200, floor: 896, doubt: restart},
+		"but not needed below 1 GB": {size: 640, chunk: 128, instances: 1,
+			settings: map[string]string{pendingInstances: "ON"}, want: 900, floor: 896},
+		"instances reset for later": {size: 2048, chunk: 128, instances: 4,
+			settings: map[string]string{pendingInstances: "ON", MySQLInstancesSource: "PERSISTED"}, want: 2700, doubt: restart},
+		"another number persisted": {size: 2048, chunk: 128, instances: 4,
+			settings: map[string]string{pendingInstances: MySQLDiffers, MySQLInstancesSource: "PERSISTED"}, want: 2700, doubt: restart},
+		"persisted number not in use yet": {size: 640, chunk: 128, instances: 1,
+			settings: map[string]string{pendingInstances: MySQLDiffers, MySQLInstancesSource: "PERSISTED"},
+			want:     1200, floor: 896, doubt: byHand},
+		"configured number hidden by a resize": {size: 1152, chunk: 128, instances: 1,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE", MySQLPoolSizeSource: "DYNAMIC"},
+			want:     1900, floor: 896, doubt: restart},
+		"one instance configured": {size: 1024, chunk: 128, instances: 1,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE", MySQLPoolSizeSource: "COMMAND_LINE"},
+			want:     1500, floor: 1408},
+
+		// A running server refuses to go below 1 GB with several instances.
+		"refused": {size: 2048, chunk: 128, instances: 2,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE"}, want: 900},
+
+		"8.4 sees more CPUs": {size: 2048, chunk: 128, instances: 4, cpus: 4, want: 3900, doubt: cpus},
+		"8.4 sees more CPUs after a resize": {size: 2048, chunk: 128, instances: 4, cpus: 4,
+			settings: map[string]string{MySQLPoolSizeSource: "DYNAMIC"}, want: 3900, doubt: cpus},
+		"8.4 sees fewer CPUs": {size: 2048, chunk: 128, instances: 1, cpus: 16, want: 3900, floor: 896, doubt: cpus},
+		// Below 1 GB one instance says nothing about the CPUs.
+		"8.4 with a small pool": {size: 640, chunk: 128, instances: 1, cpus: 16, want: 1200, floor: 1024},
+		"8.4 resized from a small pool": {size: 2048, chunk: 128, instances: 1, cpus: 16,
+			settings: map[string]string{MySQLPoolSizeSource: "DYNAMIC"}, want: 3900, floor: 3584},
+		"8.4 sees the same CPUs": {size: 2048, chunk: 128, instances: 4, cpus: 16, want: 3900, floor: 3584},
+		"8.4 has as many as fit": {size: 2048, chunk: 128, instances: 8, cpus: 200, want: 3900, floor: 3072},
+		// 1.1 GB allows 4 instances, which round it up to 1.5 GB.
+		"8.4 rounded up at the start": {size: 1536, chunk: 128, instances: 4, cpus: 64, want: 2100, floor: 2048},
+		"8.4 with the number configured": {size: 2048, chunk: 128, instances: 4, cpus: 4,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE"}, want: 3900, floor: 3584},
+	} {
+		settings := map[string]string{poolKnob: strconv.Itoa(c.size * mib), chunkKnob: strconv.Itoa(c.chunk * mib),
+			instancesKnob: strconv.Itoa(c.instances), MySQLInstancesSource: "COMPILED", MySQLChunkSource: "COMPILED",
+			MySQLPoolSizeSource: "COMMAND_LINE"}
+		maps.Copy(settings, c.settings)
+		pool := MySQLPool{Version: "8.4.13", CPUs: c.cpus, Setting: func(n string) string { return settings[n] }}
+		if c.cpus == 0 {
+			pool.Version, pool.CPUs = "8.0.46", 4
+		}
+		doubt := pool.Doubt(c.want * mib)
+		if (doubt == "") != (c.doubt == "") || !strings.Contains(doubt, c.doubt) {
+			t.Errorf("%s: doubt = %q, want %q", name, doubt, c.doubt)
+		}
+		if got := pool.Floor(c.want*mib) / mib; got != c.floor {
+			t.Errorf("%s: floor = %v, want %v", name, got, c.floor)
+		}
+	}
+}
+
+// What the server did not confirm is said next to the advice.
+func TestMySQLPoolAssumption(t *testing.T) {
+	for name, c := range map[string]struct {
+		version, current, instances, source string
+		cpus                                int
+		want                                string // part of the note
+	}{
+		"8.4 grows past 1 GB":       {"8.4.13", "640", "1", "COMPILED", 4, "sees 4 CPUs"},
+		"8.4 confirms the CPUs":     {"8.4.13", "1024", "2", "COMPILED", 8, ""},
+		"8.4 can have more":         {"8.4.13", "1024", "4", "COMPILED", 32, "sees 32 CPUs"},
+		"8.4 stays below 1 GB":      {"8.4.13", "256", "1", "COMPILED", 4, ""},
+		"8.4 configured":            {"8.4.13", "1024", "2", "COMMAND_LINE", 4, ""},
+		"8.0 ignores the CPUs":      {"8.0.46", "640", "1", "COMPILED", 4, ""},
+		"sources were not readable": {"8.0.46", "640", "1", "", 4, "SELECT on performance_schema"},
+	} {
+		ctx := mysqlContext(t)
+		ctx.Version, ctx.Host.CPUs = c.version, c.cpus
+		current, _ := strconv.Atoi(c.current)
+		ctx.Current[poolKnob] = Setting{Value: strconv.Itoa(current << 20), Unit: "B"}
+		ctx.Current[instancesKnob] = Setting{Value: c.instances}
+		ctx.Current[MySQLInstancesSource] = Setting{Value: c.source}
+		out, warnings := Apply([]recommend.Recommendation{rec(poolKnob, c.current, "4096", "MB")}, ctx)
+		if len(out) != 1 {
+			t.Errorf("%s: %+v %v", name, out, warnings)
+			continue
+		}
+		notes := strings.Join(out[0].Notes, "\n")
+		got := strings.Contains(notes, "assumes") || strings.Contains(notes, "could not read")
+		if got != (c.want != "") || !strings.Contains(notes, c.want) {
+			t.Errorf("%s: %s MB, notes = %q, want %q", name, out[0].Recommended, notes, c.want)
+		}
+	}
+}
+
+// Advice that is held back gives the reason, not only that nothing fits.
+func TestMySQLPoolDroppedWithReason(t *testing.T) {
+	for name, c := range map[string]struct {
+		pending, current, instances, proposed, want string
+	}{
+		"pending chunk size": {chunkKnob, "640", "1", "896", "innodb_buffer_pool_chunk_size was changed for the next start"},
+		"pending instances":  {instancesKnob, "896", "1", "1536", "innodb_buffer_pool_instances was changed for the next start"},
+		"refused":            {"", "1024", "8", "640", "refuses to go below 1 GB"},
+	} {
+		ctx := mysqlContext(t)
+		ctx.Version = "8.0.46"
+		current, _ := strconv.Atoi(c.current)
+		ctx.Current[poolKnob] = Setting{Value: strconv.Itoa(current << 20), Unit: "B"}
+		ctx.Current[instancesKnob] = Setting{Value: c.instances}
+		if c.pending != "" {
+			ctx.Current[c.pending+MySQLPending] = Setting{Value: "ON"}
+		}
+		out, warnings := Apply([]recommend.Recommendation{rec(poolKnob, c.current, c.proposed, "MB")}, ctx)
+		if len(out) != 0 || !contains(warnings, c.want) {
+			t.Errorf("%s: %+v %v", name, out, warnings)
 		}
 	}
 }

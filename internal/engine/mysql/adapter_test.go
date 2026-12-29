@@ -83,6 +83,7 @@ func server(version string) *canned {
 			{"name": "innodb_buffer_pool_chunk_size", "source": "COMPILED"},
 			{"name": "innodb_buffer_pool_instances", "source": "COMPILED"},
 		},
+		poolPersistedSQL: {},
 		variableAgesSQL:  {},
 		persistedSQL:     {},
 		setStatementsSQL: {},

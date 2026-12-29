@@ -521,6 +521,113 @@ func TestMySQLBufferPoolTruncatedChunk(t *testing.T) {
 	}
 }
 
+// What the next start uses decides which sizes last. When it is known to change,
+// no size is given that it would round up.
+func TestMySQLBufferPoolPendingChange(t *testing.T) {
+	t.Parallel()
+	const knob = "innodb_buffer_pool_size"
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=640M")
+			conn := server.root(ctx, t)
+			fillPool(ctx, t, conn, 9)
+			target := server.loopbackTarget(ctx, t)
+			// The capped increase is 1280 MB.
+			check := func(state, want, why string) {
+				t.Helper()
+				report := recommendFor(ctx, t, target, server.password, "4GB", 4)
+				pool, ok := find(report, knob)
+				said := strings.Contains(strings.Join(pool.Notes, " "), why) || warned(report, why)
+				if ok != (want != "") || pool.Recommended != want || !said {
+					t.Errorf("%s: %+v, warnings %q", state, pool, report.Warnings)
+				}
+			}
+			const later = " was changed for the next start"
+			execAll(ctx, t, conn, `SET PERSIST_ONLY innodb_buffer_pool_instances = 4`)
+			check("instances persisted", "896", "innodb_buffer_pool_instances"+later)
+			execAll(ctx, t, conn, `SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 268435456`)
+			check("chunk size persisted", "", "innodb_buffer_pool_chunk_size"+later)
+			execAll(ctx, t, conn, `RESET PERSIST`)
+			if pool, ok := find(recommendFor(ctx, t, target, server.password, "4GB", 4), knob); !ok || len(pool.Recommended) != 4 {
+				t.Errorf("reset: %+v", pool)
+			}
+
+			// Control: the sizes that were held back do not survive a start.
+			if got := poolAfterStart(ctx, t, image, 1152, "--innodb-buffer-pool-instances=4"); got != "1536" {
+				t.Errorf("1152 MB with 4 instances became %s", got)
+			}
+			if got := poolAfterStart(ctx, t, image, 896, "--innodb-buffer-pool-chunk-size=256M"); got != "1024" {
+				t.Errorf("896 MB in chunks of 256 MB became %s", got)
+			}
+		})
+	}
+}
+
+// A running server with several instances refuses to go below 1 GB, and only a
+// warning says so.
+func TestMySQLBufferPoolShrinkRefused(t *testing.T) {
+	t.Parallel()
+	const knob = "innodb_buffer_pool_size"
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=2G", "--innodb-buffer-pool-instances=2")
+			conn := server.root(ctx, t)
+			target := server.loopbackTarget(ctx, t)
+			resize := func(mb int) string {
+				execAll(ctx, t, conn, fmt.Sprintf("SET GLOBAL innodb_buffer_pool_size = %d", mb<<20))
+				time.Sleep(5 * time.Second) // in the background
+				return queryString(ctx, t, conn, `SELECT CAST(@@global.innodb_buffer_pool_size / 1048576 AS UNSIGNED)`)
+			}
+			// Control: 65% of 1536 MB is 896 MB, which is refused.
+			if got := resize(896); got != "2048" {
+				t.Fatalf("896 MB became %s", got)
+			}
+			pool, _ := find(recommendFor(ctx, t, target, server.password, "1536MB", 4), knob)
+			if pool.Recommended != "1024" {
+				t.Fatalf("record = %+v", pool)
+			}
+			if got := resize(1024); got != "1024" {
+				t.Errorf("1024 MB became %s", got)
+			}
+			report := recommendFor(ctx, t, target, server.password, "1GB", 4)
+			if pool, ok := find(report, knob); ok || !warned(report, "refuses to go below 1 GB") {
+				t.Errorf("record = %+v, warnings %q", pool, report.Warnings)
+			}
+		})
+	}
+}
+
+// MySQL 8.4 picks its instances by the CPUs it sees. A count that does not match
+// says nothing about the next start.
+func TestMySQLBufferPoolOtherCPUs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	server := startMySQL(ctx, t, "mysql:8.4", "--innodb-buffer-pool-size=2G")
+	conn := server.root(ctx, t)
+	instances, err := strconv.Atoi(queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_instances`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := server.loopbackTarget(ctx, t)
+	const knob, why = "innodb_buffer_pool_size", "does not fit a host with"
+	// The pool is as large as the RAM, so it has to shrink.
+	report := recommendFor(ctx, t, target, server.password, "2GB", 4*instances)
+	if _, ok := find(report, knob); !ok || warned(report, why) {
+		t.Errorf("matching count: warnings %q", report.Warnings)
+	}
+	report = recommendFor(ctx, t, target, server.password, "2GB", 1024)
+	if pool, ok := find(report, knob); instances < 7 && (ok || !warned(report, why)) {
+		t.Errorf("1024 CPUs with %d instances: %+v, warnings %q", instances, pool, report.Warnings)
+	}
+}
+
 // The rules bound max_connections by what open_files_limit leaves.
 func TestMySQLOpenFilesLimit(t *testing.T) {
 	t.Parallel()

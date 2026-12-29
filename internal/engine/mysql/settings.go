@@ -11,12 +11,18 @@ import (
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 const (
 	variablesSQL = `SHOW GLOBAL VARIABLES`
 
 	poolSourcesSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_SOURCE AS source FROM performance_schema.variables_info
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances', 'innodb_buffer_pool_size')`
+
+	// poolPersistedSQL reads what the next start uses for the two settings that
+	// cannot change on a running server.
+	poolPersistedSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_VALUE AS value FROM performance_schema.persisted_variables
 WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances')`
 
 	redoCapacitySQL = `SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'`
@@ -113,14 +119,7 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 		c.Settings[name] = s
 	}
-	// Without them the buffer pool sizing assumes the defaults.
-	if rows, err := a.q.Query(ctx, poolSourcesSQL); err == nil {
-		for _, r := range rows {
-			if source := text(r["source"]); source != "" {
-				c.Settings[text(r["name"])+".source"] = engine.Setting{Value: source}
-			}
-		}
-	}
+	a.poolSources(ctx, vars, c)
 	// No row before 8.0.30. Falling back to the variable on an error could
 	// shrink a log sized with the older settings, so fail instead.
 	rows, err := a.q.Query(ctx, redoCapacitySQL)
@@ -132,6 +131,42 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 	}
 	a.changeTimes(ctx, vars, c)
 	return c, nil
+}
+
+// poolSources records where the settings that decide which buffer pool sizes the
+// server keeps got their values, and which of them the next start changes.
+// Without either, the buffer pool sizing assumes the defaults and says so.
+func (a *Adapter) poolSources(ctx context.Context, vars map[string]string, c engine.Config) {
+	sources, err := a.q.Query(ctx, poolSourcesSQL)
+	if err != nil {
+		return
+	}
+	rows, err := a.q.Query(ctx, poolPersistedSQL)
+	if err != nil {
+		return
+	}
+	persisted := map[string]string{}
+	for _, r := range rows {
+		persisted[text(r["name"])] = text(r["value"])
+	}
+	for _, r := range sources {
+		name, source := text(r["name"]), text(r["source"])
+		if source == "" {
+			continue
+		}
+		c.Settings[name+".source"] = engine.Setting{Value: source}
+		if name == "innodb_buffer_pool_size" {
+			continue // changes at once
+		}
+		value, found := persisted[name]
+		switch {
+		case found != (source == "PERSISTED"):
+			// RESET PERSIST leaves the source of the running value as it is.
+			c.Settings[name+safety.MySQLPending] = engine.Setting{Value: "ON"}
+		case found && value != vars[name]:
+			c.Settings[name+safety.MySQLPending] = engine.Setting{Value: safety.MySQLDiffers}
+		}
+	}
 }
 
 // assignment matches one assignment to a system variable in the text of a SET

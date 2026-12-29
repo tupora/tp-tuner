@@ -1,10 +1,10 @@
 # tp-tuner
 
-A command-line tool that analyzes a running PostgreSQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. It connects in read-only mode and never changes the server.
+A command-line tool that analyzes a running PostgreSQL or MySQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. It connects in read-only mode and never changes the server.
 
 ## Status
 
-tp-tuner is in early development and has no release yet. It supports PostgreSQL 13 and later.
+tp-tuner is in early development and has no release yet. It supports PostgreSQL 13 and later, and MySQL 8.0 and later. MariaDB is not supported.
 
 | Command | Purpose |
 |---|---|
@@ -12,12 +12,13 @@ tp-tuner is in early development and has no release yet. It supports PostgreSQL 
 | `tp-tuner recommend <target>` | Analyze the server and print recommendations |
 | `tp-tuner collect <target>` | Save metric snapshots to a local store |
 | `tp-tuner snapshots <target>` | List the stored snapshots |
-| `tp-tuner knobs list --engine postgres` | List the PostgreSQL settings that tp-tuner knows |
+| `tp-tuner knobs list --engine postgres` | List the settings that tp-tuner knows for an engine (`postgres` or `mysql`) |
 | `tp-tuner version` | Print the version |
 
 Planned, and not available yet:
 
-- MySQL, ClickHouse, MongoDB and Elasticsearch support
+- ClickHouse, MongoDB and Elasticsearch support
+- Prometheus history for MySQL
 - the `diff`, `apply` and `rollback` commands
 
 The [v1 spec](docs/SPEC.md) describes the full plan, including these features.
@@ -34,13 +35,39 @@ targets:
     user: tuner
     database: postgres
     password_env: TUNER_PASSWORD   # or password_file
+  shop:
+    engine: mysql
+    host: db2.example.com
+    user: tuner
+    password_env: SHOP_PASSWORD
 ```
+
+### MySQL
+
+Create a user that can read statistics and nothing else:
+
+```sql
+CREATE USER 'tuner'@'%' IDENTIFIED BY '...';
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'tuner'@'%';
+GRANT SELECT ON performance_schema.* TO 'tuner'@'%';
+GRANT SELECT ON sys.* TO 'tuner'@'%';
+```
+
+`tp-tuner inspect` names the grants that are missing. Without them, `recommend` still runs on what it can read, and warns.
+
+A connection to another machine must be encrypted. If the server offers no TLS, set `sslmode: disable` on the target to connect without it. `sslmode: verify-full` also checks the server's certificate.
+
+Recommendations cover the InnoDB buffer pool, redo log and IO capacity, connections, the thread and table caches, and the limits for temporary tables. Most can be applied with `SET PERSIST`; the report says when one needs `my.cnf` and a restart.
+
+MySQL rounds `innodb_buffer_pool_size` up to a multiple of its chunk size times its number of instances, and may use other values for these two after a restart. tp-tuner recommends only sizes that stay the same. When it cannot tell what the next start will use, for example because one of the two was changed with `SET PERSIST_ONLY`, it holds the size back, or keeps it below 1 GB, and says why.
 
 ## Host hardware
 
-PostgreSQL does not report the RAM or CPU count of its host. For a remote target, `recommend` requires `--ram` and `--cpus`. For a local target on Linux or macOS, it detects both on the machine it runs on, so pass them if the database runs in a container, in a virtual machine or behind a tunnel.
+Neither PostgreSQL nor MySQL reports the RAM or CPU count of its host. For a remote target, `recommend` requires `--ram` and `--cpus`. For a local target on Linux or macOS, it detects both on the machine it runs on, so pass them if the database runs in a container, in a virtual machine or behind a tunnel.
 
-The storage type is never detected. Without `--storage`, there are no recommendations for `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit`.
+The storage type is never detected. Without `--storage`, there are no recommendations for `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit` on PostgreSQL, or for `innodb_io_capacity` and `innodb_io_capacity_max` on MySQL.
+
+MySQL 8.4 and later sizes its buffer pool instances by the CPUs of the machine, even in a container with a CPU limit. For MySQL, pass the CPU count of the machine as `--cpus`, not the limit.
 
 ## Metrics history
 
@@ -121,7 +148,7 @@ In a live read, each PostgreSQL statistics view also has its own age: a recommen
 
 ### Restarts and resets
 
-An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. Snapshots record when the server process started, so any change of it is a restart; other sources compare the start time implied by the uptime.
+An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. PostgreSQL snapshots record when the server process started, so any change of it is a restart; MySQL snapshots and other sources compare the start time implied by the uptime.
 
 ## License
 

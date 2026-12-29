@@ -60,6 +60,16 @@ MySQL 8.0 and later is read live or from `collect` snapshots; Prometheus history
 - Flush: `FLUSH STATUS` restarts `Max_used_connections` but not the counters the rules read. That peak is judged by the time since the flush or the server start, whichever is shorter, both live and from history.
 - Changed settings: a ratio rule counts only the part of the counters' period after `tmp_table_size`, `max_heap_table_size`, `table_open_cache` or `thread_cache_size` was set, and holds advice back when that is too little. A default, a value from an option file, or one persisted before the server start (`SET PERSIST_ONLY` takes effect only there) is dated from that start. From history, the recorded values correct that date: a value the snapshots show earlier counts from then, and one they show changing counts from the change. When snapshots agree but the setting was set between them, that time stands if the interval is more than a tenth of the period, or if the setting has no session value; other changes made and undone between two snapshots go unseen.
 - Default temporary table limits: `SET SESSION` moves the time MySQL keeps for a setting, so a limit at its 16 MB default counts as changed only if it was persisted, a statement digest shows a `SET GLOBAL` or `SET PERSIST` of it, or snapshots show another value before. A `SET GLOBAL` leaves no such digest when it runs as a prepared statement or in a stored procedure, when `performance_schema` or the `statements_digest` consumer is off, or when the digest table is full or was truncated since; it then goes unnoticed in a live read.
+- Buffer pool size: the server rounds `innodb_buffer_pool_size` up to a multiple of `innodb_buffer_pool_chunk_size` times `innodb_buffer_pool_instances`, and the next start may use other values for both. Only sizes that the running server and the next start both keep are recommended. No size is recommended, and a warning says why, when
+  - the chunk size was changed for the next start (`SET PERSIST_ONLY`, `RESET PERSIST`), or was configured and may have been cut down to fit the pool at the last start;
+  - the pool would have to shrink below 1 GB while it has several instances, which a running server refuses.
+
+  Below 1 GB the server always runs one instance. So sizes are kept below 1 GB, or held back when the pool is larger already, when
+  - the number of instances was changed for the next start;
+  - it was configured, but the running pool is, or may have started, below 1 GB, which hides the number;
+  - MySQL 8.4 picked a number that does not fit the given CPU count. It counts the CPUs of the machine, even in a container.
+
+  A wrong CPU count that the running number of instances does not contradict cannot be noticed: a restart can then round the size up by half at most, and the recommendation carries a note. It also says when the source of the settings could not be read.
 
 ## Recommendation record
 Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.

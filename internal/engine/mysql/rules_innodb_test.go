@@ -3,6 +3,7 @@
 package mysql
 
 import (
+	"errors"
 	"maps"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 // fixture is a busy server with default settings on an 8 GB, 4 CPU SSD host.
@@ -249,6 +251,79 @@ func TestBufferPoolLargerThanRAM(t *testing.T) {
 	got := run(t, in)["innodb_buffer_pool_size"]
 	if got.Recommended != "1024" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "smallest") {
 		t.Fatalf("record = %+v", got)
+	}
+}
+
+// The rule passes its target on when the server keeps no such size, so that the
+// guardrails can say why.
+func TestBufferPoolHeldBack(t *testing.T) {
+	const knob = "innodb_buffer_pool_size"
+	pending := settings("innodb_buffer_pool_chunk_size"+safety.MySQLPending, "ON")
+	small := func(edit ...func(*rules.Input)) func(*rules.Input) {
+		return func(in *rules.Input) {
+			in.HostInfo.RAMBytes = 1 << 30
+			for _, e := range edit {
+				e(in)
+			}
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "too small", knob: knob, want: "5248", edit: pending},
+		{name: "too large", knob: knob, want: "5248", edit: func(in *rules.Input) {
+			set(in, knob, "7516192768")
+			pending(in)
+		}},
+		{name: "in range", knob: knob, edit: func(in *rules.Input) {
+			set(in, knob, "4294967296")
+			pending(in)
+		}},
+		// 1 GB with 8 instances on a 1 GB host cannot shrink while running.
+		{name: "refused", knob: knob, want: "640",
+			edit: small(settings(knob, "1073741824"), settings("innodb_buffer_pool_instances", "8"))},
+	})
+}
+
+func TestPoolSources(t *testing.T) {
+	const chunk, instances = "innodb_buffer_pool_chunk_size", "innodb_buffer_pool_instances"
+	row := func(name, column, value string) map[string]any { return map[string]any{"name": name, column: value} }
+	for name, c := range map[string]struct {
+		source    string // of the instances
+		persisted rows
+		want      string // the mark on the instances, which run as 4
+	}{
+		"default":                {"COMPILED", nil, ""},
+		"option file":            {"COMMAND_LINE", nil, ""},
+		"persisted and in use":   {"PERSISTED", rows{row(instances, "value", "4")}, ""},
+		"persisted for later":    {"COMPILED", rows{row(instances, "value", "4")}, "ON"},
+		"persisted over a file":  {"COMMAND_LINE", rows{row(instances, "value", "2")}, "ON"},
+		"persisted another":      {"PERSISTED", rows{row(instances, "value", "2")}, safety.MySQLDiffers},
+		"reset":                  {"PERSISTED", nil, "ON"},
+		"the other one is later": {"COMPILED", rows{row(chunk, "value", "268435456")}, ""},
+	} {
+		in := report(t, func(q *canned) {
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable(instances, "4"), variable(chunk, "134217728"))
+			q.results[poolSourcesSQL] = rows{row(chunk, "source", "COMPILED"), row(instances, "source", c.source),
+				row("innodb_buffer_pool_size", "source", "PERSISTED")}
+			q.results[poolPersistedSQL] = c.persisted
+		})
+		got := in.Config.Settings
+		if got[instances+safety.MySQLPending].Value != c.want || got[safety.MySQLInstancesSource].Value != c.source ||
+			got[safety.MySQLPoolSizeSource].Value != "PERSISTED" {
+			t.Errorf("%s: pending %q, source %q", name, got[instances+safety.MySQLPending].Value, got[safety.MySQLInstancesSource].Value)
+		}
+		if _, ok := got["innodb_buffer_pool_size"+safety.MySQLPending]; ok {
+			t.Errorf("%s: the size itself is marked", name)
+		}
+		if later := got[chunk+safety.MySQLPending].Value; (later != "") != (name == "the other one is later") {
+			t.Errorf("%s: chunk size pending %q", name, later)
+		}
+	}
+	// Half of the answer would pass for all of it.
+	for _, query := range []string{poolSourcesSQL, poolPersistedSQL} {
+		in := report(t, func(q *canned) { q.errs[query] = errors.New("denied") })
+		if got, ok := in.Config.Settings[safety.MySQLInstancesSource]; ok {
+			t.Errorf("unreadable: %+v", got)
+		}
 	}
 }
 

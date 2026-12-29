@@ -738,6 +738,8 @@ func onService(c Context) Context {
 func TestMySQLPoolManagedReasons(t *testing.T) {
 	const restart = " and restart, then run again"
 	const through = " through the provider (Amazon RDS)"
+	const online = "; the running pool size was set online: make sure it is also set" + through +
+		", or the restart loses it"
 	persisted := func(c Context, values map[string]string) Context {
 		for name, v := range values {
 			c.Current[name] = Setting{Value: v}
@@ -774,10 +776,9 @@ func TestMySQLPoolManagedReasons(t *testing.T) {
 			"the next start's innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances cannot be told from " +
 				"what the server reports: set innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances to the " +
 				"value you mean" + through + restart +
-				"; the running pool size was only set online, so set it" + through + " first or the restart loses it"},
+				online},
 		{"finer", smallChunk(file), 4096, 4224, finer},
-		{"finer, set online", smallChunk("DYNAMIC"), 4096, 4224, finer +
-			"; the running pool size was only set online, so set it" + through + " first or the restart loses it"},
+		{"finer, set online", smallChunk("DYNAMIC"), 4096, 4224, finer + online},
 		{"none", smallChunk(file), 4096, 4097,
 			"no innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances were found that allow it"},
 		{"reset", persisted(poolContext(t, "8.0.46", 8192, 1024, 128, 2, file, compiled, "PERSISTED"), nil), 1024, 2048,

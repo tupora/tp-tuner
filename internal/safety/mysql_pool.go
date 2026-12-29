@@ -427,12 +427,16 @@ func (p MySQLPool) onlyOnline() bool {
 	return p.changedOnline() && (!ok || p.atStart(v, p.chunk(), p.instances(), 0) < p.size())
 }
 
-// keep words the request to configure the running size.
+// keep words the reminder to configure a running size that a restart would lose.
+// A managed service may have stored the size itself, which the server does not
+// show.
 func (p MySQLPool) keep() string {
-	if p.Setting(MySQLManagedService) != "" {
-		return p.ask("it")
+	if service := p.Setting(MySQLManagedService); service != "" {
+		return fmt.Sprintf("the running pool size was set online: make sure it is also set through the provider (%s), "+
+			"or the restart loses it", service)
 	}
-	return "put it in the server's configuration"
+	return "the running pool size was only set online, so put it in the server's configuration first or " +
+		"the restart loses it"
 }
 
 // held says why a change from current to want bytes may have no size, as far
@@ -496,7 +500,7 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 	if fitted <= 0 {
 		reason := pool.held(current, want, ram)
 		if strings.Contains(reason, "restart") && pool.onlyOnline() {
-			reason += "; the running pool size was only set online, so " + pool.keep() + " first or the restart loses it"
+			reason += "; " + pool.keep()
 		}
 		warning := fmt.Sprintf("%s: change to %s dropped, no size within this run's limits is certain to be kept "+
 			"both when set online and after a restart; %s", poolKnob, recs[i].Recommended, reason)

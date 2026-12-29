@@ -174,10 +174,12 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 		current[setting] = safety.Setting{Value: s.Value, Unit: s.Unit}
 	}
 	// For history the guardrails judge the span the data covers, not the age
-	// of the server or the window that was asked for.
+	// of the server or the window that was asked for. It is passed as the
+	// observation window, with an uptime that does not limit it, so that a
+	// short span is not reported as a short server uptime.
 	uptime, window := snap.Uptime, snap.Window
 	if snap.Covered > 0 {
-		uptime, window = guardSpan(snap), 0
+		uptime, window = max(snap.Uptime, safety.MinWindow), guardSpan(snap)
 	}
 	recs, guardWarnings := safety.Apply(recs, safety.Context{
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,

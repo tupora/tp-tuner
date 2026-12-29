@@ -557,6 +557,131 @@ func TestYoungServerWithUnknownStart(t *testing.T) {
 	}
 }
 
+// The warning names whichever of the two periods is the short one.
+func TestWindowWarningNamesTheLimit(t *testing.T) {
+	for _, tc := range []struct {
+		c    Context
+		want string
+	}{
+		{Context{Uptime: time.Hour}, "server uptime is 1h0m0s, under 24h: confidence lowered to low"},
+		{Context{Uptime: time.Hour, Window: 2 * time.Hour}, "server uptime is 1h0m0s, under 24h: confidence lowered to low"},
+		{Context{Uptime: 100 * time.Hour, Window: time.Hour}, "observation window is 1h0m0s, under 24h: confidence lowered to low"},
+		{Context{}, "server uptime is unknown, treated as under 24h: confidence lowered to low"},
+		{Context{Window: time.Hour}, "server uptime is unknown, treated as under 24h: confidence lowered to low"},
+	} {
+		_, warnings := guardWindow(nil, tc.c)
+		if !slices.Equal(warnings, []string{tc.want}) {
+			t.Errorf("%+v: warnings = %q, want %q", tc.c, warnings, tc.want)
+		}
+	}
+}
+
+// Before PostgreSQL 17 an autovacuum worker uses at most 1 GB.
+func TestMemoryBudgetWorkerCap(t *testing.T) {
+	// 8 GB * 0.75 = 6144 MB, work_mem asks for more than what is left.
+	for _, tc := range []struct {
+		version, autovacuumMem, maintenanceMem, want string
+	}{
+		// (6144 - 128 - 3*1024) MB / 100 = 30146 kB.
+		{"16.4", "2097152", "65536", "30146"},
+		{"16.4", "-1", "2097152", "30146"},
+		// (6144 - 128 - 3*2048) MB is below zero: the increase is dropped.
+		{"17.2", "2097152", "65536", ""},
+		{"17.2", "-1", "2097152", ""},
+		{"", "2097152", "65536", ""},
+	} {
+		c := testContext(t)
+		c.Version = tc.version
+		c.Current["autovacuum_work_mem"] = Setting{Value: tc.autovacuumMem, Unit: "kB"}
+		c.Current["maintenance_work_mem"] = Setting{Value: tc.maintenanceMem, Unit: "kB"}
+		out, _ := guardMemory([]recommend.Recommendation{rec("work_mem", "4096", "65536", "kB")}, c)
+		var got string
+		if len(out) == 1 {
+			got = out[0].Recommended
+		}
+		if got != tc.want {
+			t.Errorf("%+v: work_mem = %q, want %q", tc, got, tc.want)
+		}
+	}
+}
+
+// An increase of maintenance_work_mem counts only up to the cap: above it,
+// it costs nothing more.
+func TestMemoryBudgetWorkerCapWeight(t *testing.T) {
+	grow := func(current, workMemKB string) (string, int) {
+		c := testContext(t)
+		c.Current["maintenance_work_mem"] = Setting{Value: current, Unit: "kB"}
+		c.Current["work_mem"] = Setting{Value: workMemKB, Unit: "kB"}
+		out, warnings := guardMemory([]recommend.Recommendation{rec("maintenance_work_mem", "64", "2047", "MB")}, c)
+		if len(out) != 1 {
+			return "", len(warnings)
+		}
+		return out[0].Recommended, len(warnings)
+	}
+	// 128 + 100*20 + 3*1024 = 5200 MB fits in 6144 MB.
+	if got, warnings := grow("65536", "20480"); got != "2047" || warnings != 0 {
+		t.Errorf("fits: %q, %d warnings", got, warnings)
+	}
+	// 128 + 100*40 = 4128 MB leaves 672 MB for each of the 3 workers.
+	if got, _ := grow("65536", "40960"); got != "672" {
+		t.Errorf("scaled below the cap: %q, want 672", got)
+	}
+	// Already at the cap, so more costs nothing even over budget.
+	if got, _ := grow("1048576", "61440"); got != "2047" {
+		t.Errorf("at the cap: %q, want 2047", got)
+	}
+}
+
+func TestMemoryBudgetWarningNamesTheExcess(t *testing.T) {
+	review := func(set map[string]string) string {
+		c := testContext(t)
+		c.Version = "17.2"
+		c.Current["autovacuum_work_mem"] = Setting{Value: "-1", Unit: "kB"}
+		for name, value := range set {
+			c.Current[name] = Setting{Value: value, Unit: c.Current[name].Unit}
+		}
+		_, warnings := guardMemory(nil, c)
+		_, names, _ := strings.Cut(strings.Join(warnings, "\n"), "; review ")
+		return names
+	}
+	for _, tc := range []struct {
+		name string
+		set  map[string]string
+		want string
+	}{
+		// 128 + 400 + 8*1024 MB.
+		{"autovacuum_work_mem", map[string]string{"autovacuum_work_mem": "1048576", "autovacuum_max_workers": "8"},
+			"autovacuum_max_workers and autovacuum_work_mem (8192 MB)"},
+		{"maintenance_work_mem", map[string]string{"maintenance_work_mem": "2097152", "autovacuum_max_workers": "4"},
+			"autovacuum_max_workers and maintenance_work_mem (8192 MB)"},
+		{"work_mem", map[string]string{"work_mem": "102400"},
+			"max_connections and work_mem (10000 MB)"},
+		// No single term covers the excess: 4096 + 3200 + 3072 MB.
+		{"several", map[string]string{"shared_buffers": "524288", "work_mem": "32768", "autovacuum_work_mem": "1048576"},
+			"shared_buffers (4096 MB), max_connections and work_mem (3200 MB), " +
+				"autovacuum_max_workers and autovacuum_work_mem (3072 MB)"},
+		// 128 + 6000 + 192 MB: a small term that alone covers the excess counts.
+		{"small but enough", map[string]string{"work_mem": "61440"},
+			"max_connections and work_mem (6000 MB), autovacuum_max_workers and maintenance_work_mem (192 MB)"},
+	} {
+		if got := review(tc.set); got != tc.want {
+			t.Errorf("%s: review %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// With autovacuum_work_mem set, maintenance_work_mem is not in the budget, so
+// work_mem being over it alone does not drop the increase.
+func TestMemoryBudgetKeepsMaintenanceWorkMem(t *testing.T) {
+	c := testContext(t)
+	c.Current["autovacuum_work_mem"] = Setting{Value: "65536", Unit: "kB"}
+	c.Current["work_mem"] = Setting{Value: "102400", Unit: "kB"} // 100*100 MB
+	out, _ := guardMemory([]recommend.Recommendation{rec("maintenance_work_mem", "64", "512", "MB")}, c)
+	if len(out) != 1 || out[0].Recommended != "512" || len(out[0].Notes) != 0 {
+		t.Fatalf("out = %+v", out)
+	}
+}
+
 // Autovacuum workers use autovacuum_work_mem instead of maintenance_work_mem
 // when it is set.
 func TestMemoryBudgetAutovacuumWorkMem(t *testing.T) {

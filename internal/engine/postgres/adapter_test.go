@@ -4,12 +4,17 @@ package postgres
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"net"
 	"slices"
 	"strings"
@@ -584,6 +589,220 @@ func TestOpenLeadsWithTheRealCause(t *testing.T) {
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != code {
 			t.Errorf("PgError = %v", pgErr)
+		}
+	}
+}
+
+// Crash recovery stamps every cluster-wide view at one moment and leaves the
+// databases without stats_reset.
+func TestCollectAfterCrashRecovery(t *testing.T) {
+	const moment = 1.7e9
+	young, old := time.Minute, 48*time.Hour
+	for _, tc := range []struct {
+		name             string
+		age              time.Duration
+		walMoment        float64
+		database         time.Duration
+		wantDB, wantThis time.Duration
+	}{
+		{name: "one young moment", age: young, walMoment: moment, wantDB: young, wantThis: young},
+		{name: "one view reset by hand", age: young, walMoment: moment + 0.000002},
+		{name: "one old moment", age: old, walMoment: moment},
+		{name: "database starts known", age: young, walMoment: moment, database: time.Second,
+			wantDB: time.Second, wantThis: time.Second},
+	} {
+		q := server(17)
+		q.results[databaseSQL][0]["stats_age_seconds"] = tc.database.Seconds()
+		q.results[databaseSQL][0]["current_age_seconds"] = tc.database.Seconds()
+		for sql, at := range map[string]float64{checkpointerSQL: moment, walSQL: tc.walMoment, ioSQL: moment} {
+			q.results[sql][0]["stats_age_seconds"] = tc.age.Seconds()
+			q.results[sql][0]["reset_at"] = at
+		}
+		snap, err := adapter(q).Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Windows["pg_stat_database"]; got != tc.wantDB || snap.Window != tc.wantThis {
+			t.Errorf("%s: database window = %v and %v, want %v and %v", tc.name, got, snap.Window, tc.wantDB, tc.wantThis)
+		}
+		if _, ok := snap.Metrics["pg_stat_wal.reset_at"]; ok {
+			t.Errorf("%s: the reset moment is reported as a metric", tc.name)
+		}
+	}
+	for _, sql := range []string{bgwriterSQL, checkpointerSQL, walSQL, ioSQL} {
+		if !strings.Contains(sql, "AS reset_at") {
+			t.Errorf("query does not read the reset moment: %s", sql)
+		}
+	}
+
+	// One view says nothing about what the others share.
+	q := server(15)
+	q.results[bgwriterSQL][0]["stats_age_seconds"] = young.Seconds()
+	q.results[bgwriterSQL][0]["reset_at"] = moment
+	q.results[databaseSQL][0]["stats_age_seconds"] = 0.0
+	snap, err := adapter(q).Collect(context.Background())
+	if err != nil || snap.Windows["pg_stat_database"] != 0 {
+		t.Errorf("single view: database window = %v, %v", snap.Windows["pg_stat_database"], err)
+	}
+}
+
+// On 15 a role that has INHERIT is blocked by the group it is a member
+// through, so changing its attribute would do nothing.
+func TestInspectRoleNotInheritedThroughGroup(t *testing.T) {
+	q := server(15)
+	q.results[rolesSQL] = rows{{
+		"pg_read_all_stats": false, "pg_read_all_stats_member": true,
+		"pg_read_all_settings": true, "pg_read_all_settings_member": true,
+		"inherits": true,
+	}}
+	got, err := adapter(q).Inspect(context.Background())
+	if err != nil || len(got.MissingPrivileges) != 1 {
+		t.Fatalf("Inspect = %+v, %v", got, err)
+	}
+	if d := got.MissingPrivileges[0].Detail; !strings.HasSuffix(d, "run GRANT pg_monitor TO <tuning role>") {
+		t.Errorf("detail = %q", d)
+	}
+}
+
+func TestInspectRoleNotInherited(t *testing.T) {
+	for major, fix := range map[int]string{
+		15: "ALTER ROLE <tuning role> INHERIT",
+		16: "GRANT pg_monitor TO <tuning role> WITH INHERIT TRUE",
+		18: "GRANT pg_monitor TO <tuning role> WITH INHERIT TRUE",
+	} {
+		q := server(major)
+		q.results[rolesSQL] = rows{{
+			"pg_read_all_stats": false, "pg_read_all_stats_member": true,
+			"pg_read_all_settings": false, "pg_read_all_settings_member": false,
+		}}
+		got, err := adapter(q).Inspect(context.Background())
+		if err != nil || len(got.MissingPrivileges) != 2 {
+			t.Fatalf("Inspect = %+v, %v", got, err)
+		}
+		if d := got.MissingPrivileges[0].Detail; !strings.Contains(d, "does not inherit") || !strings.Contains(d, fix) {
+			t.Errorf("pg%d: member detail = %q, want %q", major, d, fix)
+		}
+		if d := got.MissingPrivileges[1].Detail; !strings.Contains(d, "GRANT pg_monitor to the tuning role") || strings.Contains(d, "inherit") {
+			t.Errorf("pg%d: plain role detail = %q", major, d)
+		}
+	}
+}
+
+type rejection struct{ code, message string }
+
+// splitServer offers TLS and rejects the startup of TLS and plaintext
+// connections differently, as a server does with hostssl and hostnossl rules.
+func splitServer(t *testing.T, overTLS, plain rejection) int {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	// startup reads one startup packet and returns its protocol code.
+	startup := func(r io.Reader) (uint32, bool) {
+		head := make([]byte, 8)
+		if _, err := io.ReadFull(r, head); err != nil {
+			return 0, false
+		}
+		rest := int64(binary.BigEndian.Uint32(head)) - int64(len(head))
+		_, err := io.CopyN(io.Discard, r, rest)
+		return binary.BigEndian.Uint32(head[4:]), err == nil
+	}
+	serve := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		code, ok := startup(conn)
+		reply := plain
+		if ok && code == 80877103 { // SSLRequest
+			_, _ = conn.Write([]byte("S"))
+			conn, reply = tls.Server(conn, config), overTLS
+			_, ok = startup(conn)
+		}
+		if !ok {
+			return
+		}
+		body := "SFATAL\x00C" + reply.code + "\x00M" + reply.message + "\x00\x00"
+		_, _ = conn.Write(append(binary.BigEndian.AppendUint32([]byte("E"), uint32(len(body)+4)), body...))
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn)
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// A missing pg_hba.conf entry for one kind of connection is not why the other
+// kind failed.
+func TestOpenLeadsWithTheMoreSpecificServerError(t *testing.T) {
+	noEntry := rejection{"28000", `no pg_hba.conf entry for host "127.0.0.1", user "u"`}
+	rejected := rejection{"28000", `pg_hba.conf rejects connection for host "127.0.0.1"`}
+	noRole := rejection{"28000", `role "u" does not exist`}
+	busy := rejection{"53300", "sorry, too many clients already"}
+	for _, tc := range []struct {
+		name           string
+		overTLS, plain rejection
+		want           rejection
+	}{
+		{"hostssl only", busy, noEntry, busy},
+		{"hostssl only, same code", noRole, noEntry, noRole},
+		{"hostssl with a reject line", busy, rejected, busy},
+		{"hostnossl only", noEntry, busy, busy},
+		{"hostnossl only, same code", noEntry, noRole, noRole},
+		{"no entry for either", noEntry, noEntry, noEntry},
+	} {
+		isolatePGEnv(t)
+		_, err := Open(context.Background(), engine.Params{
+			Host: "127.0.0.1", Port: splitServer(t, tc.overTLS, tc.plain), User: "u",
+		})
+		if err == nil {
+			t.Fatal("want error")
+		}
+		headline, _, _ := strings.Cut(err.Error(), "\n")
+		if !strings.Contains(headline, tc.want.message) {
+			t.Errorf("%s: headline = %q, want %q", tc.name, headline, tc.want.message)
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Message != tc.want.message {
+			t.Errorf("%s: PgError = %v", tc.name, pgErr)
+		}
+	}
+}
+
+// A server that answered outranks one that refused TLS or could not be
+// dialled, wherever it is in the host list.
+func TestOpenLeadsWithAServerErrorOverOtherHosts(t *testing.T) {
+	busy := rejection{"53300", "sorry, too many clients already"}
+	for name, hosts := range map[string]func(plainOnly, answering int) (string, []int){
+		"refused TLS first": func(p, a int) (string, []int) { return "127.0.0.1,127.0.0.1", []int{p, a} },
+		"refused TLS last":  func(p, a int) (string, []int) { return "127.0.0.1,127.0.0.1", []int{a, p} },
+		"dead address last": func(_, a int) (string, []int) { return "127.0.0.1,/nonexistent", []int{a, a} },
+	} {
+		isolatePGEnv(t)
+		host, ports := hosts(rejectingServer(t, "28P01", "unused"), splitServer(t, busy, busy))
+		t.Setenv("PGPORT", fmt.Sprintf("%d,%d", ports[0], ports[1]))
+		_, err := Open(context.Background(), engine.Params{Host: host, User: "u", SSLMode: "require"})
+		if err == nil {
+			t.Fatal("want error")
+		}
+		headline, _, _ := strings.Cut(err.Error(), "\n")
+		if !strings.Contains(headline, busy.message) || strings.Contains(err.Error(), "does not offer TLS") {
+			t.Errorf("%s: err = %v", name, err)
 		}
 	}
 }

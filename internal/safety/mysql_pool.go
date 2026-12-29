@@ -617,6 +617,10 @@ func (p MySQLPool) held(current, want, ram, room, later float64) string {
 		if !ok {
 			chunk, instances = p.chunk(), p.instances()
 			size = p.rounded(chunk*instances, limit)
+			// Rounding up can pass what a restart may name: round down then.
+			if float64(size) > max(float64(p.size()), limit) {
+				size = p.rounded(chunk*instances, 0)
+			}
 		}
 		return cause + ": " + p.advice(size, chunk, instances, "turn it ON in the startup options, ") +
 			"; that restart also loads every other setting in performance_schema.persisted_variables, " +

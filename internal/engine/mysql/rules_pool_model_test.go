@@ -394,6 +394,13 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 	if strings.Contains(all, "persisted_globals_load is OFF") != (notLoaded && all != "" && !dropped) {
 		return fail("persisted_globals_load is misreported")
 	}
+	// A server that loads no persisted settings is named no size for a restart
+	// above what runs and what the budget leaves.
+	if m := restartRequest.FindStringSubmatch(all); m != nil && notLoaded {
+		if size, _ := strconv.ParseInt(m[1], 10, 64); size > max(s.size, room) {
+			return fail("%d MB is named, above what runs and the room of %d MB", size/testMiB, room/testMiB)
+		}
+	}
 	// The setups that get no size at all.
 	outOfRange := !s.loadOff && (s.rowInstances && (s.persistInst < 1 || s.persistInst > 64) ||
 		s.rowChunk && s.persistChunk < testMiB)
@@ -788,6 +795,15 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		if msg := checkAdvice(s, c.ramMB, recs, warnings); msg != "" {
 			t.Errorf("%s: %s", c.name, msg)
 		}
+	}
+
+	// A running size that is no multiple of the chunk size times the instances,
+	// with a budget that ends below the next one.
+	uneven := poolServer{old: true, cpus: 8, toolCPUs: 8, loadOff: true, connections: 3800}.start(8704 * testMiB)
+	uneven.size = 8704 * testMiB
+	recs, warnings := poolAdvice(fixture(t), uneven, 18000, false)
+	if msg := checkAdvice(uneven, 18000, recs, warnings); msg != "" || restartRequest.FindString(strings.Join(warnings, "\n")) == "" {
+		t.Errorf("uneven size: %s %q, room %d MB", msg, warnings, uneven.room(18000, recs)/testMiB)
 	}
 
 	base := fixture(t)

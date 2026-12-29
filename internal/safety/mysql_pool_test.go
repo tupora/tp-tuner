@@ -1070,3 +1070,20 @@ func TestMySQLPoolHugePersistedChunk(t *testing.T) {
 		}
 	}
 }
+
+// With no settings found on a server that loads no persisted ones, the running
+// size is named in whole units, rounded down where rounding up would take more
+// than the budget leaves.
+func TestMySQLPoolNotLoadedNamesNoMoreThanRoom(t *testing.T) {
+	for _, c := range []struct {
+		room, named int
+	}{{8850, 8192}, {9216, 9216}} {
+		ctx := poolContext(t, "8.0.46", 11800, 8704, 128, 8, file, compiled, compiled)
+		ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+		room := float64(c.room << 20)
+		got := mysqlPool(ctx).held(8704<<20, 9728<<20, 11800<<20, room, room)
+		if want := offReason(persist(c.named, 128, 8)); got != want {
+			t.Errorf("room %d MB: %q, want %q", c.room, got, want)
+		}
+	}
+}

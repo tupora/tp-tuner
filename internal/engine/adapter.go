@@ -39,7 +39,7 @@ const (
 
 // Topology describes the role of the server in replication.
 type Topology struct {
-	Role     string // RolePrimary or RoleReplica
+	Role     string // RolePrimary, RoleReplica, or "unknown" when it cannot be told
 	Replicas int
 }
 

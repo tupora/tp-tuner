@@ -357,7 +357,7 @@ func TestInspectRole(t *testing.T) {
 				q.errs[replicationSQL] = denied
 				q.results[replicaStatusSQL] = rows{}
 			}},
-		{name: "unreadable", version: "8.4.3", want: "primary", missing: true,
+		{name: "unreadable", version: "8.4.3", want: "unknown", missing: true,
 			edit: func(q *canned) {
 				q.errs[replicationSQL] = denied
 				q.errs[replicaStatusSQL] = denied
@@ -848,6 +848,10 @@ func TestIdentity(t *testing.T) {
 	}{
 		"primary": {func(*canned) {}, engine.RolePrimary},
 		"replica": {func(q *canned) { q.results[replicationSQL] = rows{{"ok": int64(1)}} }, engine.RoleReplica},
+		"unreadable replication": {func(q *canned) {
+			q.errs[replicationSQL] = denied
+			q.errs[replicaStatusSQL] = denied
+		}, roleUnknown},
 		"group member with an unreadable role": {func(q *canned) {
 			q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", "g"))
 			q.errs[memberRoleSQL] = denied

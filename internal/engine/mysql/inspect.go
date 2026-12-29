@@ -23,7 +23,7 @@ const (
 	grantSys        = "SELECT on sys"
 )
 
-// roleUnknown is reported for a group member whose role cannot be read.
+// roleUnknown is reported when the role cannot be read.
 const roleUnknown = "unknown"
 
 const (
@@ -94,7 +94,8 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	}
 	// What stays unknown without SELECT on performance_schema.
 	var unknown []string
-	if res.Server.Role == roleUnknown {
+	// Outside a group the missing REPLICATION CLIENT says it all.
+	if res.Server.Role == roleUnknown && repl.grouped {
 		unknown = append(unknown, "the role of this group replication member, which may be a secondary")
 	}
 	// The threads table is empty without performance_schema, and Replicas has
@@ -150,14 +151,14 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 // time computed from it would wobble by a second and look like a restart in
 // every interval. History compares uptimes instead, with a tolerance.
 //
-// An unknown role only matches an unknown role (see Identity.Mismatch). Its
+// A role that cannot be read is unknown, never primary. An unknown role only matches an unknown role (see Identity.Mismatch). Its
 // samples may come from a secondary, so they are left out once the role can be
 // read, rather than mixed with those of a primary.
 func (a *Adapter) identity(ctx context.Context, v serverVersion, vars map[string]string) (engine.Identity, replication) {
 	repl := a.role(ctx, v)
 	id := engine.Identity{ID: vars["server_uuid"], Endpoint: a.endpoint, Role: repl.role}
-	grouped := repl.groupChannel || vars["group_replication_group_name"] != ""
-	if grouped && !repl.membersRead && repl.role != engine.RoleReplica {
+	repl.grouped = repl.groupChannel || vars["group_replication_group_name"] != ""
+	if repl.grouped && !repl.membersRead && repl.role != engine.RoleReplica {
 		id.Role = roleUnknown
 	}
 	return id, repl
@@ -180,10 +181,12 @@ type replication struct {
 	role         string
 	statusRead   bool // the replication channels could be read
 	groupChannel bool // a group replication channel was among them
+	grouped      bool // the server is in a replication group
 	membersRead  bool // the group's member table could be read
 }
 
-// role reports whether the server is a primary or a replica.
+// role reports whether the server is a primary or a replica, or unknown when
+// neither the replication tables nor SHOW REPLICA STATUS can be read.
 //
 // A replication channel other than group replication's own makes a replica.
 // Group replication has its channels on the primary too, so a group member
@@ -205,6 +208,7 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 		})
 	}
 	if err != nil {
+		out.role = roleUnknown
 		return out
 	}
 	out.statusRead = true

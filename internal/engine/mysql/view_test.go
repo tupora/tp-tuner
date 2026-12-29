@@ -347,3 +347,28 @@ func TestRedoCapacityIsReadLive(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// The text for an unknown role must not speak of a group outside one.
+func TestInspectUnknownRoleText(t *testing.T) {
+	denied := errors.New("command denied")
+	for group, want := range map[string]bool{"": false, "g": true} {
+		q := server("8.4.3")
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", group))
+		for _, query := range []string{replicationSQL, replicaStatusSQL, memberRoleSQL, digestsProbeSQL} {
+			q.errs[query] = denied
+		}
+		res, err := adapter(q).Inspect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all []string
+		for _, p := range res.MissingPrivileges {
+			all = append(all, p.Detail)
+		}
+		text := strings.Join(all, "\n")
+		if strings.Contains(text, "group") != want || !strings.Contains(text, "whether the server is a replica") ||
+			res.Topology.Role != roleUnknown {
+			t.Errorf("group %q: role %s, details %q", group, res.Topology.Role, text)
+		}
+	}
+}

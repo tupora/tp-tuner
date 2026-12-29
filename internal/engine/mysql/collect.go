@@ -135,7 +135,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 			// Without the variables only the host name can tell a managed service.
 			vars, _ := a.variables(ctx)
 			snap.Warnings = append(snap.Warnings, performanceSchemaUnread+
-				enablePerfSchema(detectManaged(vars, a.host))+" to get them")
+				enablePerfSchema(detectManaged(vars, a.host), "to get them"))
 		}
 	}
 

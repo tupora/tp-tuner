@@ -12,7 +12,8 @@ import (
 // provider. Each case finds the service without performance_schema being ON.
 func TestPerformanceSchemaOffByService(t *testing.T) {
 	const (
-		detail = " to read statement and wait statistics; until then the replica count is unknown"
+		detail = " to read statement and wait statistics"
+		until  = "; until then the replica count is unknown"
 		unread = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; "
 		self   = "set performance_schema=ON in my.cnf and restart"
 	)
@@ -23,16 +24,20 @@ func TestPerformanceSchemaOffByService(t *testing.T) {
 		vars map[string]string
 		host string
 		fix  string
+		// caveat follows the purpose of turning it on.
+		caveat string
 	}{
 		"self-managed": {fix: self},
 		"Amazon Aurora": {
-			vars: map[string]string{"aurora_version": "3.05.2", "basedir": "/rdsdbbin/mysql/"},
-			fix:  provider("Amazon Aurora"),
+			vars:   map[string]string{"aurora_version": "3.05.2", "basedir": "/rdsdbbin/mysql/"},
+			fix:    provider("Amazon Aurora"),
+			caveat: " (AWS advises against it on db.t2, db.t3 and db.t4g instances, which may run out of memory)",
 		},
 		"Amazon RDS": {vars: map[string]string{"basedir": "/rdsdbbin/mysql/"}, fix: provider("Amazon RDS")},
 		"Google Cloud SQL": {
-			vars: map[string]string{"cloudsql_iam_authentication": "OFF"},
-			fix:  provider("Google Cloud SQL"),
+			vars:   map[string]string{"cloudsql_iam_authentication": "OFF"},
+			fix:    provider("Google Cloud SQL"),
+			caveat: " (not possible on shared-core instances)",
 		},
 		"Azure Database for MySQL": {
 			host: "x.mysql.database.azure.com",
@@ -60,7 +65,7 @@ func TestPerformanceSchemaOffByService(t *testing.T) {
 			if err != nil || len(res.MissingPrivileges) != 1 {
 				t.Fatalf("Inspect = %+v, %v", res, err)
 			}
-			if got, want := res.MissingPrivileges[0].Detail, "is OFF; "+tc.fix+detail; got != want {
+			if got, want := res.MissingPrivileges[0].Detail, "is OFF; "+tc.fix+detail+tc.caveat+until; got != want {
 				t.Errorf("detail = %q, want %q", got, want)
 			}
 			snap, err := a.Collect(ctx)
@@ -70,7 +75,7 @@ func TestPerformanceSchemaOffByService(t *testing.T) {
 		})
 		t.Run(name+"/Collect", func(t *testing.T) {
 			snap, err := off().Collect(ctx)
-			if want := []string{unread + tc.fix + " to get them"}; err != nil || !slices.Equal(snap.Warnings, want) {
+			if want := []string{unread + tc.fix + " to get them" + tc.caveat}; err != nil || !slices.Equal(snap.Warnings, want) {
 				t.Errorf("Collect = %q, %v, want %q", snap.Warnings, err, want)
 			}
 		})

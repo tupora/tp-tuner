@@ -112,8 +112,8 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		missing(grantProcess, "InnoDB metrics are not read without it; GRANT PROCESS ON *.* TO the tuning user")
 	}
 	if !perfSchema {
-		missing("performance_schema", "is OFF; "+enablePerfSchema(detectManaged(vars, a.host))+" "+
-			"to read statement and wait statistics; until then the replica count is unknown")
+		missing("performance_schema", "is OFF; "+enablePerfSchema(detectManaged(vars, a.host),
+			"to read statement and wait statistics")+"; until then the replica count is unknown")
 		// Collect on this adapter need not say it again.
 		a.performanceSchemaReported = true
 	} else {
@@ -186,13 +186,23 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 
 const selfManagedPerfSchema = "set performance_schema=ON in my.cnf and restart"
 
-// enablePerfSchema says how to turn performance_schema on. A managed service's
-// customers have no my.cnf.
-func enablePerfSchema(service string) string {
-	if service != "" {
-		return "turn performance_schema on through the provider (" + service + ") and restart"
+// enablePerfSchema says how to turn performance_schema on and what for. A
+// managed service's customers have no my.cnf, and some providers limit which
+// instances should or can run it:
+// https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.BestPractices.Performance.html
+// https://docs.cloud.google.com/sql/docs/mysql/flags#tips-performance-schema
+func enablePerfSchema(service, purpose string) string {
+	if service == "" {
+		return selfManagedPerfSchema + " " + purpose
 	}
-	return selfManagedPerfSchema
+	advice := "turn performance_schema on through the provider (" + service + ") and restart " + purpose
+	switch service {
+	case "Amazon Aurora":
+		advice += " (AWS advises against it on db.t2, db.t3 and db.t4g instances, which may run out of memory)"
+	case "Google Cloud SQL":
+		advice += " (not possible on shared-core instances)"
+	}
+	return advice
 }
 
 // detectManaged recognizes managed services from their variables and host

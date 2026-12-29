@@ -473,6 +473,12 @@ func TestInspectMissingPrivileges(t *testing.T) {
 		}
 	}
 
+	// variables_info and persisted_variables need no grant, so the times
+	// settings were changed are not among what is lost.
+	const unread = "statement digests, wait summaries, redo log files and sys views are not read without it, "
+	if detail := got.MissingPrivileges[1].Detail; !strings.HasPrefix(detail, unread) {
+		t.Errorf("performance_schema detail = %q, want the prefix %q", detail, unread)
+	}
 	// With performance_schema off, its grants are not reported too.
 	q.results[variablesSQL] = rows{variable("performance_schema", "OFF")}
 	got, err = adapter(q).Inspect(context.Background())

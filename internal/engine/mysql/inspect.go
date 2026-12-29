@@ -119,8 +119,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		a.performanceSchemaReported = true
 	} else {
 		if !probe(digestsProbeSQL, waitsProbeSQL) {
-			detail := "statement digests, wait summaries, redo log files, sys views and the times settings were changed " +
-				"are not read without it"
+			detail := "statement digests, wait summaries, redo log files and sys views are not read without it"
 			if len(unknown) > 0 {
 				detail += ", and these are unknown: " + strings.Join(unknown, "; ")
 				unknown = nil

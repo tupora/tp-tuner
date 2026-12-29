@@ -5,6 +5,7 @@ package cli
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/engine/fake"
+	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/store"
 )
 
@@ -64,5 +66,78 @@ func TestRecommendMySQLHistoryWarnings(t *testing.T) {
 	got = recommendJSON(t, "--source", "snapshots", "--window", "3d")
 	if w := strings.Join(got.Warnings, "\n"); !strings.Contains(w, "max_connections: no raise, open_files_limit 961") {
 		t.Errorf("warnings = %q", w)
+	}
+}
+
+// The buffer pool advice rests on the settings and the metrics, not on whether
+// they were read live or from stored snapshots.
+func TestRecommendMySQLBufferPoolLiveAndHistory(t *testing.T) {
+	a := fake.New()
+	useFake(t, a)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	err := config.Save(path, &config.Config{Targets: map[string]config.Target{
+		"prod": {Engine: "mysql", Host: "db.example.com"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvPath, path)
+	a.Info.Version = "8.4.3"
+	a.Config = engine.Config{Settings: map[string]engine.Setting{}}
+	for name, value := range map[string]string{
+		"innodb_buffer_pool_size": "134217728", "innodb_buffer_pool_chunk_size": "134217728",
+		"innodb_buffer_pool_instances": "1", "innodb_page_size": "16384", "persisted_globals_load": "ON",
+		"persisted_variables.read": "yes", "innodb_buffer_pool_size.source": "COMPILED",
+		"innodb_buffer_pool_chunk_size.source": "COMPILED", "innodb_buffer_pool_instances.source": "COMPILED",
+	} {
+		a.Config.Settings[name] = engine.Setting{Value: value}
+	}
+	for _, name := range []string{"innodb_buffer_pool_size", "innodb_buffer_pool_chunk_size"} {
+		a.Config.Settings[name] = engine.Setting{Value: a.Config.Settings[name].Value, Unit: "B"}
+	}
+	// metrics adds the counters n times over to the same gauges.
+	metrics := func(n float64) map[string]float64 {
+		return map[string]float64{
+			"status.Innodb_buffer_pool_read_requests": n * 100_000,
+			"status.Innodb_buffer_pool_reads":         n * 5_000,
+			"status.Innodb_buffer_pool_wait_free":     n * 3,
+			"status.Innodb_buffer_pool_pages_free":    10,
+			"status.Innodb_buffer_pool_pages_total":   8192,
+		}
+	}
+	a.Snapshot = engine.Snapshot{CollectedAt: now(), Uptime: 72 * time.Hour, Metrics: metrics(1)}
+
+	db := filepath.Join(t.TempDir(), "snapshots.db")
+	t.Setenv(store.EnvPath, db)
+	s, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, age := range []time.Duration{48 * time.Hour, 0} {
+		snap := engine.Snapshot{CollectedAt: now().Add(-age), Uptime: 72*time.Hour - age, Metrics: metrics(float64(i + 1))}
+		if err := s.Save(context.Background(), "prod", "mysql", snap, engine.MetricKinds("mysql")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	advice := func(args ...string) recommend.Recommendation {
+		t.Helper()
+		report := recommendJSON(t, args...)
+		for _, r := range report.Recommendations {
+			if r.Knob == "innodb_buffer_pool_size" {
+				// The evidence says which span it was seen in.
+				r.Evidence = nil
+				return r
+			}
+		}
+		t.Fatalf("%q: no buffer pool advice in %+v", args, report)
+		return recommend.Recommendation{}
+	}
+	live, stored := advice(), advice("--source", "snapshots", "--window", "3d")
+	if !reflect.DeepEqual(live, stored) {
+		t.Errorf("live = %+v\nfrom snapshots = %+v", live, stored)
 	}
 }

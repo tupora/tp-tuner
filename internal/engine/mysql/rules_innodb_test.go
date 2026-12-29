@@ -195,6 +195,13 @@ func TestBufferPoolRule(t *testing.T) {
 		{name: "above target", knob: knob, edit: settings(knob, "6442450944")}, // 6 GB, 75%
 		{name: "too large", knob: knob, want: "5120", conf: recommend.ConfidenceMedium,
 			edit: settings(knob, "7516192768")}, // 7 GB
+		// Free pages spare a raise only: the memory is still needed elsewhere.
+		{name: "too large with free pages", knob: knob, want: "5120", conf: recommend.ConfidenceMedium,
+			edit: func(in *rules.Input) {
+				settings(knob, "7516192768")(in)
+				metrics(map[string]float64{"status.Innodb_buffer_pool_pages_free": 4096,
+					"status.Innodb_buffer_pool_pages_total": 8192})(in)
+			}},
 		{name: "without RAM", knob: knob, edit: func(in *rules.Input) { in.HostInfo.RAMBytes = 0 }},
 	})
 

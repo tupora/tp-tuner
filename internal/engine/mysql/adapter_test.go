@@ -226,6 +226,9 @@ func TestCurrentConfig(t *testing.T) {
 		"max_heap_table_size":       {Value: "16777216", Unit: "B"},
 		safety.MySQLInstancesSource: {Value: "COMPILED"},
 		safety.MySQLChunkSource:     {Value: "COMPILED"},
+		safety.MySQLSizeSource:      {Value: "COMPILED"},
+		safety.MySQLReadIOSource:    {Value: "COMPILED"},
+		safety.MySQLParallelSource:  {Value: "COMPILED"},
 	} {
 		if c.Settings[name] != want {
 			t.Errorf("%s = %+v, want %+v", name, c.Settings[name], want)
@@ -1017,6 +1020,28 @@ func TestInspectFailedProbes(t *testing.T) {
 		res, err := adapter(q).Inspect(context.Background())
 		if err != nil || len(res.MissingPrivileges) != 0 || !slices.Equal(res.Warnings, want) {
 			t.Errorf("%s: %+v, %q, %v, want %q", c.name, res.MissingPrivileges, res.Warnings, err, want)
+		}
+	}
+}
+
+// The canned server answers a query whatever it asks for, so the names the
+// queries ask for are checked here.
+func TestQueriesNameTheirSettings(t *testing.T) {
+	limits := []string{"max_heap_table_size", "tmp_table_size"}
+	for _, c := range []struct {
+		query, format string
+		names         []string
+	}{
+		{poolSourcesSQL, "'%s'", []string{"innodb_buffer_pool_chunk_size", "innodb_buffer_pool_instances",
+			"innodb_buffer_pool_size", "innodb_read_io_threads", "innodb_parallel_read_threads"}},
+		{variableAgesSQL, "'%s'", judgedByRatios},
+		{persistedSQL, "'%s'", limits},
+		{setStatementsSQL, "'%%%s%%'", limits},
+	} {
+		for _, name := range c.names {
+			if !strings.Contains(c.query, fmt.Sprintf(c.format, name)) {
+				t.Errorf("%s is not asked for by %s", name, c.query)
+			}
 		}
 	}
 }

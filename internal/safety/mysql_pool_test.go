@@ -1087,3 +1087,53 @@ func TestMySQLPoolNotLoadedNamesNoMoreThanRoom(t *testing.T) {
 		}
 	}
 }
+
+// heldSize checks the settings a restart is asked to name for a change from
+// the running size to want MB, with room MB left to the pool by the budget.
+func heldSize(t *testing.T, name string, c Context, want int, room float64, named string) {
+	t.Helper()
+	pool := mysqlPool(c)
+	got := pool.held(float64(pool.size()), float64(int64(want)<<20), float64(c.Host.RAMBytes), room*(1<<20), room*(1<<20))
+	if named == "" && got != "" || !strings.Contains(got, named) {
+		t.Errorf("%s: %q, want %q", name, got, named)
+	}
+}
+
+// A raise of at least 2x goes on to the target of the buffer pool rule, but no
+// further than the room the memory budget leaves.
+func TestMySQLPoolSettingsGoalWithinRoom(t *testing.T) {
+	// The target is 1792 MB.
+	c := threads(onService(poolContext(t, "8.0.46", 2926, 590, 2, 1, file, file, file)), 5, 4)
+	heldSize(t, "room 1216 MB", c, 1180, 1216, provider(1088, 64, 1))
+}
+
+// A capped reduction is done anywhere from the goal to 80% of RAM, so the
+// settings that end highest in that range are no closer to it.
+func TestMySQLPoolSettingsCappedReductionRange(t *testing.T) {
+	c := threads(poolContext(t, "8.0.46", 1148, 1440, 32, 45, file, compiled, file), 64, 32)
+	heldSize(t, "half of 1440 MB", c, 720, math.Inf(1), persist(1440, 32, 1))
+}
+
+// Between settings that end alike, the running chunk size is kept.
+func TestMySQLPoolSettingsKeepRunningChunk(t *testing.T) {
+	c := threads(onService(poolContext(t, "8.0.46", 1008, 1152, 8, 1, "DYNAMIC", file, compiled)), 4, 4)
+	heldSize(t, "8 MB chunks", c, 640, math.Inf(1), provider(1152, 8, 1))
+}
+
+// The running chunk size is given up only for more than 1000 chunks.
+func TestMySQLPoolSettingsChunkCount(t *testing.T) {
+	for _, c := range []struct{ size, chunk int }{{16000, 16}, {16016, 128}} {
+		ctx := threads(poolContext(t, "8.4.13", 16670, c.size, 16, 1, "DYNAMIC", file, "PERSISTED"), 16, 4)
+		ctx.Current[poolKnob+MySQLPersisted] = Setting{Value: strconv.Itoa(c.size << 20)}
+		ctx.Current[instancesVariable+MySQLPersisted] = Setting{Value: "1"}
+		// 16016 MB is no multiple of 128 MB: it is rounded down to 16000.
+		heldSize(t, strconv.Itoa(c.size/16)+" chunks", ctx, 10752, math.Inf(1), persist(16000, c.chunk, 1))
+	}
+}
+
+// Where only the budget stands in the way, nothing is said about the settings:
+// without it no restart would be found wanting either.
+func TestMySQLPoolHeldByBudgetAlone(t *testing.T) {
+	c := threads(onService(poolContext(t, "8.4.13", 990, 494, 494, 1, file, file, file)), 16, 4)
+	heldSize(t, "room 600 MB", c, 640, 600, "")
+}

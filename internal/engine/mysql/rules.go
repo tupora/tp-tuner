@@ -108,15 +108,16 @@ var flushed = map[string]bool{"status.Max_used_connections": true}
 
 // peakWindow is how long the values FLUSH STATUS resets have been accumulating
 // under the present workload: peakAge, or less when the samples show that the
-// server took over from another. What it saw as a replica says little about
-// what a primary needs.
+// server took over from another, or took back what it had handed over. What it
+// saw as a replica says little about what a primary needs.
 func peakWindow(s engine.Snapshot) time.Duration {
 	age := peakAge(s)
-	if s.Handover.IsZero() {
+	since := later(s.Handover, s.PrimarySince)
+	if since.IsZero() {
 		return age
 	}
 	// Zero would mean that the start is unknown.
-	return min(age, max(s.CollectedAt.Sub(s.Handover), time.Second))
+	return min(age, max(s.CollectedAt.Sub(since), time.Second))
 }
 
 // flushSource keys the age of the counters that FLUSH STATUS resets, in the

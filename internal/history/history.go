@@ -49,8 +49,11 @@ type Sample struct {
 // A predecessor is only a server whose data the connected one holds, which a
 // copy of a running server does too. So its samples must look like a handover:
 // one unbroken run, and only then the first samples of the connected server.
+//
+// The samples left out still tell since when the connected server has been the
+// primary, which is kept as PrimarySince.
 func FilterServer(s Series, connected engine.Identity, predecessors []string) (kept Series, excluded int, reasons []string) {
-	kept = Series{Kinds: s.Kinds}
+	kept = Series{Kinds: s.Kinds, PrimarySince: primarySince(s, connected)}
 	seen := map[string]bool{}
 	handedOver := handovers(s.Samples, connected, predecessors)
 	mismatch := func(server engine.Identity) string {
@@ -112,6 +115,38 @@ func handovers(samples []Sample, connected engine.Identity, predecessors []strin
 	return out
 }
 
+// primarySince returns the first sample of the last unbroken run of the
+// connected server as the primary at its address, or zero when no other primary
+// was seen there before that run, or the run began before the requested range.
+func primarySince(s Series, connected engine.Identity) time.Time {
+	var since time.Time
+	if connected.Role != engine.RolePrimary {
+		return since
+	}
+	other := false // whether the last primary seen was another server
+	see := func(sample Sample, inRange bool) {
+		server := sample.Server
+		if server.Role != connected.Role || server.Endpoint != connected.Endpoint {
+			return
+		}
+		own := server.Mismatch(connected) == ""
+		if own && other && inRange {
+			since = sample.At
+		}
+		// A sample without an ID may be of either server.
+		other = !own && (other || server.ID != "" && connected.ID != "")
+	}
+	// Before has only the newest sample of each server, so it tells which one
+	// was the last but not since when.
+	for _, sample := range s.Before {
+		see(sample, false)
+	}
+	for _, sample := range s.Samples {
+		see(sample, true)
+	}
+	return since
+}
+
 // Series is a set of samples of one server.
 type Series struct {
 	Kinds   map[string]engine.MetricKind
@@ -119,6 +154,10 @@ type Series struct {
 	// Before holds samples taken before the requested range, ascending by At.
 	// LeadIn may use the newest one.
 	Before []Sample
+	// PrimarySince is set by FilterServer: the first sample since the connected
+	// server last took the address over from another primary, whether or not
+	// that one's samples were kept. Zero when none was seen.
+	PrimarySince time.Time
 }
 
 // LeadIn adds the newest sample taken before from when it is no further from
@@ -170,7 +209,8 @@ type Analysis struct {
 	Levels  map[string]engine.Level // of each gauge
 	// Handover is the first of the unbroken run of the last server's samples,
 	// zero when all of them are of one server.
-	Handover time.Time
+	Handover     time.Time
+	PrimarySince time.Time // as in Series
 	// MinCovered is the shortest coverage among the other counters, or Covered
 	// when there is no counter.
 	MinCovered time.Duration
@@ -187,7 +227,7 @@ func Analyze(s Series) (Analysis, error) {
 	a := Analysis{
 		Start: first.At, End: last.At, Uptime: last.Uptime,
 		Totals: map[string]float64{}, Rates: map[string]float64{}, Coverage: map[string]time.Duration{},
-		Levels: map[string]engine.Level{},
+		Levels: map[string]engine.Level{}, PrimarySince: s.PrimarySince,
 	}
 
 	undeclared, counters := map[string]bool{}, map[string]bool{}
@@ -305,17 +345,18 @@ func (a Analysis) View() engine.Snapshot {
 		delete(metrics, name)
 	}
 	return engine.Snapshot{
-		Metrics:     metrics,
-		Warnings:    slices.Clone(a.Warnings),
-		CollectedAt: a.End,
-		From:        a.Start,
-		Uptime:      a.Uptime,
-		Window:      a.MinCovered,
-		Covered:     a.MinCovered,
-		Sampling:    a.Sampling,
-		Levels:      maps.Clone(a.Levels),
-		Kept:        kept,
-		Handover:    a.Handover,
+		Metrics:      metrics,
+		Warnings:     slices.Clone(a.Warnings),
+		CollectedAt:  a.End,
+		From:         a.Start,
+		Uptime:       a.Uptime,
+		Window:       a.MinCovered,
+		Covered:      a.MinCovered,
+		Sampling:     a.Sampling,
+		Levels:       maps.Clone(a.Levels),
+		Kept:         kept,
+		Handover:     a.Handover,
+		PrimarySince: a.PrimarySince,
 	}
 }
 

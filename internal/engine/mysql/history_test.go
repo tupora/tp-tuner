@@ -10,6 +10,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/history"
+	"github.com/tupora/tp-tuner/internal/rules"
 )
 
 // Without an Instance the uptime tells restarts apart, and its whole seconds
@@ -149,6 +150,51 @@ func TestTableOpenCacheAcrossAWeek(t *testing.T) {
 		if got := shareSince(in, "table_open_cache"); math.Abs(got-c.share) > 0.01 {
 			since, ok := inEffectSince(in, "table_open_cache")
 			t.Errorf("%s: share %.3f, want %.3f (since %v, %v)", name, got, c.share, end.Sub(since), ok)
+		}
+	}
+}
+
+// B was the primary, then A, then B again, which was restarted before it became
+// a replica. Its low peak is mostly that of the idle replica, so it lowers
+// max_connections only once B has been back for long enough.
+func TestPeakAfterAFailback(t *testing.T) {
+	for back, lowered := range map[int]bool{1: false, 23: false, 24: true} {
+		in := fixture(t)
+		end := in.Snapshot.CollectedAt
+		connected := engine.Identity{ID: serverUUID, Endpoint: "db:3306", Role: engine.RolePrimary}
+		s := history.Series{Kinds: engine.MetricKinds(Name)}
+		for ago := 167; ago >= 0; ago-- {
+			sample := history.Sample{At: end.Add(-time.Duration(ago) * time.Hour), Server: connected}
+			peak := 600.
+			switch {
+			case ago > back && ago < 50:
+				sample.Server.ID = "old"
+				sample.Uptime = time.Duration(1000-ago) * time.Hour
+			case ago <= back:
+				sample.Uptime = time.Duration(49-ago) * time.Hour
+				peak = 20
+			default:
+				sample.Uptime = time.Duration(1000-ago) * time.Hour
+			}
+			sample.Metrics = map[string]float64{"status.Max_used_connections": peak}
+			s.Samples = append(s.Samples, sample)
+		}
+		kept, _, _ := history.FilterServer(s, connected, []string{"old"})
+		a, err := history.Analyze(kept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Snapshot = a.View()
+		set(&in, "max_connections", "1000")
+		if rec, ok := run(t, in)["max_connections"]; ok != lowered {
+			t.Errorf("back for %dh: lowered %v to %q", back, ok, rec.Recommended)
+		}
+		if got := rules.SourceWindows(Name, in)[flushSource]; got != time.Duration(back)*time.Hour {
+			t.Errorf("back for %dh: window %v", back, got)
+		}
+		// Settings are still dated by the samples of B alone.
+		if !in.Snapshot.Handover.IsZero() {
+			t.Errorf("back for %dh: handover %v", back, in.Snapshot.Handover)
 		}
 	}
 }

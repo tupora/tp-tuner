@@ -390,6 +390,68 @@ func TestFilterServerPredecessor(t *testing.T) {
 	}
 }
 
+// The samples that are left out still tell since when the connected server, "b",
+// has been the primary at the address. "r" is b itself as a replica, and "?" a
+// primary without an ID. What comes before "|" is before the requested range.
+func TestPrimarySince(t *testing.T) {
+	for samples, want := range map[string]int{
+		"bbb":    -1,
+		"aabb":   2,
+		"bbaab":  4,
+		"baabab": 5,
+		"bbacb":  4,
+		"bbaa":   -1, // the last own sample is from before
+		"babaa":  2,
+		"b?b":    -1,
+		"ba?b":   3,
+		"arrb":   3,
+		"a|bb":   1,
+		"ba|ab":  3,
+		"ab|bb":  -1, // back since before the range, but not since when
+		"ab|bab": 4,
+	} {
+		connected := engine.Identity{ID: "b", Endpoint: "db:3306", Role: engine.RolePrimary}
+		before, inRange, found := strings.Cut(samples, "|")
+		if !found {
+			before, inRange = "", samples
+		}
+		s := Series{Kinds: kinds}
+		for i, id := range before + inRange {
+			sample := at(i, 0, c(0))
+			sample.Server = connected
+			switch id {
+			case 'b':
+			case 'r':
+				sample.Server.Role = engine.RoleReplica
+			case '?':
+				sample.Server.ID = ""
+			default:
+				sample.Server.ID = string(id)
+			}
+			if i < len(before) {
+				s.Before = append(s.Before, sample)
+			} else {
+				s.Samples = append(s.Samples, sample)
+			}
+		}
+		wanted := time.Time{}
+		if want >= 0 {
+			wanted = at(want, 0, nil).At
+		}
+		// Whether a's samples are kept makes no difference.
+		for _, predecessors := range [][]string{nil, {"a"}} {
+			kept, _, _ := FilterServer(s, connected, predecessors)
+			if !kept.PrimarySince.Equal(wanted) {
+				t.Errorf("%s, predecessors %q: %v, want sample %d", samples, predecessors, kept.PrimarySince, want)
+			}
+		}
+		connected.Role = engine.RoleReplica
+		if kept, _, _ := FilterServer(s, connected, nil); !kept.PrimarySince.IsZero() {
+			t.Errorf("%s, connected to a replica: %v", samples, kept.PrimarySince)
+		}
+	}
+}
+
 // Two servers started together imply the same start time, yet their counters
 // have nothing to do with each other.
 func TestAnotherServerIsARestart(t *testing.T) {

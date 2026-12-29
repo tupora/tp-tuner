@@ -401,6 +401,25 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 			return fail("%d MB is named, above what runs and the room of %d MB", size/testMiB, room/testMiB)
 		}
 	}
+	// A restart is named a size, and a layout a start keeps.
+	if m := restartRequest.FindStringSubmatch(all); m != nil {
+		named := m[1:4]
+		if s.managed {
+			named = m[4:7]
+		}
+		var v [3]int64
+		for i := range v {
+			v[i], _ = strconv.ParseInt(named[i], 10, 64)
+		}
+		if v[0] <= 0 {
+			return fail("a size of %d is named", v[0])
+		}
+		next := s
+		next.cfgChunk, next.cfgInstances = v[1], v[2]
+		if next = next.start(v[0]); next.size != v[0] || next.chunk != v[1] || next.instances != v[2] {
+			return fail("a start gives %d, %d x %d", next.size, next.chunk, next.instances)
+		}
+	}
 	// The setups that get no size at all.
 	outOfRange := !s.loadOff && (s.rowInstances && (s.persistInst < 1 || s.persistInst > 64) ||
 		s.rowChunk && s.persistChunk < testMiB)
@@ -424,6 +443,22 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 	var wanted int64
 	if m := droppedSize.FindStringSubmatch(all); m != nil {
 		wanted, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+	// A restart without a size is asked for only where no start keeps the
+	// running size in whole chunks and instances, rounded towards the change.
+	if strings.Contains(all, "turn it ON in the startup options, restart, then") && !restartRequest.MatchString(all) {
+		unit := s.chunk * s.instances
+		size := s.size / unit * unit
+		if wanted > s.size/testMiB {
+			size = up(s.size, unit)
+		}
+		next := s
+		next.cfgChunk, next.cfgInstances = s.chunk, s.instances
+		if size > 0 {
+			if next = next.start(size); next.size == size && next.chunk == s.chunk && next.instances == s.instances {
+				return fail("no size is named, though %d MB keeps the running layout", size/testMiB)
+			}
+		}
 	}
 	if strings.Contains(all, "refuses a size below 1 GB") && (s.instances <= 1 || wanted >= 1024) {
 		return fail("the server does not refuse it")
@@ -802,7 +837,9 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	uneven := poolServer{old: true, cpus: 8, toolCPUs: 8, loadOff: true, connections: 3800}.start(8704 * testMiB)
 	uneven.size = 8704 * testMiB
 	recs, warnings := poolAdvice(fixture(t), uneven, 18000, false)
-	if msg := checkAdvice(uneven, 18000, recs, warnings); msg != "" || restartRequest.FindString(strings.Join(warnings, "\n")) == "" {
+	all := strings.Join(warnings, "\n")
+	if msg := checkAdvice(uneven, 18000, recs, warnings); msg != "" || !strings.Contains(all, "increase dropped") ||
+		strings.Contains(all, "SET PERSIST") {
 		t.Errorf("uneven size: %s %q, room %d MB", msg, warnings, uneven.room(18000, recs)/testMiB)
 	}
 
@@ -812,7 +849,7 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	full := os.Getenv("TP_TUNER_FULL_POOL_GRID") != ""
 	// Apart from the generator of the cases, so that both runs see the same ones.
 	sample := rand.New(rand.NewPCG(3, 4))
-	check := func(s poolServer, label string, ramMB int64, grown bool) {
+	check := func(sample *rand.Rand, s poolServer, label string, ramMB int64, grown, follow bool) {
 		if !full && sample.IntN(poolSample) != 0 {
 			return
 		}
@@ -825,7 +862,7 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 			coarse++
 		}
 		msg := checkAdvice(s, ramMB, recs, warnings)
-		if msg == "" {
+		if msg == "" && follow {
 			var f followed
 			f, msg = followAdvice(base, s, ramMB, recs, warnings)
 			if msg == "" && f.fewer != nil {
@@ -855,6 +892,13 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	// larger than the running one, or one a start does not keep. Drawn apart,
 	// so that the other settings of a case do not depend on it.
 	pending := rand.New(rand.NewPCG(7, 8))
+	// Where persisted settings are not loaded the running size is what a restart
+	// is asked to keep, so those servers are checked again with one that is no
+	// whole number of chunk size times instances: one chunk short of it, and
+	// below one. Sampled apart, so that the other cases stay as they are. Only
+	// the first answer is checked from these: followed, a reduction can be named
+	// a size past what is asked for, and a raise a second restart.
+	oddSample := rand.New(rand.NewPCG(9, 10))
 	run := func(v poolServer, sizeMB int64, grown bool, label string, ramMB []int64) {
 		// Unrounded, as configured.
 		s := v.start(sizeMB * testMiB)
@@ -866,7 +910,21 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 			s.rowSize, s.persistSize = true, []int64{s.size / 2, 2 * s.size, 0, -1}[i-1]
 		}
 		for _, ram := range ramMB {
-			check(s, label, ram, grown)
+			check(sample, s, label, ram, grown, true)
+		}
+		if !s.loadOff || s.managed {
+			return
+		}
+		// The second as 1920 MB is of 8 chunks of 256 MB.
+		for _, size := range []int64{s.size - s.chunk, s.chunk*s.instances - max(s.chunk/2/testMiB, 1)*testMiB} {
+			if size <= 0 {
+				continue
+			}
+			u := s
+			u.size = size
+			for _, ram := range ramMB {
+				check(oddSample, u, label+" uneven", ram, grown, false)
+			}
 		}
 	}
 	// Settings at their sources, the tool seeing the server's CPUs.

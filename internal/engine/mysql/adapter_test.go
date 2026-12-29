@@ -999,6 +999,7 @@ func TestInspectFailedProbes(t *testing.T) {
 		{name: "digests", failing: []string{digestsProbeSQL}, warnings: []string{"statement digests and wait summaries"}},
 		{name: "waits", failing: []string{waitsProbeSQL}, warnings: []string{"statement digests and wait summaries"}},
 		{name: "sys", failing: []string{sysProbeSQL, sysGrantProbeSQL}, warnings: []string{"memory usage"}},
+		{name: "sys view alone", failing: []string{sysProbeSQL}, warnings: []string{"memory usage"}},
 		{name: "replica count", failing: []string{replicasSQL}, warnings: []string{"the replica count (not zero)"}},
 		{name: "replication", failing: []string{replicationSQL, replicaStatusSQL},
 			warnings: []string{"the replication status"}},

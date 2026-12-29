@@ -177,6 +177,16 @@ func (p MySQLPool) started(size, chunk, instances, quarter int64) (int64, int64,
 	return roundUp(size, chunk*instances), chunk, instances
 }
 
+// startKeeps reports whether a server started with these settings runs with
+// them as they are.
+func (p MySQLPool) startKeeps(size, chunk, instances int64) bool {
+	if size <= 0 {
+		return false
+	}
+	s, c, n := p.started(size, chunk, instances, 0)
+	return s == size && c == chunk && n == instances
+}
+
 // bound is the size with as many running chunks as one of them has pages. Above
 // it the server may keep less than a size set online. A float, as huge chunks
 // overflow an int64.
@@ -597,6 +607,12 @@ func (p MySQLPool) unknown(current, want float64) string {
 // as the settings tell, and what to do about it. No size named for a restart
 // raises the pool past room, what the memory budget leaves it now; the runs
 // after it have later. Empty means that only the budget stands in the way.
+//
+// Where persisted settings are not loaded and no restart is found that leads
+// further, the one asked for keeps the running size, in whole chunks and
+// instances. A raise that this would round above both the running size and what
+// is left to it has only the budget in the way. A reduction that it would round
+// to a layout no start keeps, such as a size of zero, names no size.
 func (p MySQLPool) held(current, want, ram, room, later float64) string {
 	wanted, limit := want, want
 	if want > current {
@@ -617,12 +633,17 @@ func (p MySQLPool) held(current, want, ram, room, later float64) string {
 		if !ok {
 			chunk, instances = p.chunk(), p.instances()
 			size = p.rounded(chunk*instances, limit)
-			// Rounding up can pass what a restart may name: round down then.
 			if float64(size) > max(float64(p.size()), limit) {
-				size = p.rounded(chunk*instances, 0)
+				return ""
 			}
 		}
-		return cause + ": " + p.advice(size, chunk, instances, "turn it ON in the startup options, ") +
+		const turnOn = "turn it ON in the startup options, "
+		request := turnOn + "restart, then run again"
+		// What allowing found is kept at a start; the fallback may not be.
+		if ok || p.startKeeps(size, chunk, instances) {
+			request = p.advice(size, chunk, instances, turnOn)
+		}
+		return cause + ": " + request +
 			"; that restart also loads every other setting in performance_schema.persisted_variables, " +
 			"so check those first"
 	}

@@ -153,7 +153,9 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 			}
 			missing(grantPerfSchema, detail+"; GRANT SELECT ON performance_schema.* TO the tuning user")
 		}
-		if probe(sysProbeSQL) != nil && refused("memory usage", probe(sysGrantProbeSQL)) {
+		// A refusal of the view may be for performance_schema, so the grant on
+		// sys is checked apart.
+		if refused("memory usage", probe(sysProbeSQL)) && refused("memory usage", probe(sysGrantProbeSQL)) {
 			missing(grantSys, "memory usage is not read without it; GRANT SELECT ON sys.* TO the tuning user")
 		}
 	}

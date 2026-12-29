@@ -1072,19 +1072,55 @@ func TestMySQLPoolHugePersistedChunk(t *testing.T) {
 }
 
 // With no settings found on a server that loads no persisted ones, the running
-// size is named in whole units, rounded down where rounding up would take more
-// than the budget leaves.
+// size is named in whole units. Where that rounds a raise above the running
+// size and what the budget leaves, only the budget is in the way: nothing is
+// named, neither a size rounded down nor a restart.
 func TestMySQLPoolNotLoadedNamesNoMoreThanRoom(t *testing.T) {
+	const dropped = "innodb_buffer_pool_size: increase dropped to keep memory within %g of RAM"
 	for _, c := range []struct {
-		room, named int
-	}{{8850, 8192}, {9216, 9216}} {
-		ctx := poolContext(t, "8.0.46", 11800, 8704, 128, 8, file, compiled, compiled)
+		ramMB, size, chunk, proposed int
+		ratio                        float64
+		named                        int // zero for the budget's reason
+	}{
+		// Room for 8850 MB.
+		{11800, 8704, 128, 9728, 0.75, 0},
+		// Room for 9216 MB.
+		{12288, 8704, 128, 9728, 0.75, 9216},
+		// Room for 2000 MB, below one unit of 2048 MB.
+		{4000, 1920, 256, 2000, 0.5, 0},
+	} {
+		ctx := poolContext(t, "8.0.46", c.ramMB, c.size, c.chunk, 8, file, compiled, compiled)
 		ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
-		room := float64(c.room << 20)
-		got := mysqlPool(ctx).held(8704<<20, 9728<<20, 11800<<20, room, room)
-		if want := offReason(persist(c.named, 128, 8)); got != want {
-			t.Errorf("room %d MB: %q, want %q", c.room, got, want)
+		ctx.RAMRatio = c.ratio
+		for _, name := range mysqlSessionBuffers {
+			ctx.Current[name] = Setting{Value: "0", Unit: "B"}
 		}
+		ctx.Current["max_connections"] = Setting{Value: "1"}
+		ctx.Current["temptable_max_ram"] = Setting{Value: "0", Unit: "B"}
+		out, warnings := guardMemoryMySQL([]recommend.Recommendation{
+			rec("innodb_buffer_pool_size", strconv.Itoa(c.size), strconv.Itoa(c.proposed), "MB")}, ctx)
+		all := strings.Join(warnings, "\n")
+		if c.named == 0 {
+			if want := fmt.Sprintf(dropped, c.ratio); len(out) != 0 || len(warnings) == 0 || warnings[0] != want ||
+				strings.Contains(all, "SET PERSIST") {
+				t.Errorf("RAM %d MB: %+v %q, want %q", c.ramMB, out, warnings, want)
+			}
+		} else if want := offReason(persist(c.named, c.chunk, 8)); len(out) != 0 || !strings.Contains(all, want) {
+			t.Errorf("RAM %d MB: %+v %q, want %q", c.ramMB, out, warnings, want)
+		}
+	}
+}
+
+// A reduction is never named a size of zero: a pool below one chunk for each
+// instance has no running layout a start keeps.
+func TestMySQLPoolNotLoadedNamesNoZeroSize(t *testing.T) {
+	ctx := poolContext(t, "8.0.46", 400, 100, 16, 8, "DYNAMIC", compiled, compiled)
+	ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+	room := math.Inf(1)
+	got := mysqlPool(ctx).held(100<<20, 99<<20, 400<<20, room, room)
+	want := offReason("restart, then run again")
+	if got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 

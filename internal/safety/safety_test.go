@@ -518,9 +518,33 @@ func TestMySQLPoolDoubt(t *testing.T) {
 		"configured number hidden by a resize": {size: 1152, chunk: 128, instances: 1,
 			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE", MySQLPoolSizeSource: "DYNAMIC"},
 			want:     1900, floor: 896, doubt: restart},
-		"one instance configured": {size: 1024, chunk: 128, instances: 1,
-			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE", MySQLPoolSizeSource: "COMMAND_LINE"},
-			want:     1500, floor: 1408},
+		// A restart leaves it below 1 GB, so it would show nothing new. The chunk
+		// size of a small pool was cut down, and is not the one to count with.
+		"configured number hidden by a small resize": {size: 960, chunk: 96, instances: 1,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE", MySQLPoolSizeSource: "DYNAMIC"},
+			want:     1200, floor: 768, doubt: "by hand, to a multiple of 128 MB"},
+		"one instance configured": {size: 1152, chunk: 128, instances: 1,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE"}, want: 1500, floor: 1408},
+		// 1000 MB starts with one instance and is then rounded up to 1 GB.
+		"configured number hidden by rounding": {size: 1024, chunk: 128, instances: 1,
+			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE"}, want: 1500, floor: 896, doubt: byHand},
+		"one instance persisted": {size: 640, chunk: 128, instances: 1,
+			settings: map[string]string{MySQLInstancesSource: "PERSISTED"}, want: 1200, floor: 1152},
+		"chunk size persisted and in use": {size: 2048, chunk: 256, instances: 8,
+			settings: map[string]string{MySQLChunkSource: "PERSISTED", MySQLPoolSizeSource: "DYNAMIC"}, want: 5000, floor: 4096},
+
+		// 0 leaves the number to the server, but crashes 8.4 from 1 GB.
+		"0 persisted on 8.0": {size: 2048, chunk: 128, instances: 8,
+			settings: map[string]string{pendingInstances: MySQLAuto, MySQLInstancesSource: "PERSISTED"}, want: 3500, floor: 3072},
+		"0 persisted for later on 8.0": {size: 640, chunk: 128, instances: 1,
+			settings: map[string]string{pendingInstances: MySQLAuto}, want: 1500, floor: 1024},
+		"0 persisted over an option file on 8.0": {size: 2048, chunk: 128, instances: 4,
+			settings: map[string]string{pendingInstances: MySQLAuto, MySQLInstancesSource: "COMMAND_LINE"}, want: 3500, doubt: restart},
+		"0 persisted on 8.4": {size: 640, chunk: 128, instances: 1, cpus: 4,
+			settings: map[string]string{pendingInstances: MySQLAuto, MySQLInstancesSource: "PERSISTED"},
+			want:     1200, floor: 896, doubt: "RESET PERSIST"},
+		"0 and a chunk size persisted on 8.4": {size: 2048, chunk: 128, instances: 1, cpus: 4,
+			settings: map[string]string{pendingInstances: MySQLAuto, pendingChunk: "ON"}, want: 3000, doubt: "RESET PERSIST"},
 
 		// A running server refuses to go below 1 GB with several instances.
 		"refused": {size: 2048, chunk: 128, instances: 2,
@@ -532,6 +556,8 @@ func TestMySQLPoolDoubt(t *testing.T) {
 		"8.4 sees fewer CPUs": {size: 2048, chunk: 128, instances: 1, cpus: 16, want: 3900, floor: 896, doubt: cpus},
 		// Below 1 GB one instance says nothing about the CPUs.
 		"8.4 with a small pool": {size: 640, chunk: 128, instances: 1, cpus: 16, want: 1200, floor: 1024},
+		// 1000 MB again: any number of CPUs gives one instance.
+		"8.4 rounded up to 1 GB": {size: 1024, chunk: 128, instances: 1, cpus: 8, want: 2048, floor: 2048},
 		"8.4 resized from a small pool": {size: 2048, chunk: 128, instances: 1, cpus: 16,
 			settings: map[string]string{MySQLPoolSizeSource: "DYNAMIC"}, want: 3900, floor: 3584},
 		"8.4 sees the same CPUs": {size: 2048, chunk: 128, instances: 4, cpus: 16, want: 3900, floor: 3584},
@@ -567,6 +593,8 @@ func TestMySQLPoolAssumption(t *testing.T) {
 		want                                string // part of the note
 	}{
 		"8.4 grows past 1 GB":       {"8.4.13", "640", "1", "COMPILED", 4, "sees 4 CPUs"},
+		"8.4 limited by the size":   {"8.4.13", "1024", "4", "COMPILED", 16, "sees 16 CPUs"},
+		"8.4 rounded up to 1 GB":    {"8.4.13", "1024", "1", "COMPILED", 4, "sees 4 CPUs"},
 		"8.4 confirms the CPUs":     {"8.4.13", "1024", "2", "COMPILED", 8, ""},
 		"8.4 can have more":         {"8.4.13", "1024", "4", "COMPILED", 32, "sees 32 CPUs"},
 		"8.4 stays below 1 GB":      {"8.4.13", "256", "1", "COMPILED", 4, ""},
@@ -593,6 +621,35 @@ func TestMySQLPoolAssumption(t *testing.T) {
 	}
 }
 
+// After a live resize the running number says nothing about the CPUs.
+func TestMySQLPoolAssumptionAfterResize(t *testing.T) {
+	for source, note := range map[string]bool{"DYNAMIC": true, "COMMAND_LINE": false} {
+		settings := map[string]string{poolKnob: "1342177280", instancesKnob: "1", chunkKnob: "134217728",
+			MySQLInstancesSource: "COMPILED", MySQLChunkSource: "COMPILED", MySQLPoolSizeSource: source}
+		pool := MySQLPool{Version: "8.4.13", CPUs: 4, Setting: func(n string) string { return settings[n] }}
+		if got := pool.Assumption(2560 << 20); (got != "") != note {
+			t.Errorf("%s: %q", source, got)
+		}
+	}
+}
+
+// The size to set by hand has to last, so the text cannot point at the number
+// of instances of a pool below 1 GB.
+func TestMySQLPoolByHand(t *testing.T) {
+	for name, c := range map[string]struct{ version, source, want string }{
+		"8.0":        {"8.0.46", "COMPILED", "times 8 instances"},
+		"8.4":        {"8.4.13", "COMPILED", "one for every 4 CPUs"},
+		"configured": {"8.0.46", "COMMAND_LINE", "times the configured innodb_buffer_pool_instances"},
+	} {
+		settings := map[string]string{poolKnob: "134217728", instancesKnob: "1", chunkKnob: "134217728",
+			MySQLInstancesSource: c.source, MySQLChunkSource: "COMMAND_LINE"}
+		pool := MySQLPool{Version: c.version, CPUs: 4, Setting: func(n string) string { return settings[n] }}
+		if got := pool.Doubt(3 << 30); !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
 // Advice that is held back gives the reason, not only that nothing fits.
 func TestMySQLPoolDroppedWithReason(t *testing.T) {
 	for name, c := range map[string]struct {
@@ -600,7 +657,7 @@ func TestMySQLPoolDroppedWithReason(t *testing.T) {
 	}{
 		"pending chunk size": {chunkKnob, "640", "1", "896", "innodb_buffer_pool_chunk_size was changed for the next start"},
 		"pending instances":  {instancesKnob, "896", "1", "1536", "innodb_buffer_pool_instances was changed for the next start"},
-		"refused":            {"", "1024", "8", "640", "refuses to go below 1 GB"},
+		"refused":            {"", "1024", "8", "640", "SET PERSIST_ONLY and restart"},
 	} {
 		ctx := mysqlContext(t)
 		ctx.Version = "8.0.46"

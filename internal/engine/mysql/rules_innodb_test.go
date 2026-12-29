@@ -277,6 +277,13 @@ func TestBufferPoolHeldBack(t *testing.T) {
 			set(in, knob, "4294967296")
 			pending(in)
 		}},
+		// It fits below 1 GB, which only the guardrails can explain.
+		{name: "too large for other CPUs", knob: knob, want: "1280", edit: func(in *rules.Input) {
+			in.Version, in.HostInfo.CPUs, in.HostInfo.RAMBytes = "8.4.13", 16, 2<<30
+			set(in, knob, "1879048192")
+			set(in, safety.MySQLInstancesSource, "COMPILED")
+			set(in, safety.MySQLChunkSource, "COMPILED")
+		}},
 		// 1 GB with 8 instances on a 1 GB host cannot shrink while running.
 		{name: "refused", knob: knob, want: "640",
 			edit: small(settings(knob, "1073741824"), settings("innodb_buffer_pool_instances", "8"))},
@@ -298,6 +305,7 @@ func TestPoolSources(t *testing.T) {
 		"persisted over a file":  {"COMMAND_LINE", rows{row(instances, "value", "2")}, "ON"},
 		"persisted another":      {"PERSISTED", rows{row(instances, "value", "2")}, safety.MySQLDiffers},
 		"reset":                  {"PERSISTED", nil, "ON"},
+		"0":                      {"PERSISTED", rows{row(instances, "value", "0")}, safety.MySQLAuto},
 		"the other one is later": {"COMPILED", rows{row(chunk, "value", "268435456")}, ""},
 	} {
 		in := report(t, func(q *canned) {
@@ -318,11 +326,30 @@ func TestPoolSources(t *testing.T) {
 			t.Errorf("%s: chunk size pending %q", name, later)
 		}
 	}
+	for _, name := range []string{"innodb_buffer_pool_size", chunk, instances} {
+		if !strings.Contains(poolSourcesSQL, "'"+name+"'") {
+			t.Errorf("the source of %s is not read", name)
+		}
+	}
 	// Half of the answer would pass for all of it.
 	for _, query := range []string{poolSourcesSQL, poolPersistedSQL} {
 		in := report(t, func(q *canned) { q.errs[query] = errors.New("denied") })
 		if got, ok := in.Config.Settings[safety.MySQLInstancesSource]; ok {
 			t.Errorf("unreadable: %+v", got)
+		}
+	}
+}
+
+// The server adjusts some values at its start, which is no change to come.
+func TestStartValue(t *testing.T) {
+	const chunk, instances = "innodb_buffer_pool_chunk_size", "innodb_buffer_pool_instances"
+	for _, c := range [][3]string{
+		{instances, "100", "64"}, {instances, "8", "8"},
+		{chunk, "100000000", "99614720"}, {chunk, "1500000", "1048576"}, {chunk, "134217728", "134217728"},
+		{chunk, "odd", "odd"},
+	} {
+		if got := startValue(c[0], c[1]); got != c[2] {
+			t.Errorf("%s = %s starts as %s, want %s", c[0], c[1], got, c[2])
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,13 +161,28 @@ func (a *Adapter) poolSources(ctx context.Context, vars map[string]string, c eng
 		}
 		value, found := persisted[name]
 		switch {
+		case found && name == "innodb_buffer_pool_instances" && value == "0":
+			c.Settings[name+safety.MySQLPending] = engine.Setting{Value: safety.MySQLAuto}
 		case found != (source == "PERSISTED"):
 			// RESET PERSIST leaves the source of the running value as it is.
 			c.Settings[name+safety.MySQLPending] = engine.Setting{Value: "ON"}
-		case found && value != vars[name]:
+		case found && startValue(name, value) != vars[name]:
 			c.Settings[name+safety.MySQLPending] = engine.Setting{Value: safety.MySQLDiffers}
 		}
 	}
+}
+
+// startValue is what the server makes of a persisted value at its start: at most
+// 64 instances, and a chunk size of whole megabytes.
+func startValue(name, persisted string) string {
+	v, err := strconv.ParseInt(persisted, 10, 64)
+	if err != nil {
+		return persisted
+	}
+	if name == "innodb_buffer_pool_instances" {
+		return strconv.FormatInt(min(v, 64), 10)
+	}
+	return strconv.FormatInt(max(v>>20, 1)<<20, 10)
 }
 
 // assignment matches one assignment to a system variable in the text of a SET

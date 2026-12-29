@@ -475,8 +475,10 @@ func TestMySQLBufferPoolConfiguredInstances(t *testing.T) {
 			defer cancel()
 			const instances = "--innodb-buffer-pool-instances=8"
 			server := startMySQL(ctx, t, image, instances, "--innodb-buffer-pool-size=640M")
-			fillPool(ctx, t, server.root(ctx, t), 9)
-			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
+			conn := server.root(ctx, t)
+			fillPool(ctx, t, conn, 9)
+			target := server.loopbackTarget(ctx, t)
+			report := recommendFor(ctx, t, target, server.password, "4GB", 4)
 			pool, ok := find(report, "innodb_buffer_pool_size")
 			if !ok || pool.Recommended != "896" || !strings.Contains(strings.Join(pool.Notes, " "), "innodb_buffer_pool_instances") {
 				t.Fatalf("record = %+v", pool)
@@ -487,6 +489,14 @@ func TestMySQLBufferPoolConfiguredInstances(t *testing.T) {
 			// Control: what the 2x cap alone would have set does not survive.
 			if got := poolAfterStart(ctx, t, image, 1280, instances); got != "2048" {
 				t.Errorf("1280 MB became %s", got)
+			}
+
+			// A resize past 1 GB still runs one instance.
+			execAll(ctx, t, conn, `SET GLOBAL innodb_buffer_pool_size = 2147483648`)
+			eventually(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_size`, "2147483648")
+			report = recommendFor(ctx, t, target, server.password, "2GB", 4)
+			if pool, ok := find(report, "innodb_buffer_pool_size"); ok || !warned(report, "was resized since the server started") {
+				t.Errorf("resized: %+v, warnings %q", pool, report.Warnings)
 			}
 		})
 	}
@@ -553,6 +563,14 @@ func TestMySQLBufferPoolPendingChange(t *testing.T) {
 			execAll(ctx, t, conn, `RESET PERSIST`)
 			if pool, ok := find(recommendFor(ctx, t, target, server.password, "4GB", 4), knob); !ok || len(pool.Recommended) != 4 {
 				t.Errorf("reset: %+v", pool)
+			}
+			// DEFAULT is stored as 0. That is the default on 8.0, and crashes 8.4
+			// at the next start if the pool has 1 GB or more.
+			execAll(ctx, t, conn, `SET PERSIST_ONLY innodb_buffer_pool_instances = DEFAULT`)
+			if image == "mysql:8.4" {
+				check("default persisted", "896", "run RESET PERSIST innodb_buffer_pool_instances")
+			} else {
+				check("default persisted", "1024", "")
 			}
 
 			// Control: the sizes that were held back do not survive a start.
@@ -622,8 +640,9 @@ func TestMySQLBufferPoolOtherCPUs(t *testing.T) {
 	if _, ok := find(report, knob); !ok || warned(report, why) {
 		t.Errorf("matching count: warnings %q", report.Warnings)
 	}
+	// From 6 instances on, the size of the pool alone can explain the number.
 	report = recommendFor(ctx, t, target, server.password, "2GB", 1024)
-	if pool, ok := find(report, knob); instances < 7 && (ok || !warned(report, why)) {
+	if pool, ok := find(report, knob); instances < 6 && (ok || !warned(report, why)) {
 		t.Errorf("1024 CPUs with %d instances: %+v, warnings %q", instances, pool, report.Warnings)
 	}
 }

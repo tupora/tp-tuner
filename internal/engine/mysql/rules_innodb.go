@@ -40,8 +40,9 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		want = pool.Ceil(128*mib) / mib
 	}
 	// The guardrails say why the server keeps no such size, or fit it below 1 GB.
-	stuck := current > 0.8*ram && (want < 128 || want >= current)
-	if stuck || current < target && pool.Doubt(target*mib) != "" {
+	oversized := current > 0.8*ram
+	stuck := oversized && (want < 128 || want >= current)
+	if stuck || (oversized || current < target) && pool.Doubt(target*mib) != "" {
 		want = target
 	}
 	if want < 128 {

@@ -407,7 +407,8 @@ func TestMySQLPoolSizeAfterCap(t *testing.T) {
 	if out, warnings := run("1", "576", "5120"); len(out) != 1 || out[0].Recommended != "1024" {
 		t.Errorf("increase: %+v %v", out, warnings)
 	}
-	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, "no size within this run's limits") {
+	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, "fewer innodb_buffer_pool_instances or a smaller "+
+		"innodb_buffer_pool_chunk_size (not below 8 MB) gives finer steps: SET PERSIST_ONLY one and restart") {
 		t.Errorf("nothing valid: %+v %v", out, warnings)
 	}
 }

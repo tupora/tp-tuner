@@ -46,9 +46,6 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 			want = target
 		}
 	}
-	if want < 128 {
-		return nil
-	}
 	tooSmall := current < 0.5*ram && want > current && differs(current, want)
 	tooLarge := current > 0.8*ram && want < current
 	if !tooSmall && !tooLarge {

@@ -33,6 +33,7 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 		tempKnobs = []string{"tmp_table_size", "max_heap_table_size"}
 	}
 	// The 2x cap can leave a buffer pool size the server would round up.
+	raised := raisesPool(recs)
 	recs, warnings := guardMySQLPoolSize(recs, c)
 	required := slices.Concat(mysqlScaled, mysqlSessionBuffers)
 	budgetKnobs := slices.Concat(required, tempKnobs)
@@ -115,6 +116,14 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 			}
 		}
 	}
+	// A raise held back where there is no room at all is for the budget to
+	// explain: nothing done about the pool would give it.
+	if raised && !raisesPool(recs) && total() >= budget {
+		i := slices.IndexFunc(warnings, func(w string) bool { return strings.HasPrefix(w, poolKnob+":") })
+		if i >= 0 {
+			warnings[i] = fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", poolKnob, ratio)
+		}
+	}
 	for _, name := range mysqlScaled {
 		excess := total() - budget
 		if excess <= 0 {
@@ -154,4 +163,13 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 			total()/(1<<20), budget/(1<<20), ratio, strings.Join(tempKnobs, ", ")))
 	}
 	return recs, warnings
+}
+
+// raisesPool reports whether recs raise the buffer pool size.
+func raisesPool(recs []recommend.Recommendation) bool {
+	return slices.ContainsFunc(recs, func(r recommend.Recommendation) bool {
+		current, _ := amount(r.Current, r.Unit)
+		want, _ := amount(r.Recommended, r.Unit)
+		return r.Knob == poolKnob && want > current
+	})
 }

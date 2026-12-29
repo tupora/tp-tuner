@@ -67,3 +67,22 @@ func TestCurrentConfigPersistedPoolValues(t *testing.T) {
 			c.Settings[safety.MySQLPersistedRead], c.Settings[name+safety.MySQLPersisted])
 	}
 }
+
+// A raise that ends below 128 MB is still a raise.
+func TestBufferPoolKeepsSmallRaise(t *testing.T) {
+	for _, old := range []bool{true, false} {
+		for _, c := range []struct {
+			sizeMB int64
+			want   string
+		}{{25, "50"}, {50, "100"}, {60, "120"}} {
+			s := poolServer{old: old, cpus: 8, toolCPUs: 8}.start(c.sizeMB * testMiB)
+			recs, warnings := poolAdvice(fixture(t), s, 4096, false)
+			if r := poolRec(recs); r == nil || r.Recommended != c.want {
+				t.Errorf("8.4=%t %d MB: %+v %q", !old, c.sizeMB, r, warnings)
+			}
+			if msg := checkAdvice(s, 4096, recs, warnings); msg != "" {
+				t.Error(msg)
+			}
+		}
+	}
+}

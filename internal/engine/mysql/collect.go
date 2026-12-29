@@ -54,7 +54,7 @@ FROM performance_schema.innodb_redo_log_files`
 )
 
 const (
-	performanceSchemaUnread = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; "
+	performanceSchemaUnread = "performance_schema is OFF: statement digests, wait summaries, redo log files and sys views were not read; "
 	performanceSchemaOff    = performanceSchemaUnread + selfManagedPerfSchema + " to get them"
 )
 

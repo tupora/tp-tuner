@@ -572,7 +572,7 @@ func TestCurrentConfigChangeTimes(t *testing.T) {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
 	}
-	unreadable := report(t, func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") })
+	unreadable := report(t, func(q *canned) { q.errs[variableAgesSQL] = errDenied })
 	if got, ok := unreadable.Config.Settings[tmp]; ok {
 		t.Errorf("unreadable: %+v", got)
 	}
@@ -659,7 +659,7 @@ func TestRedoCapacityIsReadLive(t *testing.T) {
 
 // The text for an unknown role must not speak of a group outside one.
 func TestInspectUnknownRoleText(t *testing.T) {
-	denied := errors.New("command denied")
+	denied := errDenied
 	for group, want := range map[string]bool{"": false, "g": true} {
 		q := server("8.4.3")
 		q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", group))

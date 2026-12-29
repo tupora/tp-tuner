@@ -77,14 +77,25 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		a.missingGrants[name] = true
 		res.MissingPrivileges = append(res.MissingPrivileges, engine.Privilege{Name: name, Detail: detail})
 	}
-	// probe reports whether every query can be run.
-	probe := func(queries ...string) bool {
+	// probe returns the first failure to run the queries.
+	probe := func(queries ...string) error {
 		for _, q := range queries {
 			if _, err := a.q.Query(ctx, q); err != nil {
-				return false
+				return err
 			}
 		}
-		return true
+		return nil
+	}
+	// refused reports whether a grant would put err right. Any other failure
+	// is reported as it is.
+	refused := func(source string, err error) bool {
+		if accessDenied(err) {
+			return true
+		}
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not read %s: %s", source, firstLine(err)))
+		}
+		return false
 	}
 
 	var repl replication
@@ -95,7 +106,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if row, err := a.one(ctx, gtidSQL); err == nil {
 		res.Predecessors = predecessors(text(row["executed"]), res.Server.ID)
 	}
-	if !repl.statusRead {
+	if !repl.statusRead && refused("the replication status", repl.statusErr) {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
 	}
@@ -103,7 +114,15 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	var unknown []string
 	// Outside a group the missing REPLICATION CLIENT says it all.
 	if res.Server.Role == roleUnknown && repl.grouped {
-		unknown = append(unknown, "the role of this group replication member, which may be a secondary")
+		const role = "the role of this group replication member, which may be a secondary"
+		// Without the replication status the members were not asked.
+		err := repl.membersErr
+		if !repl.statusRead {
+			err = repl.statusErr
+		}
+		if refused(role, err) {
+			unknown = append(unknown, role)
+		}
 	}
 	// The threads table is empty without performance_schema, and Replicas has
 	// no value for unknown, so say so beside the zero.
@@ -112,11 +131,11 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if countErr == nil && perfSchema {
 		replicas, _ := number(row["replicas"])
 		res.Topology.Replicas = int(replicas)
-	} else if perfSchema {
+	} else if perfSchema && refused("the replica count (not zero)", countErr) {
 		unknown = append(unknown, "the replica count (not zero)")
 	}
 
-	if !probe(processProbeSQL) {
+	if refused("InnoDB metrics", probe(processProbeSQL)) {
 		missing(grantProcess, "InnoDB metrics are not read without it; GRANT PROCESS ON *.* TO the tuning user")
 	}
 	if !perfSchema {
@@ -125,7 +144,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		// Collect on this adapter need not say it again.
 		a.performanceSchemaReported = true
 	} else {
-		if !probe(digestsProbeSQL, waitsProbeSQL) {
+		if refused("statement digests and wait summaries", probe(digestsProbeSQL, waitsProbeSQL)) {
 			detail := "statement digests, wait summaries, redo log files and sys views are not read without it, " +
 				"so a temporary table limit at its default counts as changed even after only a SET SESSION"
 			if len(unknown) > 0 {
@@ -134,7 +153,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 			}
 			missing(grantPerfSchema, detail+"; GRANT SELECT ON performance_schema.* TO the tuning user")
 		}
-		if !probe(sysProbeSQL) && !probe(sysGrantProbeSQL) {
+		if probe(sysProbeSQL) != nil && refused("memory usage", probe(sysGrantProbeSQL)) {
 			missing(grantSys, "memory usage is not read without it; GRANT SELECT ON sys.* TO the tuning user")
 		}
 	}
@@ -207,6 +226,8 @@ type replication struct {
 	groupChannel bool // a group replication channel was among them
 	grouped      bool // the server is in a replication group
 	membersRead  bool // the group's member table could be read
+	statusErr    error
+	membersErr   error
 }
 
 // role reports whether the server is a primary or a replica, or unknown when
@@ -232,7 +253,7 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 		})
 	}
 	if err != nil {
-		out.role = roleUnknown
+		out.role, out.statusErr = roleUnknown, err
 		return out
 	}
 	out.statusRead = true
@@ -242,7 +263,7 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 	}
 	// Empty when this server is not in a group.
 	members, err := a.q.Query(ctx, memberRoleSQL)
-	out.membersRead = err == nil
+	out.membersRead, out.membersErr = err == nil, err
 	if err == nil && len(members) > 0 && text(members[0]["role"]) == "SECONDARY" {
 		out.role = engine.RoleReplica
 	}

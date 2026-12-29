@@ -55,6 +55,7 @@ type InspectResult struct {
 	Topology          Topology
 	ManagedService    string // empty when self-managed
 	MissingPrivileges []Privilege
+	Warnings          []string // what could not be read for another reason than a privilege
 	Uptime            time.Duration
 	Server            Identity // the connected server
 	// Predecessors are the IDs of servers whose data this one continues. Only

@@ -14,7 +14,7 @@ func TestPerformanceSchemaOffByService(t *testing.T) {
 	const (
 		detail = " to read statement and wait statistics"
 		until  = "; until then the replica count is unknown"
-		unread = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; "
+		unread = "performance_schema is OFF: statement digests, wait summaries, redo log files and sys views were not read; "
 		self   = "set performance_schema=ON in my.cnf and restart"
 	)
 	provider := func(name string) string {

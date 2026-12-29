@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -155,10 +156,14 @@ func values(m map[string]float64, names ...string) (v []float64, ok bool) {
 
 // threadRatio is the share of connections that needed a new thread. ok reports
 // that the measured values alone call for a larger cache.
-func threadRatio(m map[string]float64) (r ratio, ok bool) {
-	v, known := values(m, "status.Threads_created", "status.Connections", "status.Max_used_connections")
+func threadRatio(s engine.Snapshot) (r ratio, ok bool) {
+	v, known := values(s.Metrics, "status.Threads_created", "status.Connections", "status.Max_used_connections")
 	created, connections, used := v[0], v[1], v[2]
-	if !known || connections < minEvents || created <= used {
+	// Counters that reach back to server start include the threads that first
+	// filled the server up to its peak, which no cache avoids. Counters over a
+	// shorter period do not, so the peak says nothing about them.
+	warmUp := s.CounterSpan() >= s.Uptime && created <= used
+	if !known || connections < minEvents || warmUp {
 		return r, false
 	}
 	r = ratio{d: created / connections, events: connections, t: 0.1}
@@ -195,7 +200,7 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "thread_cache_size")
 	limit, okLimit := setting(in, "max_connections")
 	used, _ := metric(in, "status.Max_used_connections")
-	r, triggered := threadRatio(in.Snapshot.Metrics)
+	r, triggered := threadRatio(in.Snapshot)
 	if !ok || !okLimit || !triggered {
 		return nil
 	}

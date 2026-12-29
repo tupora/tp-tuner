@@ -130,6 +130,33 @@ func TestPeakAgeInHistory(t *testing.T) {
 	}
 }
 
+// The peak is from the whole uptime, so counters over part of it may well be
+// smaller and still show churn. Those since server start include the warm-up.
+func TestThreadCacheAgainstAnOlderPeak(t *testing.T) {
+	for name, c := range map[string]struct {
+		in   rules.Input
+		want string
+	}{
+		"history": {historyInput(t, 24*time.Hour), "18"},
+		"live":    {fixture(t), ""},
+	} {
+		in := c.in
+		in.Snapshot.Uptime = 240 * time.Hour
+		set(&in, "max_connections", "1000")
+		setMetrics(&in, map[string]float64{"status.Max_used_connections": 500,
+			"status.Connections": 2400, "status.Threads_created": 408})
+		if got := run(t, in)["thread_cache_size"]; got.Recommended != c.want {
+			t.Errorf("%s: %+v", name, got)
+		}
+		// The held-back warning reads the ratio the same way.
+		setChanged(&in, "thread_cache_size", time.Minute)
+		warned := strings.Contains(strings.Join(rules.Warnings(Name, in), "\n"), "thread_cache_size: set")
+		if warned != (c.want != "") {
+			t.Errorf("%s: warned %v", name, warned)
+		}
+	}
+}
+
 // A counter a history left out is unknown, not zero.
 func TestMissingCounterIsUnknown(t *testing.T) {
 	for knob, names := range map[string][]string{

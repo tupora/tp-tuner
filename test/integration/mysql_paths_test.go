@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -526,6 +527,67 @@ func persistPool(ctx context.Context, t *testing.T, server mysqlServer, mb strin
 	}
 }
 
+var printedSQL = regexp.MustCompile(`SET PERSIST_ONLY innodb_buffer_pool_size = (\d+), ` +
+	`PERSIST_ONLY innodb_buffer_pool_chunk_size = (\d+), PERSIST_ONLY innodb_buffer_pool_instances = (\d+)`)
+
+// followSQL runs the statement a warning prints, exactly as printed, and
+// returns it with the size, chunk size and instances it names.
+func followSQL(ctx context.Context, t *testing.T, conn *sql.Conn, report recommend.Report) (statement, named string) {
+	t.Helper()
+	m := printedSQL.FindStringSubmatch(strings.Join(report.Warnings, "\n"))
+	if m == nil {
+		t.Fatalf("no statement in %q", report.Warnings)
+	}
+	t.Log(m[0])
+	execAll(ctx, t, conn, m[0])
+	return m[0], strings.Join(m[1:], " ")
+}
+
+const poolLayoutQuery = `SELECT CONCAT_WS(' ', @@global.innodb_buffer_pool_size,
+@@global.innodb_buffer_pool_chunk_size, @@global.innodb_buffer_pool_instances)`
+
+// restartAsNamed restarts the server, which must then run what was named.
+func restartAsNamed(ctx context.Context, t *testing.T, server mysqlServer, named string) {
+	t.Helper()
+	if got := queryString(ctx, t, restart(ctx, t, server), poolLayoutQuery); got != named {
+		t.Fatalf("named %s, restarted with %s", named, got)
+	}
+}
+
+// A followed warning for a reduction restarts with no more than the pool had,
+// whatever size was persisted, and the next run gives a size the server keeps.
+func TestMySQLBufferPoolFollowedReduction(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		for _, pending := range []string{"0", "134217728", "8589934592"} {
+			t.Run(image+"/persisted "+pending, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+				defer cancel()
+				server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=3000M",
+					"--innodb-buffer-pool-chunk-size=2M", "--innodb-buffer-pool-instances=1")
+				conn := server.root(ctx, t)
+				execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_size = "+pending)
+				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "3000MB", 4)
+				if r, got := find(report, "innodb_buffer_pool_size"); got {
+					t.Fatalf("record = %+v", r)
+				}
+				_, named := followSQL(ctx, t, conn, report)
+				if named != "3087007744 134217728 1" {
+					t.Errorf("named %s", named)
+				}
+				restartAsNamed(ctx, t, server, named)
+				report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "3000MB", 4)
+				pool, ok := find(report, "innodb_buffer_pool_size")
+				if !ok {
+					t.Fatalf("no buffer pool recommendation: %+v", report)
+				}
+				persistPool(ctx, t, server, pool.Recommended)
+			})
+		}
+	}
+}
+
 // With more than one instance the server refuses a size below 1 GB online, and
 // SET PERSIST then stores the old size.
 func TestMySQLBufferPoolNoOnlineReduction(t *testing.T) {
@@ -558,14 +620,15 @@ WHERE VARIABLE_NAME = 'innodb_buffer_pool_size'`)
 			defer cancel()
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=1G", "--innodb-buffer-pool-instances=4")
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4)
-			const advice = "SET PERSIST_ONLY innodb_buffer_pool_instances = 1"
+			const advice = "SET PERSIST_ONLY innodb_buffer_pool_size = 1073741824, " +
+				"PERSIST_ONLY innodb_buffer_pool_chunk_size = 134217728, PERSIST_ONLY innodb_buffer_pool_instances = 1"
 			if r, got := find(report, "innodb_buffer_pool_size"); got ||
-				!warned(report, "refuses a size below 1 GB: "+advice+" and restart") {
+				!warned(report, "refuses a size below 1 GB: "+advice+", restart, then run again") {
 				t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
 			}
 			// Exactly what the warning says, then run again.
-			execAll(ctx, t, server.root(ctx, t), advice)
-			restart(ctx, t, server)
+			_, named := followSQL(ctx, t, server.root(ctx, t), report)
+			restartAsNamed(ctx, t, server, named)
 			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4)
 			pool, ok := find(report, "innodb_buffer_pool_size")
 			if !ok || pool.Recommended != "640" {
@@ -760,16 +823,20 @@ func TestMySQLBufferPoolPersistedNotLoaded(t *testing.T) {
 				testcontainers.WithFiles(testcontainers.ContainerFile{
 					Reader: strings.NewReader("[mysqld]\npersisted_globals_load=OFF\n"), ContainerFilePath: options,
 					FileMode: 0o644}))
+			// A size persisted earlier, which loading persisted settings would take.
+			conn := server.root(ctx, t)
+			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_size = 134217728")
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
 			if r, got := find(report, "innodb_buffer_pool_size"); got ||
 				!warned(report, "persisted_globals_load is OFF") || !warned(report, "turn it ON in the startup options") {
 				t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
 			}
+			_, named := followSQL(ctx, t, conn, report)
 			if err := server.container.CopyToContainer(ctx, []byte("[mysqld]\npersisted_globals_load=ON\n"),
 				options, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			restart(ctx, t, server)
+			restartAsNamed(ctx, t, server, named)
 			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
 			pool, ok := find(report, "innodb_buffer_pool_size")
 			if !ok {
@@ -784,8 +851,8 @@ func TestMySQLBufferPoolPersistedNotLoaded(t *testing.T) {
 // exact size set online.
 func TestMySQLBufferPoolSmallChunk(t *testing.T) {
 	t.Parallel()
-	const advice = "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 134217728 and " +
-		"innodb_buffer_pool_instances = 1 and restart"
+	const advice = "SET PERSIST_ONLY innodb_buffer_pool_size = 2147483648, " +
+		"PERSIST_ONLY innodb_buffer_pool_chunk_size = 134217728, PERSIST_ONLY innodb_buffer_pool_instances = 1, restart"
 	for _, image := range mysqlImages {
 		t.Run(image+"/configured", func(t *testing.T) {
 			t.Parallel()
@@ -802,23 +869,24 @@ func TestMySQLBufferPoolSmallChunk(t *testing.T) {
 			if got := setPool(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = 1280 * 1048576"); got == megabytes(t, "1280") {
 				t.Errorf("1280 MB is kept with a 2 MB chunk")
 			}
-			// A restart would lose that size until it is persisted too.
-			const lost = "the running pool size was only set online"
-			if report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4); !warned(report, lost) {
-				t.Errorf("set online: warnings %q", report.Warnings)
-			}
-			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_size = "+
-				queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_size`))
-			if report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4); warned(report, lost) ||
-				!warned(report, "change to 640 dropped") {
-				t.Errorf("persisted: warnings %q", report.Warnings)
-			}
+			// The size set online is named, rounded down to the new chunk size, and
+			// not one persisted since.
 			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_size = 2147483648")
+			running, err := strconv.ParseInt(queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_size`), 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4)
+			if !warned(report, "change to 640 dropped") {
+				t.Fatalf("set online: warnings %q", report.Warnings)
+			}
 			// Exactly what the warning says, then run again.
-			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 134217728",
-				"SET PERSIST_ONLY innodb_buffer_pool_instances = 1")
-			restart(ctx, t, server)
-			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
+			_, named := followSQL(ctx, t, conn, report)
+			if want := fmt.Sprintf("%d 134217728 1", running>>27<<27); named != want {
+				t.Errorf("named %s, want %s", named, want)
+			}
+			restartAsNamed(ctx, t, server, named)
+			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4)
 			pool, ok := find(report, "innodb_buffer_pool_size")
 			if !ok {
 				t.Fatalf("no buffer pool recommendation: %+v", report)
@@ -887,7 +955,7 @@ func TestMySQLBufferPoolPersistedOutOfRange(t *testing.T) {
 				execAll(ctx, t, conn, "SET PERSIST_ONLY "+c.name+" = "+c.stored)
 				report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
 				if r, got := find(report, "innodb_buffer_pool_size"); got ||
-					!warned(report, c.name+" = "+c.stored+" is persisted") || !warned(report, "SET PERSIST_ONLY "+c.name) {
+					!warned(report, c.name+" = "+c.stored+" is persisted") || !warned(report, "PERSIST_ONLY "+c.name+" = ") {
 					t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
 				}
 				execAll(ctx, t, conn, "SET PERSIST_ONLY "+c.name+" = "+c.inRange)

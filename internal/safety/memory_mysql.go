@@ -154,6 +154,10 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 		}
 		proposed[name] = fitted
 		recs[i].Recommended = recommend.FormatNumber(fitted / unit)
+		// A lower size may no longer be one the server can lose chunks from.
+		if name == poolKnob && fitted <= mysqlPool(c).bound() {
+			recs[i].Notes = slices.DeleteFunc(recs[i].Notes, func(n string) bool { return n == lossNote })
+		}
 		recs[i].Notes = append(recs[i].Notes, fmt.Sprintf("reduced to keep memory within %g of RAM", ratio))
 	}
 	if total() > budget {

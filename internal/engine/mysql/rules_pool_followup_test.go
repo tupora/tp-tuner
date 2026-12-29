@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -18,7 +19,8 @@ func TestBufferPoolRuleDoesNotOverCutOnUnknown(t *testing.T) {
 		s.size = s.online(grown * testMiB)
 		recs, warnings := poolAdvice(fixture(t), s, 2048, true)
 		if poolRec(recs) != nil || !strings.Contains(strings.Join(warnings, "\n"),
-			"SET PERSIST_ONLY innodb_buffer_pool_instances") {
+			fmt.Sprintf("SET PERSIST_ONLY innodb_buffer_pool_size = %d, PERSIST_ONLY innodb_buffer_pool_chunk_size = "+
+				"134217728, PERSIST_ONLY innodb_buffer_pool_instances = 1, restart, then run again", grown*testMiB)) {
 			t.Errorf("%d MB: %+v %q", grown, recs, warnings)
 		}
 	}
@@ -65,6 +67,16 @@ func TestCurrentConfigPersistedPoolValues(t *testing.T) {
 	if c.Settings[safety.MySQLPersistedRead].Value != "yes" || c.Settings[name+safety.MySQLPersisted].Value != "4" {
 		t.Errorf("read = %+v, persisted = %+v",
 			c.Settings[safety.MySQLPersistedRead], c.Settings[name+safety.MySQLPersisted])
+	}
+}
+
+// A persisted size overrides what a managed service's provider sets, so it is
+// read along with the other two pool settings.
+func TestPoolPersistedQueryReadsAllThree(t *testing.T) {
+	for _, name := range []string{"innodb_buffer_pool_size", "innodb_buffer_pool_chunk_size", "innodb_buffer_pool_instances"} {
+		if !strings.Contains(poolPersistedSQL, "'"+name+"'") {
+			t.Errorf("%s is not read: %s", name, poolPersistedSQL)
+		}
 	}
 }
 

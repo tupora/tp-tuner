@@ -37,6 +37,8 @@ const (
 	poolLeastChunk    = 1 << 20   // a start raises a smaller chunk to this
 	poolMostInstances = 64        // innodb_buffer_pool_instances goes from 1 to this
 	poolPage          = 64 << 10  // the largest innodb_page_size, assumed if unread
+
+	lossNote = "right after the online change the server may show up to a few chunks less until the next restart"
 )
 
 // MySQLPool models how MySQL 8.0 and 8.4 size the buffer pool.
@@ -63,7 +65,11 @@ const (
 //
 // A managed service stores settings in its own configuration. Its customers are
 // told to set them through it, and where its servers do not load persisted
-// settings, those are left out of what the next start takes.
+// settings, those are left out of what the next start takes. Where they do, a
+// persisted pool setting beats the provider's, so no size is given.
+//
+// A restart that is asked for names the size, chunk size and number of
+// instances, so that it depends on nothing hidden.
 type MySQLPool struct {
 	Version string
 	Setting func(name string) string // server variables, in bytes where they are sizes
@@ -91,14 +97,6 @@ func (p MySQLPool) instances() int64 { return p.number(instancesVariable, 1) }
 func (p MySQLPool) from84() bool     { return knobs.CompareVersion(p.Version, "8.4") >= 0 }
 
 func (p MySQLPool) loadsPersisted() bool { return p.Setting("persisted_globals_load") != "OFF" }
-
-// ask words a request to configure something, with what names it and the value.
-func (p MySQLPool) ask(what string) string {
-	if service := p.Setting(MySQLManagedService); service != "" {
-		return fmt.Sprintf("set %s through the provider (%s)", what, service)
-	}
-	return "SET PERSIST_ONLY " + what
-}
 
 // persisted is the value the next start takes from mysqld-auto.cnf, applied
 // already or not. A start that does not load persisted settings takes none.
@@ -174,15 +172,17 @@ func (p MySQLPool) started(size, chunk, instances, quarter int64) (int64, int64,
 }
 
 // bound is the size with as many running chunks as one of them has pages. Above
-// it the server may keep less than a size set online.
-func (p MySQLPool) bound() int64 {
-	return p.chunk() / p.number("innodb_page_size", poolPage) * p.chunk()
+// it the server may keep less than a size set online. A float, as huge chunks
+// overflow an int64.
+func (p MySQLPool) bound() float64 {
+	chunk := p.chunk()
+	return float64(chunk/p.number("innodb_page_size", poolPage)) * float64(chunk)
 }
 
 // keptOnline reports whether size bytes set online stay the size, or close
 // enough to it with chunks of the default size and up.
 func (p MySQLPool) keptOnline(size int64) bool {
-	return p.setOnline(size) == size && (p.chunk() >= poolChunk || size <= p.bound())
+	return p.setOnline(size) == size && (p.chunk() >= poolChunk || float64(size) <= p.bound())
 }
 
 // quarters is the range a quarter of the server's CPUs is in, from what the
@@ -252,27 +252,34 @@ func (p MySQLPool) chunkUnknown() bool {
 	return p.changedOnline() || unit == p.size()
 }
 
-// blocked says why no size at all can be given with these settings, or nothing.
-func (p MySQLPool) blocked() string {
+// blocked says why no size at all can be given with these settings, or nothing,
+// and whether a restart with all three settings named puts that right.
+func (p MySQLPool) blocked() (cause string, restart bool) {
+	service := p.Setting(MySQLManagedService)
 	// On a managed service that stops nothing: it does not use SET PERSIST.
-	if !p.loadsPersisted() && p.Setting(MySQLManagedService) == "" {
+	if !p.loadsPersisted() && service == "" {
 		return "the server ignores persisted settings at startup because persisted_globals_load is OFF, so a size " +
-			"set with SET PERSIST would not survive a restart: turn it ON in the startup options, restart and run again"
+			"set with SET PERSIST would not survive a restart", true
 	}
 	if p.unreadable() {
 		return "what the next start takes could not be read (performance_schema.variables_info and " +
-			"persisted_variables): make both readable to the tp-tuner user and run again"
+			"persisted_variables): make both readable to the tp-tuner user and run again", false
+	}
+	for _, name := range []string{poolKnob, chunkVariable, instancesVariable} {
+		if _, ok := p.persisted(name); ok && service != "" {
+			return fmt.Sprintf("persisted settings override what is set through the provider (%s): the provider "+
+				"must remove the persisted %s, %s and %s, then run again", service, poolKnob, chunkVariable,
+				instancesVariable), false
+		}
 	}
 	// The server changes these at startup, and crashes on some of them.
 	if v, ok := p.persisted(instancesVariable); ok && (v < 1 || v > poolMostInstances) {
-		return fmt.Sprintf("%s = %d is persisted, which a start does not take as it is: %s and restart, then run again",
-			instancesVariable, v, p.ask(fmt.Sprintf("%s to a number from 1 to %d", instancesVariable, poolMostInstances)))
+		return fmt.Sprintf("%s = %d is persisted, which a start does not take as it is", instancesVariable, v), true
 	}
 	if v, ok := p.persisted(chunkVariable); ok && v < poolLeastChunk {
-		return fmt.Sprintf("%s = %d is persisted, below 1 MB: %s and restart, then run again",
-			chunkVariable, v, p.ask(fmt.Sprintf("%s to %d (1 MB) or more", chunkVariable, poolLeastChunk)))
+		return fmt.Sprintf("%s = %d is persisted, below 1 MB", chunkVariable, v), true
 	}
-	return ""
+	return "", false
 }
 
 // cpusOpen reports that configured thread counts leave open how many instances
@@ -316,12 +323,12 @@ func (p MySQLPool) keptAtStart(size int64) bool {
 // fit searches from want for a size that can be set online and is still the
 // size after a restart.
 func (p MySQLPool) fit(want float64, step int64) float64 {
-	if p.blocked() != "" {
+	if cause, _ := p.blocked(); cause != "" {
 		return 0
 	}
 	// No size past the bound passes, so a search down starts there.
 	if step < 0 && p.chunk() < poolChunk {
-		want = min(want, float64(p.bound()))
+		want = min(want, p.bound())
 	}
 	// The running server rounds to a multiple of this.
 	unit := p.chunk() * p.instances()
@@ -372,22 +379,17 @@ func (p MySQLPool) choose(current, want, ram float64) float64 {
 	return fitted
 }
 
-// restarted is the pool after a restart with size bytes stored and these
-// persisted, or, on a managed service, configured: the next run then sees only
-// what the server runs with.
+// restarted is the pool after a restart with all three settings persisted, or,
+// on a managed service, configured: the next run then sees only what the server
+// runs with. The server must take them as they are.
 func (p MySQLPool) restarted(size, chunk, instances int64) MySQLPool {
-	number := func(v int64) string { return strconv.FormatInt(v, 10) }
-	pool, cut, running := p.started(size, chunk, instances, 0)
-	set := map[string]string{
-		poolKnob: number(pool), chunkVariable: number(cut), instancesVariable: number(running),
-		chunkVariable + MySQLPersisted: number(chunk), instancesVariable + MySQLPersisted: number(instances),
-		MySQLSizeSource: "PERSISTED", MySQLChunkSource: "PERSISTED", MySQLInstancesSource: "PERSISTED",
-	}
-	if p.Setting(MySQLManagedService) != "" {
-		for _, source := range []string{MySQLSizeSource, MySQLChunkSource, MySQLInstancesSource} {
-			set[source] = "COMMAND_LINE"
+	set := map[string]string{"persisted_globals_load": "ON"}
+	for name, v := range map[string]int64{poolKnob: size, chunkVariable: chunk, instancesVariable: instances} {
+		set[name] = strconv.FormatInt(v, 10)
+		set[name+MySQLPersisted], set[name+".source"] = set[name], "PERSISTED"
+		if p.Setting(MySQLManagedService) != "" {
+			set[name+MySQLPersisted], set[name+".source"] = "", "COMMAND_LINE"
 		}
-		set[chunkVariable+MySQLPersisted], set[instancesVariable+MySQLPersisted] = "", ""
 	}
 	return MySQLPool{Version: p.Version, Setting: func(name string) string {
 		if v, ok := set[name]; ok {
@@ -397,88 +399,131 @@ func (p MySQLPool) restarted(size, chunk, instances int64) MySQLPool {
 	}}
 }
 
-// allowing is the first chunk size and number of instances with which a
-// server, restarted with both persisted, would be given a size for want: above
-// the size running now for a raise and below it for a reduction, since a restart
-// that only leads back to it is for nothing. It keeps the instances where it can.
-func (p MySQLPool) allowing(want, ram float64) (chunk, instances int64, ok bool) {
-	running := float64(p.size())
-	size := p.size()
-	// A size the restart would lose is to be configured first, and is then what counts.
-	if v, ok := p.persisted(poolKnob); ok && !p.onlyOnline() {
-		size = v
+// rounded is the running size in whole units, rounded up for a raise to want
+// bytes and down for a reduction.
+func (p MySQLPool) rounded(unit int64, want float64) int64 {
+	if want > float64(p.size()) {
+		return roundUp(p.size(), unit)
+	}
+	return p.size() / unit * unit
+}
+
+// allowing is the first size, chunk size and number of instances with which a
+// restarted server would be given a size for want: above the size running now
+// for a raise and below it for a reduction, since a restart that only leads
+// back to it is for nothing. The size is the running one, rounded towards want
+// to what the other two keep, and never past it. The running chunk size and
+// number of instances come first.
+func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok bool) {
+	running := p.size()
+	raise := want > float64(running)
+	allows := func(chunk, instances int64) bool {
+		size = p.rounded(chunk*instances, want)
+		if size <= 0 || float64(size) < min(float64(running), want) || float64(size) > max(float64(running), want) {
+			return false
+		}
+		if s, c, n := p.started(size, chunk, instances, 0); s != size || c != chunk || n != instances {
+			return false
+		}
+		// A raise that lands on the size wanted below half of RAM leaves the
+		// next run to raise it again, to double or to half of RAM.
+		next := want
+		if raise && float64(size) == want {
+			next = max(want, min(2*want, ram/2))
+		}
+		got := p.restarted(size, chunk, instances).choose(float64(size), next, ram)
+		return got > 0 && got != float64(running) && (got > float64(running)) == raise
+	}
+	if chunk, instances = p.chunk(), p.instances(); allows(chunk, instances) {
+		return size, chunk, instances, true
 	}
 	for instances = p.instances(); instances > 0; instances /= 2 {
 		for chunk = poolChunk; chunk >= 8<<20; chunk /= 2 {
-			next := p.restarted(size, chunk, instances)
-			got := next.choose(float64(next.size()), want, ram)
-			if got > 0 && got != running && (got > running) == (want > running) {
-				return chunk, instances, true
+			if allows(chunk, instances) {
+				return size, chunk, instances, true
 			}
 		}
 	}
-	return 0, 0, false
+	return 0, 0, 0, false
 }
 
-// onlyOnline reports that a restart would lose the running size: none is
-// persisted, or a start would make less of it.
-func (p MySQLPool) onlyOnline() bool {
-	v, ok := p.persisted(poolKnob)
-	return p.changedOnline() && (!ok || p.atStart(v, p.chunk(), p.instances(), 0) < p.size())
-}
-
-// keep words the reminder to configure a running size that a restart would lose.
-// A managed service may have stored the size itself, which the server does not
-// show.
-func (p MySQLPool) keep() string {
+// advice words the request to configure a pool. It names all three settings,
+// so that the restart depends on nothing hidden.
+func (p MySQLPool) advice(size, chunk, instances int64, before string) string {
+	format, through := "SET PERSIST_ONLY %s = %d, PERSIST_ONLY %s = %d, PERSIST_ONLY %s = %d%s", ""
 	if service := p.Setting(MySQLManagedService); service != "" {
-		return fmt.Sprintf("the running pool size was set online: make sure it is also set through the provider (%s), "+
-			"or the restart loses it", service)
+		format, through = "set %s = %d, %s = %d and %s = %d%s", " through the provider ("+service+")"
 	}
-	return "the running pool size was only set online, so put it in the server's configuration first or " +
-		"the restart loses it"
+	return fmt.Sprintf(format, poolKnob, size, chunkVariable, chunk, instancesVariable, instances, through) +
+		", " + before + "restart, then run again"
 }
 
-// held says why a change from current to want bytes may have no size, as far
-// as the settings tell, and what to do about it.
-func (p MySQLPool) held(current, want, ram float64) string {
-	if reason := p.blocked(); reason != "" {
-		return reason
-	}
-	largest := max(current, want)
-	var unknown []string
+// unknown says what about the running server or its next start holds back a
+// change from current to want bytes, or nothing.
+func (p MySQLPool) unknown(current, want float64) string {
 	for _, name := range []string{chunkVariable, instancesVariable} {
 		if _, told := p.next(name, 0); !told {
 			removed := " was removed from the persisted settings"
 			if p.Setting(MySQLManagedService) == "" {
 				removed += " (RESET PERSIST)"
 			}
-			return name + removed + ", so its value at the next start is unknown: restart first and run again"
+			return name + removed + ", so its value at the next start is unknown"
 		}
 	}
 	if want < poolOneInstance && p.instances() > 1 {
-		return "a running server with more than one " + instancesVariable + " refuses a size below 1 GB: " +
-			p.ask(instancesVariable+" = 1") + " and restart, then run again"
+		return "a running server with more than one " + instancesVariable + " refuses a size below 1 GB"
 	}
+	var unknown []string
 	if p.chunkUnknown() {
 		unknown = append(unknown, chunkVariable)
 	}
+	largest := max(current, want)
 	instances, _ := p.next(instancesVariable, p.instances())
 	low, high := p.quarters()
 	if p.InstancesUnknown(largest) || largest >= poolOneInstance && p.from84() && instances == 0 && low < high {
 		unknown = append(unknown, instancesVariable)
 	}
 	if len(unknown) > 0 {
-		settings := strings.Join(unknown, " and ")
-		return "the next start's " + settings + " cannot be told from what the server reports: " +
-			p.ask(settings+" to the value you mean") + " and restart, then run again"
+		return "the next start's " + strings.Join(unknown, " and ") + " cannot be told from what the server reports"
 	}
-	chunk, instances, ok := p.allowing(want, ram)
+	return ""
+}
+
+// held says why a change from current to want bytes may have no size, as far
+// as the settings tell, and what to do about it.
+func (p MySQLPool) held(current, want, ram float64) string {
+	cause, restart := p.blocked()
+	if cause == "" {
+		cause = p.unknown(current, want)
+	} else if !restart {
+		return cause
+	}
+	size, chunk, instances, ok := p.allowing(want, ram)
+	if !p.loadsPersisted() && p.Setting(MySQLManagedService) == "" {
+		if !ok {
+			chunk, instances = p.chunk(), p.instances()
+			size = p.rounded(chunk*instances, want)
+		}
+		return cause + ": " + p.advice(size, chunk, instances, "turn it ON in the startup options, ") +
+			"; that restart also loads every other setting in performance_schema.persisted_variables, " +
+			"so check those first"
+	}
 	if !ok {
-		return "no " + chunkVariable + " and " + instancesVariable + " were found that allow it"
+		none := "no " + chunkVariable + " and " + instancesVariable + " were found that allow it"
+		if cause != "" {
+			none = cause + "; " + none
+		}
+		return none
 	}
-	return fmt.Sprintf("the running %s and %s do not allow it: %s and restart, then run again", chunkVariable,
-		instancesVariable, p.ask(fmt.Sprintf("%s = %d and %s = %d", chunkVariable, chunk, instancesVariable, instances)))
+	switch {
+	case cause != "":
+	// With the running two named, what is configured was in the way.
+	case chunk == p.chunk() && instances == p.instances():
+		cause = "the settings the next start takes do not allow it"
+	default:
+		cause = "the running " + chunkVariable + " and " + instancesVariable + " do not allow it"
+	}
+	return cause + ": " + p.advice(size, chunk, instances, "")
 }
 
 // guardMySQLPoolSize moves a buffer pool recommendation to a size the server
@@ -498,12 +543,8 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 	ram := float64(c.Host.RAMBytes)
 	fitted := pool.choose(current, want, ram)
 	if fitted <= 0 {
-		reason := pool.held(current, want, ram)
-		if strings.Contains(reason, "restart") && pool.onlyOnline() {
-			reason += "; " + pool.keep()
-		}
 		warning := fmt.Sprintf("%s: change to %s dropped, no size within this run's limits is certain to be kept "+
-			"both when set online and after a restart; %s", poolKnob, recs[i].Recommended, reason)
+			"both when set online and after a restart; %s", poolKnob, recs[i].Recommended, pool.held(current, want, ram))
 		return slices.Delete(recs, i, i+1), []string{warning}
 	}
 	if fitted != want {
@@ -514,9 +555,8 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 			"configured "+instancesVariable+", which cannot be read back while one instance is running")
 	}
 	switch {
-	case int64(fitted) > pool.bound():
-		recs[i].Notes = append(recs[i].Notes, "right after the online change the server may show up to a few chunks "+
-			"less until the next restart")
+	case fitted > pool.bound():
+		recs[i].Notes = append(recs[i].Notes, lossNote)
 	case fitted > want:
 		recs[i].Notes = append(recs[i].Notes, fmt.Sprintf(
 			"the next size the server keeps, both set online and after a restart, above %d MB", int64(want)>>20))

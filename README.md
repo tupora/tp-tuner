@@ -70,7 +70,7 @@ Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/
 - Without an identifier on both sides, the host and port and the role must be equal.
 - An identifier on one side only never matches.
 
-A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. A target that now points at a replica, a clone or another server uses none of the old history. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
+A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. MySQL servers never share an identifier. There, the history of an earlier primary at the same address is kept when the connected primary holds its transactions (GTIDs) and the snapshots show one handover: an unbroken run of the earlier server's, followed by the first of the connected one's. A target that now points at a replica, a clone or another server uses none of the old history, except that a writable MySQL copy with the GTIDs of its origin cannot be told from a failover once it has snapshots of its own. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
 
 An engine that does not yet declare which metrics are counters cannot use this source: `recommend --source snapshots` fails at once, and `collect` warns.
 

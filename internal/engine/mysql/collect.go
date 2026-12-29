@@ -88,6 +88,10 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		return engine.Snapshot{}, err
 	}
 	snap.Server, _ = a.identity(ctx, v, vars)
+	// These let a history tell how long the current value was in effect.
+	for _, name := range judgedByRatios {
+		keep(snap.Metrics, variablePrefix+name, vars[name])
+	}
 	warn := func(name string, err error) {
 		snap.Warnings = append(snap.Warnings, fmt.Sprintf("could not read %s: %s", name, firstLine(err)))
 	}
@@ -99,7 +103,11 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	for _, r := range status {
 		keep(snap.Metrics, "status."+text(r["Variable_name"]), r["Value"])
 	}
-	snap.Uptime = seconds(snap.Metrics["status.Uptime"])
+	// Zero is a server in its first second, not one whose uptime is unknown,
+	// which would hide the restart from a history.
+	if v, ok := snap.Metrics["status.Uptime"]; ok {
+		snap.Uptime = max(seconds(v), time.Second)
+	}
 	// FLUSH STATUS starts a few counters again, and only those. Zero seconds
 	// means within this second; the age stays above zero, which would mean
 	// that the start is unknown.

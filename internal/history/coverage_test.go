@@ -104,7 +104,7 @@ func TestFilterServerBefore(t *testing.T) {
 	connected := engine.Identity{Endpoint: "db:5432"}
 	mine, other := at(0, 0, c(1)), at(1, 0, c(1))
 	mine.Server, other.Server = connected, engine.Identity{Endpoint: "copy:5432"}
-	kept, excluded, _ := FilterServer(Series{Before: []Sample{mine, other}}, connected)
+	kept, excluded, _ := FilterServer(Series{Before: []Sample{mine, other}}, connected, nil)
 	if len(kept.Before) != 1 || !kept.Before[0].At.Equal(t0) || excluded != 0 {
 		t.Errorf("before = %+v, excluded %d", kept.Before, excluded)
 	}

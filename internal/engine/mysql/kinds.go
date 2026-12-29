@@ -38,6 +38,11 @@ var metricKinds = map[string]engine.MetricKind{
 	"status.Uptime":                           engine.MetricGauge,
 	"status.Uptime_since_flush_status":        engine.MetricGauge,
 
+	"variables.max_heap_table_size": engine.MetricGauge,
+	"variables.table_open_cache":    engine.MetricGauge,
+	"variables.thread_cache_size":   engine.MetricGauge,
+	"variables.tmp_table_size":      engine.MetricGauge,
+
 	"innodb_metrics.log_lsn_checkpoint_age":     engine.MetricGauge,
 	"innodb_metrics.log_max_modified_age_async": engine.MetricGauge,
 

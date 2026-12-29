@@ -6,8 +6,8 @@ package engine
 // password.
 type Identity struct {
 	// ID is a stable identifier of the server's data, empty when it cannot be
-	// read. PostgreSQL: system_identifier of pg_control_system(). MySQL would
-	// use server_uuid.
+	// read. PostgreSQL: system_identifier of pg_control_system(). MySQL:
+	// server_uuid.
 	ID       string
 	Endpoint string // host:port actually connected to
 	Role     string // RolePrimary or RoleReplica

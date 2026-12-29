@@ -154,6 +154,10 @@ func sampledSince(in rules.Input, name string) (time.Time, bool) {
 		return t, true
 	case !ok:
 		return level.Since, !level.Other.IsZero()
+	case t.After(level.Since) && t.Before(in.Snapshot.Handover):
+		// The samples up to the handover are of another server, which had the
+		// value already. What happened to this one meanwhile did not touch it.
+		return level.Since, true
 	case t.After(level.Since):
 		// The samples on both sides agree, but the value may have been another
 		// one in between. That matters when the interval weighs much, and is

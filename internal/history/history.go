@@ -89,8 +89,8 @@ func handovers(samples []Sample, connected engine.Identity, predecessors []strin
 	for _, sample := range samples {
 		server := sample.Server
 		own := server.Mismatch(connected) == ""
-		if !own && (server.Role != connected.Role || server.Endpoint != connected.Endpoint ||
-			!slices.ContainsFunc(predecessors, func(id string) bool { return strings.EqualFold(id, server.ID) })) {
+		// Any other primary at the address breaks a run, predecessor or not.
+		if !own && (server.Role != connected.Role || server.Endpoint != connected.Endpoint) {
 			continue
 		}
 		if server != last {
@@ -98,16 +98,15 @@ func handovers(samples []Sample, connected engine.Identity, predecessors []strin
 			last = server
 		}
 		if own {
-			for id := range runs {
-				out[id] = true
+			for earlier := range runs {
+				out[earlier] = true
 			}
 		}
 	}
-	for id := range out {
-		if runs[id] > 1 {
-			delete(out, id)
-		}
-	}
+	maps.DeleteFunc(out, func(server engine.Identity, _ bool) bool {
+		return runs[server] > 1 ||
+			!slices.ContainsFunc(predecessors, func(id string) bool { return strings.EqualFold(id, server.ID) })
+	})
 	return out
 }
 

@@ -110,3 +110,21 @@ func TestShareAround(t *testing.T) {
 		t.Errorf("live: %v", got)
 	}
 }
+
+// The snapshot says where its holes are, so only what was seen before t counts
+// against the share.
+func TestShareSinceWithKnownHoles(t *testing.T) {
+	at := func(h int) time.Time { return time.Date(2026, 1, 1, h, 0, 0, 0, time.UTC) }
+	s := Snapshot{From: at(0), CollectedAt: at(20), Covered: 10 * time.Hour,
+		Kept: []Span{{at(0), at(2)}, {at(12), at(20)}}}
+	for hour, want := range map[int]float64{0: 1, 1: 0.9, 2: 0.8, 7: 0.8, 12: 0.8, 16: 0.4, 20: 0} {
+		if got := s.ShareSince(at(hour)); got != want {
+			t.Errorf("hour %d: %v, want %v", hour, got, want)
+		}
+	}
+	// Less counted than the intervals span: the rest is taken off the end.
+	s.Covered = 8 * time.Hour
+	if got := s.ShareSince(at(16)); got != 0.25 {
+		t.Errorf("partly covered: %v", got)
+	}
+}

@@ -845,17 +845,21 @@ func TestInEffectSinceAHandover(t *testing.T) {
 		since time.Duration // the first sample of the value, zero when it was not recorded
 		want  time.Duration
 	}{
-		"same value before":              {200 * time.Hour, 48 * time.Hour, 200 * time.Hour},
-		"not recorded before":            {200 * time.Hour, 10 * time.Hour, 10 * time.Hour},
-		"not recorded before, no time":   {0, 10 * time.Hour, 10 * time.Hour},
-		"not recorded at all":            {200 * time.Hour, 0, 10 * time.Hour},
-		"not recorded at all, no time":   {0, 0, 10 * time.Hour},
-		"not recorded, set since":        {time.Hour, 0, time.Hour},
+		"same value before":            {200 * time.Hour, 48 * time.Hour, 200 * time.Hour},
+		"not recorded before":          {200 * time.Hour, 10 * time.Hour, 10 * time.Hour},
+		"not recorded before, no time": {0, 10 * time.Hour, 10 * time.Hour},
+		"not recorded at all":          {200 * time.Hour, 0, 10 * time.Hour},
+		"not recorded at all, no time": {0, 0, 10 * time.Hour},
+		"not recorded, set since":      {time.Hour, 0, time.Hour},
+		// This server was restarted while the other one was still the primary.
 		"same value before, set earlier": {20 * time.Hour, 48 * time.Hour, 48 * time.Hour},
+		"same value before, set since":   {2 * time.Hour, 48 * time.Hour, 2 * time.Hour},
 	} {
 		in := historyInput(t, 48*time.Hour)
 		end := in.Snapshot.CollectedAt
 		in.Snapshot.Handover = end.Add(-10 * time.Hour)
+		in.Snapshot.Kept = []engine.Span{{From: in.Snapshot.From, To: end.Add(-11 * time.Hour)},
+			{From: in.Snapshot.Handover, To: end}}
 		if c.age != 0 {
 			setChanged(&in, knob, c.age)
 		}

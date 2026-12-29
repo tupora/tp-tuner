@@ -75,9 +75,9 @@ func (s Snapshot) CounterSpan() time.Duration {
 // still counts as made before it: servers report times in whole seconds.
 const changeSlack = 5 * time.Second
 
-// ShareSince is the share of the counters' period that came after t. A period
-// with holes is assumed to have lost all of them after t, which can only make
-// the share smaller.
+// ShareSince is the share of the counters' period that came after t. Time that
+// is missing from the period without the snapshot saying where is assumed to
+// have been lost after t, which can only make the share smaller.
 func (s Snapshot) ShareSince(t time.Time) float64 {
 	span := s.CounterSpan()
 	if span <= 0 {
@@ -93,6 +93,15 @@ func (s Snapshot) ShareSince(t time.Time) float64 {
 		return 1
 	case !t.Before(s.CollectedAt):
 		return 0
+	}
+	if len(s.Kept) > 0 {
+		before = 0
+		for _, k := range s.Kept {
+			if t.Before(k.To) {
+				k.To = t
+			}
+			before += max(0, k.To.Sub(k.From))
+		}
 	}
 	return max(0, float64(span-before)/float64(span))
 }

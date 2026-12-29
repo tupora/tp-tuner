@@ -350,6 +350,9 @@ func TestFilterServerPredecessor(t *testing.T) {
 		// Both are running, behind one address.
 		"alternating":        {"ababb", same, same, []string{"a"}, "bbb"},
 		"one of them steady": {"cababb", same, same, []string{"a", "c"}, "cbbb"},
+		// Pointed at an unrelated server x in between, so a never handed over.
+		"broken by a stranger": {"axaxabb", same, same, []string{"a"}, "bb"},
+		"stranger in between":  {"aaxbb", same, same, []string{"a"}, "aabb"},
 		"another address": {
 			"aabb", func(i *engine.Identity) { i.Endpoint = "other:3306" }, same, []string{"a"}, "bb",
 		},

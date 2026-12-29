@@ -81,6 +81,7 @@ func server(version string) *canned {
 			{"name": "innodb_buffer_pool_instances", "source": "COMPILED"},
 		},
 		variableAgesSQL:  {},
+		persistedSQL:     {},
 		redoCapacitySQL:  {},
 		sysGrantProbeSQL: one,
 		processProbeSQL:  one,
@@ -775,6 +776,17 @@ func TestMissingGrantsReportedOnce(t *testing.T) {
 	// Collect alone still warns about each source.
 	if snap, err := failing(none).Collect(ctx); err != nil || len(snap.Warnings) != 5 {
 		t.Errorf("alone: %v, %v", snap.Warnings, err)
+	}
+	// One missing grant does not silence a source it does not cover.
+	a = failing(map[string]error{
+		processProbeSQL: denied(1227), innodbMetricsSQL: denied(1227), redoLogFilesSQL: denied(1142),
+	})
+	if _, err := a.Inspect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := a.Collect(ctx); err != nil || len(snap.Warnings) != 1 ||
+		!strings.HasPrefix(snap.Warnings[0], "could not read redo_log_files:") {
+		t.Errorf("only PROCESS missing: %v, %v", snap.Warnings, err)
 	}
 	// Any other failure still warns.
 	other := maps.Clone(none)

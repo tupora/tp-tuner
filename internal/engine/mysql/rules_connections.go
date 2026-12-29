@@ -9,6 +9,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 func init() { register(connectionRules) }
@@ -120,6 +121,13 @@ func shareSince(in rules.Input, names ...string) float64 {
 	return f
 }
 
+// seenBriefly says that the current value has been in effect for under a day
+// of the counters' longer period, which is too little for more than low
+// confidence. A value in effect throughout is left to the window guard.
+func seenBriefly(in rules.Input, f float64) bool {
+	return f < 1 && f*float64(in.Snapshot.CounterSpan()) < float64(safety.MinWindow)
+}
+
 // usesMemoryEngine says whether temporary tables are MEMORY tables.
 func usesMemoryEngine(in rules.Input) bool {
 	return strings.EqualFold(in.Config.Settings["internal_tmp_mem_storage_engine"].Value, "MEMORY")
@@ -191,17 +199,28 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	if !ok || !okLimit || !triggered {
 		return nil
 	}
-	bounded, held := r.since(shareSince(in, "thread_cache_size"))
+	f := shareSince(in, "thread_cache_size")
+	bounded, held := r.since(f)
 	if !held {
 		return nil
 	}
-	want := min(max(2*current, used), limit)
+	// No jump to the peak: the 2x cap would cut it and ask for another run,
+	// which then holds back. A change from zero is withheld by the guardrails,
+	// which name the value given here.
+	want := 2 * current
+	if current == 0 {
+		want = used
+	}
+	want = min(want, limit)
 	if want <= current {
 		return nil
 	}
 	confidence := recommend.ConfidenceMedium
 	if bounded > 0.5 {
 		confidence = recommend.ConfidenceHigh
+	}
+	if seenBriefly(in, f) {
+		confidence = recommend.ConfidenceLow
 	}
 	return build(in, proposal{
 		knob: "thread_cache_size", current: current, want: want,
@@ -218,7 +237,8 @@ func tableOpenCache(in rules.Input) []recommend.Recommendation {
 	if !ok || !triggered {
 		return nil
 	}
-	bounded, held := r.since(shareSince(in, "table_open_cache"))
+	f := shareSince(in, "table_open_cache")
+	bounded, held := r.since(f)
 	if !held {
 		return nil
 	}
@@ -239,6 +259,9 @@ func tableOpenCache(in rules.Input) []recommend.Recommendation {
 	confidence := recommend.ConfidenceMedium
 	if bounded > 0.1 {
 		confidence = recommend.ConfidenceHigh
+	}
+	if seenBriefly(in, f) {
+		confidence = recommend.ConfidenceLow
 	}
 	return build(in, proposal{
 		knob: "table_open_cache", current: current, want: want,
@@ -267,7 +290,8 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	effective := tmp
-	bounded, held := r.since(shareSince(in, tmpLimits(memoryEngine)...))
+	f := shareSince(in, tmpLimits(memoryEngine)...)
+	bounded, held := r.since(f)
 	if !held {
 		return nil
 	}
@@ -292,7 +316,7 @@ func tmpTables(in rules.Input) []recommend.Recommendation {
 
 	confidence := recommend.ConfidenceMedium
 	switch {
-	case r.events < 1000:
+	case f*r.events < 1000 || seenBriefly(in, f):
 		confidence = recommend.ConfidenceLow
 	case bounded > 0.25:
 		confidence = recommend.ConfidenceHigh

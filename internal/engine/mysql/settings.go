@@ -26,6 +26,13 @@ FROM performance_schema.variables_info
 WHERE (SET_TIME IS NOT NULL OR VARIABLE_SOURCE <> 'COMPILED')
   AND VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
 
+	// persistedSQL names the temporary table limits kept by SET PERSIST.
+	persistedSQL = `SELECT VARIABLE_NAME AS name FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME IN ('max_heap_table_size', 'tmp_table_size')`
+
+	// agesUnreadable holds why changeTimes could not read the settings' ages.
+	agesUnreadable = "variables_info.unreadable"
+
 	// changedAtSuffix marks the settings changeTimes adds.
 	changedAtSuffix = ".changed_at"
 
@@ -110,11 +117,23 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 // The server computes the age, so its own clock and time zone do not matter;
 // Context keeps that age for messages. A value from an option file has no time
 // of its own: it has been in effect since the server started, which a history
-// may reach back beyond. Without SELECT on variables_info nothing is recorded.
+// may reach back beyond. When the ages cannot be read, that is recorded
+// instead, unless Inspect has already named the grant.
 func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config) {
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {
+		if !accessDenied(err) || !a.named([]string{grantPerfSchema}) {
+			c.Settings[agesUnreadable] = engine.Setting{Value: firstLine(err)}
+		}
 		return
+	}
+	// SET PERSIST, which is how our advice is applied, adds a row here and SET
+	// SESSION never does. If the table cannot be read, any default may be one
+	// that was just applied, and holding back beats raising twice.
+	persisted := map[string]bool{}
+	kept, keptErr := a.q.Query(ctx, persistedSQL)
+	for _, r := range kept {
+		persisted[text(r["name"])] = true
 	}
 	var uptime float64
 	if row, err := a.one(ctx, uptimeSQL); err == nil {
@@ -132,8 +151,10 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 			continue
 		}
 		// SET SESSION moves SET_TIME too, and any application may run it. A
-		// global value still at its default was not changed by it.
-		if (name == "tmp_table_size" || name == "max_heap_table_size") && vars[name] == tmpLimitDefault {
+		// global value still at its default, and never persisted, was not
+		// changed by it.
+		if (name == "tmp_table_size" || name == "max_heap_table_size") && vars[name] == tmpLimitDefault &&
+			keptErr == nil && !persisted[name] {
 			continue
 		}
 		age := seconds(n)

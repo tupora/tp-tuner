@@ -34,6 +34,10 @@ func (view) SourceWindows(in rules.Input) map[string]time.Duration {
 // carry a note.
 func (view) Warnings(in rules.Input) []string {
 	var out []string
+	if s, ok := in.Config.Settings[agesUnreadable]; ok {
+		out = append(out, "could not read when settings were changed: "+s.Value+
+			"; a value set recently is judged like an old one, so a raise may be repeated")
+	}
 	if w := openFilesWarning(in); w != "" {
 		out = append(out, w)
 	}
@@ -53,8 +57,8 @@ func openFilesWarning(in rules.Input) string {
 		"raise open_files_limit first", files, math.Max(files-openFilesReserve, 0))
 }
 
-// heldBack reports the raises that the measured ratios call for but that wait
-// for more data about a value set recently.
+// heldBack reports the values the measured ratios speak against but that were
+// set too recently to be judged.
 func heldBack(in rules.Input) []string {
 	var out []string
 	warn := func(name, note string, r ratio, triggered bool, names ...string) {
@@ -62,9 +66,8 @@ func heldBack(in rules.Input) []string {
 		if _, held := r.since(f); !triggered || f >= 1 || held {
 			return
 		}
-		out = append(out, fmt.Sprintf("%s: set%s %s ago, after the statistics began, so they "+
-			"do not yet show that the current value falls short; no raise until there is more time at this value, "+
-			"or after a server restart", name, note, in.Config.Settings[name+changedAtSuffix].Context))
+		out = append(out, fmt.Sprintf("%s: set%s %s ago, after the statistics began, so the current "+
+			"value is not judged yet", name, note, in.Config.Settings[name+changedAtSuffix].Context))
 	}
 	memoryEngine := usesMemoryEngine(in)
 	if memoryEngine || parseVersion(in.Version).atLeast(8, 0, 28) {

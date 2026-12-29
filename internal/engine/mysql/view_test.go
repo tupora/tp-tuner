@@ -5,10 +5,13 @@ package mysql
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -250,8 +253,156 @@ func TestHeldBackWarnings(t *testing.T) {
 			t.Errorf("age %v: warnings = %q", age, got)
 		}
 	}
-	if got := warnings(func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") }); got != "" {
-		t.Errorf("unreadable: warnings = %q", got)
+}
+
+// Without the ages a raise may repeat, so the report says so, in both views,
+// unless Inspect has named the grant already.
+func TestUnreadableChangeTimesWarn(t *testing.T) {
+	const want = "could not read when settings were changed: "
+	denied := &mysqldriver.MySQLError{Number: 1142, Message: "SELECT command denied"}
+	for name, c := range map[string]struct {
+		err     error
+		grant   bool // Inspect could not read performance_schema either
+		inspect bool
+		warns   bool
+	}{
+		"other failure":                  {errors.New("timeout\ndetail"), false, true, true},
+		"other failure, grant named":     {errors.New("timeout"), true, true, true},
+		"denied, grant named":            {denied, true, true, false},
+		"denied, grant not named":        {denied, false, true, true},
+		"denied without Inspect running": {denied, true, false, true},
+	} {
+		q := server("8.4.3")
+		q.errs[variableAgesSQL] = c.err
+		if c.grant {
+			q.errs[digestsProbeSQL] = denied
+		}
+		a := adapter(q)
+		if c.inspect {
+			if _, err := a.Inspect(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		conf, err := a.CurrentConfig(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for view, in := range map[string]rules.Input{"live": fixture(t), "history": historyInput(t, time.Hour)} {
+			in.Config = conf
+			got := strings.Join(rules.Warnings(Name, in), "\n")
+			if strings.Contains(got, want) != c.warns || strings.Contains(got, "detail") {
+				t.Errorf("%s, %s: warnings = %q", name, view, got)
+			}
+		}
+	}
+}
+
+// A global value back at the default is a change if SET PERSIST made it, which
+// is how our advice is applied: 8 MB raised to 16 MB must not be raised again.
+func TestPersistedDefaultIsAChange(t *testing.T) {
+	denied := &mysqldriver.MySQLError{Number: 1142, Message: "SELECT command denied"}
+	for name, c := range map[string]struct {
+		edit    func(*canned)
+		changed bool
+	}{
+		"persisted":   {func(q *canned) { q.results[persistedSQL] = rows{{"name": "tmp_table_size"}} }, true},
+		"unreadable":  {func(q *canned) { q.errs[persistedSQL] = denied }, true},
+		"other limit": {func(q *canned) { q.results[persistedSQL] = rows{{"name": "max_heap_table_size"}} }, false},
+	} {
+		in := report(t, func(q *canned) {
+			aged(int64(600))(q)
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "16777216"))
+			c.edit(q)
+		})
+		in.Catalog, in.HostInfo = fixture(t).Catalog, fixture(t).HostInfo
+		_, raised := run(t, in)["tmp_table_size"]
+		warned := strings.Contains(strings.Join(rules.Warnings(Name, in), "\n"), "tmp_table_size: set")
+		if raised == c.changed || warned != c.changed {
+			t.Errorf("%s: raised %v, warned %v", name, raised, warned)
+		}
+	}
+}
+
+// A change a tenth of a second old has been seen for that long, not for a
+// second, and one with nothing seen of it is held back without dividing by the
+// share.
+func TestChangeJustNowIsWithheld(t *testing.T) {
+	for _, age := range []any{"0.100000", int64(0), "-0.600000"} {
+		in := report(t, func(q *canned) {
+			aged(age)(q)
+			q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "1000"))
+		})
+		in.Catalog, in.HostInfo = fixture(t).Catalog, fixture(t).HostInfo
+		want := 0.0
+		if age == "0.100000" {
+			want = 0.1 / (72 * 3600)
+		}
+		if f := shareSince(in, "tmp_table_size"); math.Abs(f-want) > 1e-9 {
+			t.Errorf("age %v: share = %v, want %v", age, f, want)
+		}
+		if got, ok := run(t, in)["tmp_table_size"]; ok {
+			t.Errorf("age %v: %+v", age, got)
+		}
+		if got := rules.Warnings(Name, in); len(got) != 1 {
+			t.Errorf("age %v: warnings = %q", age, got)
+		}
+	}
+}
+
+// The held-back warning promises no raise: at its cap a setting gets none.
+func TestHeldBackWarningPromisesNothing(t *testing.T) {
+	in := fixture(t)
+	// 8 GB / 64 = 128 MB, the most the rule proposes.
+	set(&in, "tmp_table_size", "134217728")
+	set(&in, "max_heap_table_size", "134217728")
+	setChanged(&in, "tmp_table_size", time.Minute)
+	got := strings.Join(rules.Warnings(Name, in), "\n")
+	if !strings.HasSuffix(got, "so the current value is not judged yet") || strings.Contains(got, "raise") {
+		t.Errorf("warnings = %q", got)
+	}
+}
+
+// Advice about a value seen for under a day is low, however many events the
+// server has counted before it.
+func TestConfidenceCountsWhatWasSeenOfTheValue(t *testing.T) {
+	const day = 24 * time.Hour
+	all := func(n float64) map[string]float64 {
+		return map[string]float64{
+			"status.Created_tmp_tables": n, "status.Created_tmp_disk_tables": n,
+			"status.Connections": n, "status.Threads_created": n,
+			"status.Table_open_cache_misses": n, "status.Table_open_cache_hits": 0,
+		}
+	}
+	knobs := []string{"thread_cache_size", "table_open_cache", "tmp_table_size"}
+	tenDays := func() map[string]rules.Input {
+		live := fixture(t)
+		history := historyInput(t, 10*day)
+		live.Snapshot.Uptime, history.Snapshot.Uptime = 10*day, 10*day
+		return map[string]rules.Input{"live": live, "history": history}
+	}
+	for age, want := range map[time.Duration]recommend.Confidence{
+		3 * time.Hour: recommend.ConfidenceLow, 2 * day: recommend.ConfidenceHigh,
+	} {
+		for view, in := range tenDays() {
+			setMetrics(&in, all(1e6))
+			for _, knob := range knobs {
+				setChanged(&in, knob, age)
+			}
+			got := run(t, in)
+			for _, knob := range knobs {
+				if got[knob].Confidence != want {
+					t.Errorf("%s set %s ago, %s: confidence %q, want %q", knob, age, view, got[knob].Confidence, want)
+				}
+			}
+		}
+	}
+	// Seen for five days, but 750 of the 1500 temporary tables: a small sample.
+	for view, in := range tenDays() {
+		setMetrics(&in, all(1500))
+		setChanged(&in, "tmp_table_size", 5*day)
+		if got := run(t, in)["tmp_table_size"]; got.Confidence != recommend.ConfidenceLow {
+			t.Errorf("%s, few events since: %+v", view, got)
+		}
 	}
 }
 

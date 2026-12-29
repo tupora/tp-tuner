@@ -685,14 +685,26 @@ func TestMySQLPoolSearchStartsAtBound(t *testing.T) {
 // go down to chunks of 8 MB.
 func TestMySQLPoolSettingsNamed(t *testing.T) {
 	for _, c := range []struct {
-		size, proposed, instances, want int
-	}{{1024, 1032, 1, 1}, {2048, 2080, 8, 4}} {
+		size, proposed, instances int
+		persisted                 int // size in MB, the running one being set online; zero for neither
+		chunk, want               int // chunk in MB
+	}{
+		{1024, 1032, 1, 0, 8, 1},
+		{2048, 2080, 8, 0, 8, 4},
+		// A restart takes the larger persisted size, not the running one.
+		{1024, 1032, 1, 4096, 128, 1},
+	} {
 		ctx := poolContext(t, "8.0.46", 16384, c.size, 128, c.instances, file, file, file)
+		if c.persisted > 0 {
+			ctx.Current[MySQLSizeSource] = Setting{Value: "DYNAMIC"}
+			ctx.Current[MySQLChunkSource] = Setting{Value: compiled}
+			ctx.Current[poolKnob+MySQLPersisted] = Setting{Value: strconv.Itoa(c.persisted << 20)}
+		}
 		ctx.Current[instancesVariable+MySQLPersisted] = Setting{Value: strconv.Itoa(c.instances)}
 		heldFor(t, strconv.Itoa(c.proposed), ctx, c.size, c.proposed, fmt.Sprintf("the running "+
 			"innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances do not allow it: SET PERSIST_ONLY "+
-			"innodb_buffer_pool_chunk_size = 8388608 and innodb_buffer_pool_instances = %d and restart, then run again",
-			c.want))
+			"innodb_buffer_pool_chunk_size = %d and innodb_buffer_pool_instances = %d and restart, then run again",
+			c.chunk<<20, c.want))
 	}
 }
 

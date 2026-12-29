@@ -367,18 +367,21 @@ func (p MySQLPool) restarted(size, chunk, instances int64) MySQLPool {
 }
 
 // allowing is the first chunk size and number of instances with which a
-// server, restarted with both persisted, would be given a size for want. It
-// keeps the instances where it can.
+// server, restarted with both persisted, would be given a size for want: above
+// the size running now for a raise and below it for a reduction, since a restart
+// that only leads back to it is for nothing. It keeps the instances where it can.
 func (p MySQLPool) allowing(want, ram float64) (chunk, instances int64, ok bool) {
+	running := float64(p.size())
 	size := p.size()
-	// A size set online only is to be configured first, and is then what counts.
-	if v, ok := p.persisted(poolKnob); ok && !p.changedOnline() {
+	// A size the restart would lose is to be configured first, and is then what counts.
+	if v, ok := p.persisted(poolKnob); ok && !p.onlyOnline() {
 		size = v
 	}
 	for instances = p.instances(); instances > 0; instances /= 2 {
 		for chunk = poolChunk; chunk >= 8<<20; chunk /= 2 {
 			next := p.restarted(size, chunk, instances)
-			if next.choose(float64(next.size()), want, ram) > 0 {
+			got := next.choose(float64(next.size()), want, ram)
+			if got > 0 && got != running && (got > running) == (want > running) {
 				return chunk, instances, true
 			}
 		}

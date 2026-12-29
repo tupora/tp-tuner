@@ -393,6 +393,32 @@ func TestIOCapacityRules(t *testing.T) {
 	}
 }
 
+// A lower capacity would slow flushing that is already behind.
+func TestIOCapacityNotLoweredWhileFlushingIsBehind(t *testing.T) {
+	const io = "innodb_io_capacity"
+	hdd := func(name string, value float64) func(*rules.Input) {
+		return func(in *rules.Input) {
+			in.HostInfo.Storage = hostinfo.StorageHDD
+			set(in, io, "10000")
+			setMetrics(in, map[string]float64{name: value})
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "keeping up", knob: io, want: "200", edit: hdd("status.Innodb_buffer_pool_wait_free", 0)},
+		{name: "waits", knob: io, edit: hdd("status.Innodb_buffer_pool_wait_free", 1)},
+		{name: "dirty pages", knob: io, edit: hdd("status.Innodb_buffer_pool_pages_dirty", 5000)},
+	})
+}
+
+// Aurora's storage is not InnoDB's, which has no flushing to pace there.
+func TestIOCapacityNotOnAurora(t *testing.T) {
+	aurora := settings("aurora_version", "3.05.2")
+	checkRules(t, []ruleCase{
+		{name: "capacity", knob: "innodb_io_capacity", edit: aurora},
+		{name: "max", knob: "innodb_io_capacity_max", edit: aurora},
+	})
+}
+
 func TestRulesApplyFrom80(t *testing.T) {
 	in := fixture(t)
 	in.Version = "5.7.44"

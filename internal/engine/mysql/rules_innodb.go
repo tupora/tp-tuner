@@ -104,11 +104,17 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	return build(in, p)
 }
 
+// isAurora reports whether the server is Amazon Aurora, whose storage is not
+// InnoDB's: it has no redo log files to size and no flushing to pace.
+func isAurora(in rules.Input) bool {
+	_, ok := in.Config.Settings["aurora_version"]
+	return ok
+}
+
 // redoLogCapacity sizes the redo log to hold one hour of writes. It never
 // shrinks it.
 func redoLogCapacity(in rules.Input) []recommend.Recommendation {
-	// Aurora has no redo log files to size.
-	if _, aurora := in.Config.Settings["aurora_version"]; aurora {
+	if isAurora(in) {
 		return nil
 	}
 	written, ok := metric(in, "status.Innodb_os_log_written")
@@ -201,26 +207,33 @@ func ioProposal(in rules.Input, knob string, current, want float64) proposal {
 	}
 	p.evidence = append(p.evidence, stats...)
 	p.confidence = recommend.ConfidenceMedium
-	dirty, _ := metric(in, "status.Innodb_buffer_pool_pages_dirty")
-	total, _ := metric(in, "status.Innodb_buffer_pool_pages_total")
-	waitFree, _ := metric(in, "status.Innodb_buffer_pool_wait_free")
-	if waitFree > 0 || (total > 0 && dirty/total > 0.5) {
+	// Only a raise gets here with it: ioCapacity withholds a reduction.
+	if flushingBehind(in) {
 		p.confidence = recommend.ConfidenceHigh
 		p.reason += "; flushing is falling behind"
 	}
 	return p
 }
 
+// flushingBehind reports whether the buffer pool shows that flushing does not
+// keep up.
+func flushingBehind(in rules.Input) bool {
+	dirty, _ := metric(in, "status.Innodb_buffer_pool_pages_dirty")
+	total, _ := metric(in, "status.Innodb_buffer_pool_pages_total")
+	waitFree, _ := metric(in, "status.Innodb_buffer_pool_wait_free")
+	return waitFree > 0 || (total > 0 && dirty/total > 0.5)
+}
+
 // ioCapacity matches the background flushing rate to the storage.
 func ioCapacity(in rules.Input) []recommend.Recommendation {
 	want, known := ioTargets[in.HostInfo.Storage]
 	current, ok := setting(in, "innodb_io_capacity")
-	if !known || !ok {
+	if !known || !ok || isAurora(in) {
 		return nil
 	}
 	hdd := in.HostInfo.Storage == hostinfo.StorageHDD
 	raise := !hdd && current < want && differs(current, want)
-	lower := hdd && current > 2000
+	lower := hdd && current > 2000 && !flushingBehind(in)
 	if !raise && !lower {
 		return nil
 	}
@@ -232,7 +245,7 @@ func ioCapacityMax(in rules.Input) []recommend.Recommendation {
 	target, known := ioTargets[in.HostInfo.Storage]
 	current, ok := setting(in, "innodb_io_capacity_max")
 	want := 2 * target
-	if !known || !ok || current >= want || !differs(current, want) {
+	if !known || !ok || current >= want || !differs(current, want) || isAurora(in) {
 		return nil
 	}
 	return build(in, ioProposal(in, "innodb_io_capacity_max", current, want))

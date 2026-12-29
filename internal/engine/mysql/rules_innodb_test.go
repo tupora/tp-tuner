@@ -27,6 +27,7 @@ func fixture(t *testing.T) rules.Input {
 	settings := map[string]engine.Setting{}
 	for name, value := range map[string]string{
 		"innodb_buffer_pool_size":         "134217728",
+		"innodb_page_size":                "16384",
 		"innodb_redo_log_capacity":        "104857600",
 		"innodb_log_file_size":            "50331648",
 		"innodb_log_files_in_group":       "2",

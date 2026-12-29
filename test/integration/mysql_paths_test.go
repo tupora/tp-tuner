@@ -406,10 +406,7 @@ func TestMySQLBufferPoolKept(t *testing.T) {
 				want := strconv.FormatInt(mb<<20, 10)
 
 				conn := server.root(ctx, t)
-				execAll(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = "+want)
-				// Resizing happens in the background.
-				time.Sleep(5 * time.Second)
-				if got := queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_size`); got != want {
+				if got := setPool(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = "+want); got != want {
 					t.Errorf("set %s, the server has %s", want, got)
 				}
 
@@ -474,14 +471,55 @@ func restart(ctx context.Context, t *testing.T, server mysqlServer) *sql.Conn {
 	}
 }
 
+// setPool runs a statement that sets the pool size and returns the size in
+// bytes once the server is done. The variable shows the size asked for while
+// the pool is resized, and what the pool came to only at the end.
+func setPool(ctx context.Context, t *testing.T, conn *sql.Conn, statement string) string {
+	t.Helper()
+	const size = `SELECT @@global.innodb_buffer_pool_size`
+	const status = `SELECT VARIABLE_VALUE FROM performance_schema.global_status
+WHERE VARIABLE_NAME = 'Innodb_buffer_pool_resize_status'`
+	// The status names the second a resize ended in.
+	time.Sleep(time.Second)
+	sizeBefore, statusBefore := queryString(ctx, t, conn, size), queryString(ctx, t, conn, status)
+	execAll(ctx, t, conn, statement)
+	// A statement that changes nothing starts no resize.
+	if got := queryString(ctx, t, conn, size); got == sizeBefore {
+		return got
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		got := queryString(ctx, t, conn, status)
+		if got != statusBefore && strings.HasPrefix(got, "Completed") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: resize not completed, status %q", statement, got)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	time.Sleep(time.Second)
+	return queryString(ctx, t, conn, size)
+}
+
+// megabytes is a number of megabytes in bytes.
+func megabytes(t *testing.T, mb string) string {
+	t.Helper()
+	n, err := strconv.ParseInt(mb, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strconv.FormatInt(n<<20, 10)
+}
+
 // persistPool sets the recommended size, reads it back, restarts and reads it
 // again.
 func persistPool(ctx context.Context, t *testing.T, server mysqlServer, mb string) {
 	t.Helper()
 	conn := server.root(ctx, t)
-	execAll(ctx, t, conn, "SET PERSIST innodb_buffer_pool_size = "+mb+" * 1048576")
-	// Resizing happens in the background.
-	eventually(ctx, t, conn, poolSizeQuery, mb)
+	if got := setPool(ctx, t, conn, "SET PERSIST innodb_buffer_pool_size = "+mb+" * 1048576"); got != megabytes(t, mb) {
+		t.Errorf("set %s MB online, the server has %s bytes", mb, got)
+	}
 	booted := restart(ctx, t, server)
 	if got := queryString(ctx, t, booted, poolSizeQuery); got != mb {
 		t.Errorf("set %s MB, restarted with %s", mb, got)
@@ -499,11 +537,11 @@ func TestMySQLBufferPoolNoOnlineReduction(t *testing.T) {
 			defer cancel()
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=1536M", "--innodb-buffer-pool-instances=2")
 			conn := server.root(ctx, t)
-			execAll(ctx, t, conn, "SET PERSIST innodb_buffer_pool_size = 768 * 1048576")
+			online := setPool(ctx, t, conn, "SET PERSIST innodb_buffer_pool_size = 768 * 1048576")
 			stored := queryString(ctx, t, conn, `SELECT VARIABLE_VALUE FROM performance_schema.persisted_variables
 WHERE VARIABLE_NAME = 'innodb_buffer_pool_size'`)
 			t.Logf("%s: refused 768 MB, persisted %s", image, stored)
-			if stored != "1610612736" || queryString(ctx, t, conn, poolSizeQuery) != "1536" {
+			if stored != "1610612736" || online != "1610612736" {
 				t.Errorf("persisted %s", stored)
 			}
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1536MB", 4)
@@ -558,8 +596,9 @@ func TestMySQLBufferPoolCutConfiguredChunk(t *testing.T) {
 				t.Errorf("record = %+v, warnings %q", r, report.Warnings)
 			}
 			// Control: a multiple of the running chunk does not survive a restart.
-			execAll(ctx, t, conn, "SET PERSIST innodb_buffer_pool_size = 768 * 1048576")
-			eventually(ctx, t, conn, poolSizeQuery, "768")
+			if got := setPool(ctx, t, conn, "SET PERSIST innodb_buffer_pool_size = 768 * 1048576"); got != megabytes(t, "768") {
+				t.Errorf("768 MB set online gives %s bytes", got)
+			}
 			if got := queryString(ctx, t, restart(ctx, t, server), poolSizeQuery); got != "1024" {
 				t.Errorf("768 MB restarted as %s", got)
 			}
@@ -741,10 +780,12 @@ func TestMySQLBufferPoolPersistedNotLoaded(t *testing.T) {
 	}
 }
 
-// Below 8 MB of chunk the server keeps less than an exact size set online.
+// With more chunks than a chunk has pages the server can keep less than an
+// exact size set online.
 func TestMySQLBufferPoolSmallChunk(t *testing.T) {
 	t.Parallel()
-	const advice = "SET PERSIST_ONLY innodb_buffer_pool_chunk_size to 8388608 (8 MB) or more"
+	const advice = "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 134217728 and " +
+		"innodb_buffer_pool_instances = 1 and restart"
 	for _, image := range mysqlImages {
 		t.Run(image+"/configured", func(t *testing.T) {
 			t.Parallel()
@@ -758,12 +799,24 @@ func TestMySQLBufferPoolSmallChunk(t *testing.T) {
 			}
 			conn := server.root(ctx, t)
 			// Control: the server keeps less than an exact size set online.
-			execAll(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = 1280 * 1048576")
-			time.Sleep(5 * time.Second)
-			if got := queryString(ctx, t, conn, poolSizeQuery); got == "1280" {
+			if got := setPool(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = 1280 * 1048576"); got == megabytes(t, "1280") {
 				t.Errorf("1280 MB is kept with a 2 MB chunk")
 			}
-			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 8388608")
+			// A restart would lose that size until it is persisted too.
+			const lost = "the running pool size was only set online"
+			if report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4); !warned(report, lost) {
+				t.Errorf("set online: warnings %q", report.Warnings)
+			}
+			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_size = "+
+				queryString(ctx, t, conn, `SELECT @@global.innodb_buffer_pool_size`))
+			if report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "1GB", 4); warned(report, lost) ||
+				!warned(report, "change to 640 dropped") {
+				t.Errorf("persisted: warnings %q", report.Warnings)
+			}
+			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_size = 2147483648")
+			// Exactly what the warning says, then run again.
+			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 134217728",
+				"SET PERSIST_ONLY innodb_buffer_pool_instances = 1")
 			restart(ctx, t, server)
 			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
 			pool, ok := find(report, "innodb_buffer_pool_size")
@@ -772,29 +825,42 @@ func TestMySQLBufferPoolSmallChunk(t *testing.T) {
 			}
 			persistPool(ctx, t, server, pool.Recommended)
 		})
-		// A pool this small has the chunk cut to its own size.
+		// A pool this small has the chunk cut to its own size, and still few
+		// chunks when it doubles.
 		t.Run(image+"/small pool", func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 			defer cancel()
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=6M")
 			fillPool(ctx, t, server.root(ctx, t), 4)
-			full := `SELECT COUNT(DISTINCT MD5(body)) FROM app.blobs`
-			queryString(ctx, t, server.root(ctx, t), full)
+			queryString(ctx, t, server.root(ctx, t), `SELECT COUNT(DISTINCT MD5(body)) FROM app.blobs`)
 			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
-			if r, got := find(report, "innodb_buffer_pool_size"); got || !warned(report, advice) {
-				t.Fatalf("record = %+v, warnings %q", r, report.Warnings)
-			}
-			execAll(ctx, t, server.root(ctx, t), "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 8388608",
-				"SET PERSIST_ONLY innodb_buffer_pool_size = 8388608")
-			conn := restart(ctx, t, server)
-			queryString(ctx, t, conn, full)
-			report = recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "4GB", 4)
 			pool, ok := find(report, "innodb_buffer_pool_size")
 			if !ok {
 				t.Fatalf("no buffer pool recommendation: %+v", report)
 			}
 			persistPool(ctx, t, server, pool.Recommended)
+		})
+	}
+}
+
+// Past the pages of a chunk the server ends an online resize below the size
+// asked for, which only a read after the resize shows. Not parallel: the pool
+// takes most of the memory.
+func TestMySQLBufferPoolOnlineLoss(t *testing.T) {
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=3888M", "--innodb-buffer-pool-chunk-size=9M",
+				"--innodb-buffer-pool-instances=1")
+			got := setPool(ctx, t, server.root(ctx, t), "SET PERSIST innodb_buffer_pool_size = 7776 * 1048576")
+			if got != megabytes(t, "7767") {
+				t.Errorf("7776 MB set online gives %s bytes, want 7767 MB", got)
+			}
+			if got := queryString(ctx, t, restart(ctx, t, server), poolSizeQuery); got != "7776" {
+				t.Errorf("restarted with %s MB", got)
+			}
 		})
 	}
 }
@@ -810,7 +876,7 @@ func TestMySQLBufferPoolPersistedOutOfRange(t *testing.T) {
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=2G")
 			for _, c := range []struct{ name, stored, inRange string }{
 				{"innodb_buffer_pool_instances", "100", "2"},
-				{"innodb_buffer_pool_chunk_size", "1048576", "134217728"},
+				{"innodb_buffer_pool_chunk_size", "1024", "134217728"},
 			} {
 				conn := server.root(ctx, t)
 				execAll(ctx, t, conn, "SET PERSIST_ONLY "+c.name+" = "+c.stored)

@@ -45,6 +45,8 @@ type poolServer struct {
 	connections int64 // max_connections with session buffers, zero for unknown
 	peak        int64 // Max_used_connections
 	memory      bool  // the MEMORY engine for temporary tables
+	page        int64 // innodb_page_size, zero for 16 KB
+	pageUnread  bool
 }
 
 const (
@@ -108,11 +110,30 @@ func (s poolServer) restart(size int64) int64 {
 	return s.start(size).size
 }
 
-func (s poolServer) online(size int64) int64 {
+// requested is the size the server goes for when size is set online, and shows
+// while it resizes.
+func (s poolServer) requested(size int64) int64 {
 	if s.instances > 1 && size < testGiB {
 		return s.size
 	}
 	return up(size, s.chunk*s.instances)
+}
+
+// online is the size once the resize is over, at worst: every chunk loses close
+// to a page, and a chunk goes each time the pages add up to more than one.
+func (s poolServer) online(size int64) int64 {
+	to := s.requested(size)
+	if to == s.size {
+		return to
+	}
+	return to - (to/s.chunk-1)/(s.chunk/s.pageSize())*s.chunk
+}
+
+func (s poolServer) pageSize() int64 {
+	if s.page == 0 {
+		return 16 << 10
+	}
+	return s.page
 }
 
 func (s poolServer) settings(changed bool) map[string]engine.Setting {
@@ -184,6 +205,10 @@ func (s poolServer) settings(changed bool) map[string]engine.Setting {
 		settings["tmp_table_size"] = bytes(testTmp)
 		settings["max_heap_table_size"] = bytes(testTmp)
 	}
+	delete(settings, "innodb_page_size")
+	if !s.pageUnread {
+		settings["innodb_page_size"] = number(s.pageSize())
+	}
 	return settings
 }
 
@@ -232,7 +257,8 @@ func poolAdvice(in rules.Input, s poolServer, ramMB int64, changed bool) ([]reco
 	}
 	in.Config.Settings = maps.Clone(in.Config.Settings)
 	// The fixture's sources must not stand in for unread ones.
-	for _, name := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource, safety.MySQLPersistedRead} {
+	for _, name := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource, safety.MySQLPersistedRead,
+		"innodb_page_size"} {
 		delete(in.Config.Settings, name)
 	}
 	maps.Copy(in.Config.Settings, s.settings(changed))
@@ -344,15 +370,12 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 	}
 	// The setups that get no size at all.
 	outOfRange := !s.loadOff && (s.rowInstances && (s.persistInst < 1 || s.persistInst > 64) ||
-		s.rowChunk && s.persistChunk < 8*testMiB)
-	if rec != nil && (s.loadOff || outOfRange || s.chunk < 8*testMiB) {
+		s.rowChunk && s.persistChunk < testMiB)
+	if rec != nil && (s.loadOff || outOfRange) {
 		return fail("a size in a setup that is held back")
 	}
 	if strings.Contains(all, "is persisted") && !outOfRange {
 		return fail("no persisted value is out of range")
-	}
-	if strings.Contains(all, "chunk_size is below 8 MB") && s.chunk >= 8*testMiB {
-		return fail("the chunk is not small")
 	}
 	if tooSmall && room <= s.size && strings.Contains(all, "no size within") {
 		return fail("the budget has no room, and another reason is given")
@@ -390,9 +413,13 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 		return fail("there are no fewer instances")
 	}
 	// With nothing unknown, no size in the range may be one the server keeps.
-	if strings.Contains(all, "gives finer steps") {
+	if heldForSteps(all) {
+		// Unread, the page is taken to be the largest.
+		if s.pageUnread {
+			s.page = 64 << 10
+		}
 		for size := up(low, testMiB); size <= high; size += testMiB {
-			if s.online(size) == size && s.restart(size) == size {
+			if s.requested(size) == size && s.online(size) == size && s.restart(size) == size {
 				return fail("%d MB would do", size/testMiB)
 			}
 		}
@@ -411,9 +438,17 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 			return fail("not above %d MB", above)
 		}
 	}
+	// Past the pages of a chunk, only chunks of 128 MB and up are given a size,
+	// with a note.
+	lossy := s.online(size) != size
+	noted := strings.Contains(notes, "a few chunks less until the next restart")
 	switch {
-	case s.online(size) != size:
+	case s.requested(size) != size || lossy && s.chunk < 128*testMiB:
 		return fail("set online gives %d", s.online(size)/testMiB)
+	case !s.pageUnread && noted != (size/s.chunk > s.chunk/s.pageSize()):
+		return fail("the note on a loss is wrong")
+	case noted && strings.Contains(notes, "both set online and after a restart"):
+		return fail("two notes that disagree")
 	case s.restart(size) != size:
 		return fail("after a restart gives %d", s.restart(size)/testMiB)
 	case unreadable:
@@ -426,6 +461,45 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 		return fail("raise")
 	case tooLarge && (size >= s.size || 2*size < s.size):
 		return fail("reduction")
+	}
+	return ""
+}
+
+// heldForSteps reports a reason that says the running chunk and instances do
+// not allow the size.
+func heldForSteps(warning string) bool {
+	return strings.Contains(warning, "do not allow it") || strings.Contains(warning, "were found that allow it")
+}
+
+var namedSettings = regexp.MustCompile(`SET PERSIST_ONLY innodb_buffer_pool_chunk_size = (\d+) and ` +
+	`innodb_buffer_pool_instances = (\d+) and restart`)
+
+// followAdvice restarts the server with the settings a warning names, the
+// running size configured: the next run must give a size, find none due, or
+// have no room for it.
+func followAdvice(base rules.Input, s poolServer, ramMB int64, warnings []string) string {
+	m := namedSettings.FindStringSubmatch(strings.Join(warnings, "\n"))
+	if m == nil {
+		return ""
+	}
+	v := s
+	v.rowChunk, v.rowInstances, v.resetChunk, v.resetInstances = true, true, false, false
+	v.persistChunk, _ = strconv.ParseInt(m[1], 10, 64)
+	v.persistInst, _ = strconv.ParseInt(m[2], 10, 64)
+	v.cfgChunk, v.cfgInstances = v.persistChunk, v.persistInst
+	v = v.start(s.size)
+	recs, after := poolAdvice(base, v, ramMB, false)
+	var pool []string
+	for _, w := range after {
+		if strings.HasPrefix(w, "innodb_buffer_pool_size:") && !strings.Contains(w, "increase dropped") {
+			pool = append(pool, w)
+		}
+	}
+	if poolRec(recs) == nil && len(pool) > 0 {
+		return fmt.Sprintf("%q, followed, gives %q", warnings, pool)
+	}
+	if msg := checkAdvice(v, ramMB, recs, after); msg != "" {
+		return fmt.Sprintf("%q, followed by %+v: %s", warnings, v, msg)
 	}
 	return ""
 }
@@ -499,10 +573,14 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		if poolRec(recs) != nil {
 			emitted++
 		}
-		if strings.Contains(strings.Join(warnings, "\n"), "gives finer steps") {
+		if heldForSteps(strings.Join(warnings, "\n")) {
 			coarse++
 		}
-		if msg := checkAdvice(s, ramMB, recs, warnings); msg != "" {
+		msg := checkAdvice(s, ramMB, recs, warnings)
+		if msg == "" {
+			msg = followAdvice(base, s, ramMB, warnings)
+		}
+		if msg != "" {
 			if failures++; failures <= 15 {
 				t.Errorf("%s %+v RAM=%d grown=%t: %s", label, s, ramMB, grown, msg)
 			}
@@ -591,6 +669,25 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		}
 		run(v, sizeMB, grown, "random", ram)
 	}
+	// Every page size, with chunks small enough for a resize to lose some.
+	for range 6000 {
+		v := poolServer{old: r.IntN(2) == 0, cpus: pick(2, 8, 48)}
+		v.toolCPUs = int(v.cpus)
+		v.page, v.pageUnread = pick(4, 8, 16, 32, 64)<<10, r.IntN(8) == 0
+		v.cfgChunk, v.cfgInstances = (1+r.Int64N(16))*testMiB, pick(0, 1, 1, 2, 8, 64)
+		if r.IntN(2) == 0 {
+			v.rowChunk, v.persistChunk = true, v.cfgChunk
+			v.rowInstances, v.persistInst = v.cfgInstances != 0, v.cfgInstances
+		}
+		// Around as many chunks as a chunk has pages, and far past it.
+		bound := v.cfgChunk / v.pageSize() * (v.cfgChunk / testMiB)
+		sizeMB := max(pick(bound/4, bound/2, bound-v.cfgChunk/testMiB, bound, 2*bound, 4096, 16384, 65536), 128)
+		ram := []int64{sizeMB * 3 / 2, sizeMB * 4, 1048576}
+		if r.IntN(3) == 0 {
+			ram = []int64{sizeMB, sizeMB * 3, sizeMB * 8}
+		}
+		run(v, sizeMB, r.IntN(4) == 0, "pages", ram)
+	}
 	t.Logf("%d cases, %d sizes emitted, %d held for coarse steps, %d failures", cases, emitted, coarse, failures)
 	if failures > 0 || emitted < 1000 || coarse < 100 {
 		t.Errorf("%d failures, %d sizes emitted, %d held for coarse steps", failures, emitted, coarse)
@@ -613,7 +710,7 @@ func TestBufferPoolKeepsAdviceAtDefaults(t *testing.T) {
 		}
 		seen := s.cpusSeen()
 		kept := func(size int64) bool {
-			return s.online(size) == size && !slices.ContainsFunc(seen, func(cpus int64) bool {
+			return s.requested(size) == size && !slices.ContainsFunc(seen, func(cpus int64) bool {
 				v := s
 				v.cpus = cpus
 				return v.restart(size) != size
@@ -635,7 +732,7 @@ func TestBufferPoolKeepsAdviceAtDefaults(t *testing.T) {
 		{cpus: 10}, {cpus: 16}, {cpus: 24}, {cpus: 40}, {cpus: 48}, {cpus: 96}, {cpus: 127}, {cpus: 256}, {cpus: 264},
 		{cpus: 512}} {
 		v.toolCPUs = int(v.cpus)
-		for _, sizeMB := range []int64{100, 128, 512, 1000, 1024, 1280, 1536, 2048, 3072, 4096, 8192, 12288, 65536} {
+		for _, sizeMB := range []int64{100, 128, 512, 1000, 1024, 1280, 1536, 2048, 3072, 4096, 8192, 12288, 65536, 1048576, 1572864} {
 			for _, grown := range []bool{false, true} {
 				s := v.start(sizeMB * testMiB)
 				if grown {
@@ -644,7 +741,7 @@ func TestBufferPoolKeepsAdviceAtDefaults(t *testing.T) {
 						continue
 					}
 				}
-				for _, ram := range []int64{1024, 1536, 2048, 3584, 4096, 8192, 16384, 32768, 131072, 524288} {
+				for _, ram := range []int64{1024, 1536, 2048, 3584, 4096, 8192, 16384, 32768, 131072, 524288, 2097152, 4194304} {
 					check(s, ram, sizeMB)
 				}
 			}

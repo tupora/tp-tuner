@@ -324,6 +324,46 @@ func TestUnreadableChangeTimesWarn(t *testing.T) {
 	}
 }
 
+// Without the list of persisted limits a default one is held back, so the
+// report says the check was skipped, unless Inspect has named the grant.
+func TestUnreadablePersistedVariablesWarn(t *testing.T) {
+	const want = "could not read which settings were persisted: "
+	denied := &mysqldriver.MySQLError{Number: 1142, Message: "SELECT command denied"}
+	for name, c := range map[string]struct {
+		err   error
+		grant bool // Inspect could not read performance_schema either
+		warns bool
+	}{
+		"readable":                {nil, false, false},
+		"other failure":           {errors.New("timeout\ndetail"), true, true},
+		"denied, grant not named": {denied, false, true},
+		"denied, grant named":     {denied, true, false},
+	} {
+		q := server("8.4.3")
+		if c.err != nil {
+			q.errs[persistedSQL] = c.err
+		}
+		if c.grant {
+			q.errs[digestsProbeSQL] = denied
+		}
+		a := adapter(q)
+		if _, err := a.Inspect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		conf, err := a.CurrentConfig(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for view, in := range map[string]rules.Input{"live": fixture(t), "history": historyInput(t, time.Hour)} {
+			in.Config = conf
+			got := strings.Join(rules.Warnings(Name, in), "\n")
+			if strings.Contains(got, want) != c.warns || strings.Contains(got, "detail") {
+				t.Errorf("%s, %s: warnings = %q", name, view, got)
+			}
+		}
+	}
+}
+
 // A global value back at the default is a change if SET PERSIST made it, which
 // is how our advice is applied: 8 MB raised to 16 MB must not be raised again.
 func TestPersistedDefaultIsAChange(t *testing.T) {

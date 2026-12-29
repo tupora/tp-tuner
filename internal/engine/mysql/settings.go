@@ -33,6 +33,9 @@ WHERE VARIABLE_NAME IN ('max_heap_table_size', 'tmp_table_size')`
 	// agesUnreadable holds why changeTimes could not read the settings' ages.
 	agesUnreadable = "variables_info.unreadable"
 
+	// persistedUnreadable holds why changeTimes could not read persistedSQL.
+	persistedUnreadable = "persisted_variables.unreadable"
+
 	// changedAtSuffix marks the settings changeTimes adds.
 	changedAtSuffix = ".changed_at"
 
@@ -118,7 +121,8 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 // Context keeps that age for messages. A value from an option file has no time
 // of its own: it has been in effect since the server started, which a history
 // may reach back beyond. When the ages cannot be read, that is recorded
-// instead, unless Inspect has already named the grant.
+// instead, unless Inspect has already named the grant; so is a failure to read
+// which limits were persisted.
 func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config) {
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {
@@ -134,6 +138,9 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 	kept, keptErr := a.q.Query(ctx, persistedSQL)
 	for _, r := range kept {
 		persisted[text(r["name"])] = true
+	}
+	if keptErr != nil && (!accessDenied(keptErr) || !a.named([]string{grantPerfSchema})) {
+		c.Settings[persistedUnreadable] = engine.Setting{Value: firstLine(keptErr)}
 	}
 	var uptime float64
 	if row, err := a.one(ctx, uptimeSQL); err == nil {

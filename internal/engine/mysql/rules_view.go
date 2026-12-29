@@ -38,6 +38,10 @@ func (view) Warnings(in rules.Input) []string {
 		out = append(out, "could not read when settings were changed: "+s.Value+
 			"; a value set recently is judged like an old one, so a raise may be repeated")
 	}
+	if s, ok := in.Config.Settings[persistedUnreadable]; ok {
+		out = append(out, "could not read which settings were persisted: "+s.Value+
+			"; a temporary table limit at its default counts as changed even after only a SET SESSION")
+	}
 	if w := openFilesWarning(in); w != "" {
 		out = append(out, w)
 	}

@@ -991,7 +991,8 @@ func TestInspectFailedProbes(t *testing.T) {
 	const role = "the role of this group replication member, which may be a secondary"
 	for _, c := range []struct {
 		name     string
-		failing  []string
+		failing  []string // with a timeout
+		denied   []string // for lack of a privilege
 		grouped  bool
 		warnings []string
 	}{
@@ -1000,6 +1001,9 @@ func TestInspectFailedProbes(t *testing.T) {
 		{name: "waits", failing: []string{waitsProbeSQL}, warnings: []string{"statement digests and wait summaries"}},
 		{name: "sys", failing: []string{sysProbeSQL, sysGrantProbeSQL}, warnings: []string{"memory usage"}},
 		{name: "sys view alone", failing: []string{sysProbeSQL}, warnings: []string{"memory usage"}},
+		// The refused view alone calls for no grant: the check of the grant says.
+		{name: "sys view refused, grant unchecked", denied: []string{sysProbeSQL}, failing: []string{sysGrantProbeSQL},
+			warnings: []string{"memory usage"}},
 		{name: "replica count", failing: []string{replicasSQL}, warnings: []string{"the replica count (not zero)"}},
 		{name: "replication", failing: []string{replicationSQL, replicaStatusSQL},
 			warnings: []string{"the replication status"}},
@@ -1013,6 +1017,9 @@ func TestInspectFailedProbes(t *testing.T) {
 		}
 		for _, query := range c.failing {
 			q.errs[query] = timeout
+		}
+		for _, query := range c.denied {
+			q.errs[query] = errDenied
 		}
 		var want []string
 		for _, source := range c.warnings {

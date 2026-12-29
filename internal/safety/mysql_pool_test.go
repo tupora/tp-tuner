@@ -1124,6 +1124,24 @@ func TestMySQLPoolNotLoadedNamesNoZeroSize(t *testing.T) {
 	}
 }
 
+// With no settings found on a server that loads no persisted ones, the running
+// size rounded up to whole units is named where it is above the running size,
+// as long as it is no more than what is left to the raise.
+func TestMySQLPoolNotLoadedNamesRoundedUpSize(t *testing.T) {
+	// 1008 MB is rounded up to 1024 MB, in units of 8 chunks of 16 MB.
+	ctx := poolContext(t, "8.0.46", 8192, 1008, 16, 8, file, file, file)
+	ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+	pool := mysqlPool(ctx)
+	for _, room := range []float64{1037, 1024} {
+		left := room * (1 << 20)
+		// Otherwise the size named is not the rounded running one.
+		if s, c, n, ok := pool.allowing(left, left, 8192<<20, left); ok {
+			t.Fatalf("room %g MB: allowing found %d, %d, %d", room, s, c, n)
+		}
+		heldSize(t, fmt.Sprintf("room %g MB", room), ctx, 1037, room, offReason(persist(1024, 16, 8)))
+	}
+}
+
 // heldSize checks the settings a restart is asked to name for a change from
 // the running size to want MB, with room MB left to the pool by the budget.
 func heldSize(t *testing.T, name string, c Context, want int, room float64, named string) {

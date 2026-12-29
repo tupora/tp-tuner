@@ -47,7 +47,10 @@ type poolServer struct {
 	memory      bool  // the MEMORY engine for temporary tables
 	page        int64 // innodb_page_size, zero for 16 KB
 	pageUnread  bool
+	managed     bool // a managed service runs it
 }
+
+const testService = "Amazon RDS"
 
 const (
 	testMiB = int64(1) << 20
@@ -205,6 +208,9 @@ func (s poolServer) settings(changed bool) map[string]engine.Setting {
 		settings["tmp_table_size"] = bytes(testTmp)
 		settings["max_heap_table_size"] = bytes(testTmp)
 	}
+	if s.managed {
+		settings[safety.MySQLManagedService] = text(testService)
+	}
 	delete(settings, "innodb_page_size")
 	if !s.pageUnread {
 		settings["innodb_page_size"] = number(s.pageSize())
@@ -258,7 +264,7 @@ func poolAdvice(in rules.Input, s poolServer, ramMB int64, changed bool) ([]reco
 	in.Config.Settings = maps.Clone(in.Config.Settings)
 	// The fixture's sources must not stand in for unread ones.
 	for _, name := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource, safety.MySQLPersistedRead,
-		"innodb_page_size"} {
+		safety.MySQLManagedService, "innodb_page_size"} {
 		delete(in.Config.Settings, name)
 	}
 	maps.Copy(in.Config.Settings, s.settings(changed))
@@ -272,6 +278,7 @@ func poolAdvice(in rules.Input, s poolServer, ramMB int64, changed bool) ([]reco
 	}
 	return safety.Apply(rules.Run(Name, in), safety.Context{
 		Catalog: in.Catalog, Version: in.Version, Host: in.HostInfo, Current: current, Uptime: in.Snapshot.Uptime,
+		ManagedService: in.Config.Settings[safety.MySQLManagedService].Value,
 	})
 }
 
@@ -365,13 +372,24 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 		return fail("my.cnf is named")
 	}
 	dropped := strings.Contains(all, "increase dropped")
-	if strings.Contains(all, "persisted_globals_load is OFF") != (s.loadOff && all != "" && !dropped) {
+	// Not loading persisted settings holds back only a self-managed server.
+	notLoaded := s.loadOff && !s.managed
+	if s.managed {
+		for _, forbidden := range []string{"SET PERSIST", "startup options", "server's configuration"} {
+			if strings.Contains(all, forbidden) {
+				return fail("%s on a managed service", forbidden)
+			}
+		}
+	} else if strings.Contains(all, "through the provider") {
+		return fail("there is no provider")
+	}
+	if strings.Contains(all, "persisted_globals_load is OFF") != (notLoaded && all != "" && !dropped) {
 		return fail("persisted_globals_load is misreported")
 	}
 	// The setups that get no size at all.
 	outOfRange := !s.loadOff && (s.rowInstances && (s.persistInst < 1 || s.persistInst > 64) ||
 		s.rowChunk && s.persistChunk < testMiB)
-	if rec != nil && (s.loadOff || outOfRange) {
+	if rec != nil && (notLoaded || outOfRange) {
 		return fail("a size in a setup that is held back")
 	}
 	if strings.Contains(all, "is persisted") && !outOfRange {
@@ -392,7 +410,7 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 	}
 	if _, names, ok := strings.Cut(all, "the next start's "); ok {
 		names, _, _ = strings.Cut(names, " cannot be told")
-		if s.rowChunk && strings.Contains(names, "chunk") || s.rowInstances && strings.Contains(names, "instances") {
+		if !s.loadOff && (s.rowChunk && strings.Contains(names, "chunk") || s.rowInstances && strings.Contains(names, "instances")) {
 			return fail("a persisted value can be read")
 		}
 		if strings.Contains(names, "chunk") && s.cfgChunk == 0 {
@@ -406,7 +424,7 @@ func checkAdvice(s poolServer, ramMB int64, recs []recommend.Recommendation, war
 			return fail("the instances can be told")
 		}
 	}
-	if strings.Contains(all, "could not be read") != (unreadable && !s.loadOff && all != "" && !dropped) {
+	if strings.Contains(all, "could not be read") != (unreadable && !notLoaded && all != "" && !dropped) {
 		return fail("what could not be read is misreported")
 	}
 	if strings.Contains(all, "fewer innodb_buffer_pool_instances") && s.instances <= 1 {
@@ -471,8 +489,8 @@ func heldForSteps(warning string) bool {
 	return strings.Contains(warning, "do not allow it") || strings.Contains(warning, "were found that allow it")
 }
 
-var namedSettings = regexp.MustCompile(`SET PERSIST_ONLY innodb_buffer_pool_chunk_size = (\d+) and ` +
-	`innodb_buffer_pool_instances = (\d+) and restart`)
+var namedSettings = regexp.MustCompile(`(?:SET PERSIST_ONLY|set) innodb_buffer_pool_chunk_size = (\d+) and ` +
+	`innodb_buffer_pool_instances = (\d+) (?:and restart|through the provider)`)
 
 // followAdvice restarts the server with the settings a warning names, the
 // running size configured: the next run must give a size, find none due, or
@@ -487,6 +505,12 @@ func followAdvice(base rules.Input, s poolServer, ramMB int64, warnings []string
 	v.persistChunk, _ = strconv.ParseInt(m[1], 10, 64)
 	v.persistInst, _ = strconv.ParseInt(m[2], 10, 64)
 	v.cfgChunk, v.cfgInstances = v.persistChunk, v.persistInst
+	// A provider configures them; where persisted values are loaded, its own are
+	// taken to be the ones in effect.
+	if s.managed {
+		v.rowChunk, v.rowInstances = s.rowChunk && s.loadOff, s.rowInstances && s.loadOff
+		v.persistChunk, v.persistInst = s.persistChunk, s.persistInst
+	}
 	v = v.start(s.size)
 	recs, after := poolAdvice(base, v, ramMB, false)
 	var pool []string
@@ -612,6 +636,14 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 			}
 		}
 	}
+	// Some run on a managed service, half of those without loading persisted
+	// settings.
+	services := rand.New(rand.NewPCG(5, 6))
+	manage := func(v *poolServer) {
+		if v.managed = services.IntN(3) == 0; v.managed && services.IntN(2) == 0 {
+			v.loadOff, v.resetChunk, v.resetInstances = true, false, false
+		}
+	}
 	// The rest is drawn at random, from a fixed seed.
 	r := rand.New(rand.NewPCG(1, 2))
 	pick := func(v ...int64) int64 { return v[r.IntN(len(v))] }
@@ -667,6 +699,7 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		if sizeMB > 16384 {
 			ram = []int64{32768, 65536, 131072, 196608, 262144, 524288, 786432, 1048576}
 		}
+		manage(&v)
 		run(v, sizeMB, grown, "random", ram)
 	}
 	// Every page size, with chunks small enough for a resize to lose some.
@@ -686,6 +719,7 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		if r.IntN(3) == 0 {
 			ram = []int64{sizeMB, sizeMB * 3, sizeMB * 8}
 		}
+		manage(&v)
 		run(v, sizeMB, r.IntN(4) == 0, "pages", ram)
 	}
 	t.Logf("%d cases, %d sizes emitted, %d held for coarse steps, %d failures", cases, emitted, coarse, failures)
@@ -750,5 +784,39 @@ func TestBufferPoolKeepsAdviceAtDefaults(t *testing.T) {
 	t.Logf("%d runs with a size to give, %d without one", due, lost)
 	if lost > 0 || due < 500 {
 		t.Errorf("%d runs with a size to give, %d without one", due, lost)
+	}
+}
+
+// A managed server that does not load persisted settings is advised like a
+// configured one, by the rule as much as by the guardrails.
+func TestBufferPoolManagedNotLoaded(t *testing.T) {
+	base := fixture(t)
+	var given int
+	for _, old := range []bool{true, false} {
+		for _, sizeMB := range []int64{128, 640, 1024, 2048, 4096, 12288} {
+			for _, ram := range []int64{1024, 2048, 4096, 16384, 65536} {
+				plain := poolServer{old: old, cpus: 8, toolCPUs: 8}.start(sizeMB * testMiB)
+				managed := plain
+				managed.managed, managed.loadOff = true, true
+				managed.rowInstances, managed.persistInst = true, 100
+				size := func(s poolServer) string {
+					recs, _ := poolAdvice(base, s, ram, false)
+					if r := poolRec(recs); r != nil {
+						return r.Recommended
+					}
+					return ""
+				}
+				want := size(plain)
+				if want != "" {
+					given++
+				}
+				if got := size(managed); got != want {
+					t.Errorf("8.0 %t, %d MB on %d MB: %q, want %q", old, sizeMB, ram, got, want)
+				}
+			}
+		}
+	}
+	if given < 20 {
+		t.Errorf("%d sizes given", given)
 	}
 }

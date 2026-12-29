@@ -1239,3 +1239,59 @@ func TestMySQLUnixSocket(t *testing.T) {
 		})
 	}
 }
+
+// A managed service that does not load persisted settings is advised all the
+// same: the provider sets the size online and keeps it in its own configuration.
+// The server here is taken for Amazon RDS by where its files are.
+func TestMySQLBufferPoolManagedNotLoaded(t *testing.T) {
+	t.Parallel()
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			const options = "/etc/mysql/conf.d/provider.cnf"
+			configured := func(size string) []byte {
+				return []byte("[mysqld]\npersisted_globals_load=OFF\nbasedir=/rdsdbbin/mysql/\n" +
+					"innodb_buffer_pool_size=" + size + "\n")
+			}
+			server := startMySQLWith(ctx, t, image,
+				testcontainers.WithFiles(testcontainers.ContainerFile{
+					Reader: bytes.NewReader(configured("2G")), ContainerFilePath: options, FileMode: 0o644}),
+				testcontainers.WithEntrypoint("sh", "-c", `mkdir -p /rdsdbbin/mysql && for d in bin sbin share lib lib64; do ln -sfn /usr/$d /rdsdbbin/mysql/$d; done && `+
+					`exec docker-entrypoint.sh "$@"`, "--"),
+				testcontainers.WithCmd("mysqld"))
+			conn := server.root(ctx, t)
+			// Nothing of these is loaded at the next start.
+			execAll(ctx, t, conn, "SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 268435456",
+				"SET PERSIST_ONLY innodb_buffer_pool_instances = 16")
+			const layout = `SELECT CONCAT_WS(' ', @@global.innodb_buffer_pool_chunk_size, @@global.innodb_buffer_pool_instances)`
+			before := queryString(ctx, t, conn, layout)
+
+			report := recommendFor(ctx, t, server.loopbackTarget(ctx, t), server.password, "2GB", 4)
+			pool, ok := find(report, "innodb_buffer_pool_size")
+			if !ok || !warned(report, "managed service detected (Amazon RDS)") {
+				t.Fatalf("record = %+v, warnings %q", pool, report.Warnings)
+			}
+			for _, forbidden := range []string{"SET PERSIST", "startup options", "server's configuration"} {
+				if warned(report, forbidden) {
+					t.Errorf("%q in %q", forbidden, report.Warnings)
+				}
+			}
+			want := megabytes(t, pool.Recommended)
+			if got := setPool(ctx, t, conn, "SET GLOBAL innodb_buffer_pool_size = "+want); got != want {
+				t.Errorf("set %s MB online, the server has %s bytes", pool.Recommended, got)
+			}
+			if err := server.container.CopyToContainer(ctx, configured(pool.Recommended+"M"), options, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			booted := restart(ctx, t, server)
+			if got := queryString(ctx, t, booted, poolSizeQuery); got != pool.Recommended {
+				t.Errorf("set %s MB, restarted with %s", pool.Recommended, got)
+			}
+			if got := queryString(ctx, t, booted, layout); got != before {
+				t.Errorf("chunk and instances %s, restarted with %s", before, got)
+			}
+		})
+	}
+}

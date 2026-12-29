@@ -86,3 +86,18 @@ func TestBufferPoolKeepsSmallRaise(t *testing.T) {
 		}
 	}
 }
+
+// The sizing learns of a managed service from the settings.
+func TestCurrentConfigManagedService(t *testing.T) {
+	for basedir, want := range map[string]string{"/usr/": "", "/rdsdbbin/mysql/": "Amazon RDS"} {
+		q := server("8.0.36")
+		q.results[variablesSQL] = append(q.results[variablesSQL], variable("basedir", basedir))
+		c, err := adapter(q).CurrentConfig(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Settings[safety.MySQLManagedService].Value; got != want {
+			t.Errorf("basedir %s: %q, want %q", basedir, got, want)
+		}
+	}
+}

@@ -72,6 +72,10 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 		c.Settings[name] = s
 	}
+	// The buffer pool sizing words its advice for a managed service.
+	if service := detectManaged(vars, a.host); service != "" {
+		c.Settings[safety.MySQLManagedService] = engine.Setting{Value: service}
+	}
 	// Without the sources or the persisted values, the buffer pool sizing gives
 	// no size and says so.
 	if rows, err := a.q.Query(ctx, poolSourcesSQL); err == nil {

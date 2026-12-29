@@ -726,3 +726,151 @@ func TestMySQLPoolNoBudgetRoom(t *testing.T) {
 		t.Errorf("room: %+v %q", out, warnings)
 	}
 }
+
+// onService is c on Amazon RDS.
+func onService(c Context) Context {
+	c.ManagedService = "Amazon RDS"
+	return c
+}
+
+// A customer of a managed service can only set things through the provider, and
+// is told the same values.
+func TestMySQLPoolManagedReasons(t *testing.T) {
+	const restart = " and restart, then run again"
+	const through = " through the provider (Amazon RDS)"
+	persisted := func(c Context, values map[string]string) Context {
+		for name, v := range values {
+			c.Current[name] = Setting{Value: v}
+		}
+		return c
+	}
+	smallChunk := func(source string) Context {
+		return persisted(poolContext(t, "8.0.46", 16384, 4096, 8, 1, source, file, file), map[string]string{
+			chunkVariable + MySQLPersisted: "8388608", instancesVariable + MySQLPersisted: "1"})
+	}
+	const finer = "the running innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances do not allow it: " +
+		"set innodb_buffer_pool_chunk_size = 134217728 and innodb_buffer_pool_instances = 1" + through + restart
+	for _, c := range []struct {
+		name              string
+		ctx               Context
+		current, proposed int
+		reason            string
+	}{
+		{"instances out of range", persisted(poolContext(t, "8.0.46", 65536, 2048, 128, 1, file, compiled, compiled),
+			map[string]string{instancesVariable + MySQLPersisted: "100"}), 2048, 4096,
+			"innodb_buffer_pool_instances = 100 is persisted, which a start does not take as it is: " +
+				"set innodb_buffer_pool_instances to a number from 1 to 64" + through + restart},
+		{"chunk out of range", persisted(poolContext(t, "8.4.13", 65536, 2048, 128, 1, file, compiled, compiled),
+			map[string]string{chunkVariable + MySQLPersisted: "1024"}), 2048, 4096,
+			"innodb_buffer_pool_chunk_size = 1024 is persisted, below 1 MB: " +
+				"set innodb_buffer_pool_chunk_size to 1048576 (1 MB) or more" + through + restart},
+		{"below 1 GB", poolContext(t, "8.0.46", 1024, 1024, 128, 8, file, file, file), 1024, 640,
+			"a running server with more than one innodb_buffer_pool_instances refuses a size below 1 GB: " +
+				"set innodb_buffer_pool_instances = 1" + through + restart},
+		{"unknown instances", poolContext(t, "8.0.46", 4096, 1024, 128, 1, file, compiled, file), 1024, 2048,
+			"the next start's innodb_buffer_pool_instances cannot be told from what the server reports: " +
+				"set innodb_buffer_pool_instances to the value you mean" + through + restart},
+		{"unknown both", poolContext(t, "8.0.46", 4096, 1024, 128, 1, "DYNAMIC", file, file), 1024, 2048,
+			"the next start's innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances cannot be told from " +
+				"what the server reports: set innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances to the " +
+				"value you mean" + through + restart +
+				"; the running pool size was only set online, so set it" + through + " first or the restart loses it"},
+		{"finer", smallChunk(file), 4096, 4224, finer},
+		{"finer, set online", smallChunk("DYNAMIC"), 4096, 4224, finer +
+			"; the running pool size was only set online, so set it" + through + " first or the restart loses it"},
+		{"none", smallChunk(file), 4096, 4097,
+			"no innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances were found that allow it"},
+		{"reset", persisted(poolContext(t, "8.0.46", 8192, 1024, 128, 2, file, compiled, "PERSISTED"), nil), 1024, 2048,
+			"innodb_buffer_pool_instances was removed from the persisted settings, so its value at " +
+				"the next start is unknown: restart first and run again"},
+		{"unread", poolContext(t, "8.0.46", 8192, 1024, 128, 8, "", compiled, compiled), 1024, 2048,
+			"what the next start takes could not be read (performance_schema.variables_info and " +
+				"persisted_variables): make both readable to the tp-tuner user and run again"},
+	} {
+		ctx := onService(c.ctx)
+		heldFor(t, c.name, ctx, c.current, c.proposed, c.reason)
+		_, warnings := guardPool(ctx, c.current, c.proposed)
+		for _, forbidden := range []string{"SET PERSIST", "startup options", "server's configuration"} {
+			if contains(warnings, forbidden) {
+				t.Errorf("%s: %q in %q", c.name, forbidden, warnings)
+			}
+		}
+	}
+}
+
+// A managed service that does not load persisted settings stores the size
+// itself: it gets the size a plain configured server gets, whatever is
+// persisted. A self-managed server is held back.
+func TestMySQLPoolManagedNotLoaded(t *testing.T) {
+	for _, version := range []string{"8.0.46", "8.4.13"} {
+		for _, c := range []struct{ size, proposed int }{{512, 1024}, {2048, 4096}, {4096, 2048}} {
+			plain := func() Context {
+				return threads(poolContext(t, version, 8192, c.size, 128, 1, file, compiled, compiled), 4, 4)
+			}
+			want, _ := guardPool(plain(), c.size, c.proposed)
+			for name, values := range map[string]map[string]string{
+				"nothing persisted": nil,
+				"rows": {chunkVariable + MySQLPersisted: "268435456", instancesVariable + MySQLPersisted: "16",
+					poolKnob + MySQLPersisted: "134217728"},
+				"rows out of range": {chunkVariable + MySQLPersisted: "0", instancesVariable + MySQLPersisted: "100"},
+			} {
+				ctx := plain()
+				ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+				for n, v := range values {
+					ctx.Current[n] = Setting{Value: v}
+				}
+				if out, warnings := guardPool(ctx, c.size, c.proposed); len(out) != 0 || !contains(warnings, "is OFF") {
+					t.Errorf("%s %d %s, self-managed: %+v %q", version, c.size, name, out, warnings)
+				}
+				out, warnings := guardPool(onService(ctx), c.size, c.proposed)
+				if len(want) != 1 || len(out) != 1 || out[0].Recommended != want[0].Recommended {
+					t.Errorf("%s %d %s: %+v %q, want %+v", version, c.size, name, out, warnings, want)
+				}
+			}
+			// Without the sources nothing is known.
+			ctx := onService(plain())
+			ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+			delete(ctx.Current, MySQLSizeSource)
+			if out, warnings := guardPool(ctx, c.size, c.proposed); len(out) != 0 || !contains(warnings, "could not be read") {
+				t.Errorf("%s %d unread: %+v %q", version, c.size, out, warnings)
+			}
+		}
+		// Settings are named only if the next run can tell them from what runs:
+		// without persisted values, a chunk that 64 instances cut down cannot be.
+		cut := onService(poolContext(t, version, 16384, 2048, 1, 64, file, file, file))
+		cut.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+		_, warnings := guardPool(threads(cut, 4, 4), 2048, 4096)
+		if !contains(warnings, "innodb_buffer_pool_chunk_size = 16777216 and innodb_buffer_pool_instances = 64 through") {
+			t.Errorf("%s cut chunk: %q", version, warnings)
+		}
+		// The settings named are those of a start with them, loaded or not.
+		ctx := onService(poolContext(t, version, 16384, 4096, 8, 1, file, file, file))
+		ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+		_, warnings = guardPool(threads(ctx, 4, 4), 4096, 4224)
+		if !contains(warnings, "set innodb_buffer_pool_chunk_size = 134217728 and innodb_buffer_pool_instances = 1 through") {
+			t.Errorf("%s named: %q", version, warnings)
+		}
+	}
+}
+
+// No restart is asked for that only leads to a size on the other side of the
+// running one, or back to it: here the restart takes a larger persisted size.
+func TestMySQLPoolSettingsNamedWantedSide(t *testing.T) {
+	const none = "no innodb_buffer_pool_chunk_size and innodb_buffer_pool_instances were found that allow it"
+	for _, version := range []string{"8.0.46", "8.4.13"} {
+		for _, c := range []struct {
+			name                             string
+			size, instances, persisted, want int
+			source, reason                   string
+		}{
+			// Half of the persisted size is still above the running one.
+			{"above a cut", 512, 1, 2048, 256, file, none},
+			// The next run would come back to the running size.
+			{"back from a cut", 2048, 1, 4096, 1024, file, none},
+		} {
+			ctx := threads(poolContext(t, version, 32768, c.size, 1, c.instances, c.source, file, file), 4, 4)
+			ctx.Current[poolKnob+MySQLPersisted] = Setting{Value: strconv.Itoa(c.persisted << 20)}
+			heldFor(t, version+" "+c.name, ctx, c.size, c.want, c.reason)
+		}
+	}
+}

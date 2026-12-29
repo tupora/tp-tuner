@@ -75,6 +75,9 @@ type Snapshot struct {
 	// Covered is set by history sources: the span of time the counter values
 	// in Metrics are deltas over; zero for a live read.
 	Covered time.Duration
+	// From is set by history sources: when the first sample behind Covered was
+	// taken. CollectedAt is when the last one was.
+	From time.Time
 	// Sampling is set by history sources: the usual time between the samples
 	// behind Covered.
 	Sampling time.Duration

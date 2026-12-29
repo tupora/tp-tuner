@@ -46,17 +46,6 @@ func TestEveryMetricReadHasAKind(t *testing.T) {
 	if read < 20 {
 		t.Errorf("found only %d metrics, is the pattern still right?", read)
 	}
-	// These names are built from the query's list.
-	_, list, _ := strings.Cut(variableAgesSQL, "VARIABLE_NAME IN (")
-	names := regexp.MustCompile(`'(\w+)'`).FindAllStringSubmatch(list, -1)
-	if len(names) == 0 {
-		t.Fatal("no setting found in variableAgesSQL")
-	}
-	for _, m := range names {
-		if kinds[changedMetric+m[1]] != engine.MetricGauge {
-			t.Errorf("%s is not in the table", changedMetric+m[1])
-		}
-	}
 }
 
 // Collect keeps exactly the table: every entry can be emitted, and the
@@ -81,12 +70,6 @@ func TestCollectKeepsTheTable(t *testing.T) {
 		}
 		q.results[sql] = rows{row}
 	}
-	for _, name := range []string{"max_heap_table_size", "table_open_cache", "thread_cache_size", "tmp_table_size"} {
-		q.results[variableAgesSQL] = append(q.results[variableAgesSQL], map[string]any{"name": name, "age": int64(5)})
-	}
-	q.results[variablesSQL] = append(q.results[variablesSQL], variable("internal_tmp_mem_storage_engine", "MEMORY"),
-		variable("tmp_table_size", "33554432"), variable("max_heap_table_size", "33554432"))
-
 	snap, err := adapter(q).Collect(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +101,6 @@ func TestMetricKinds(t *testing.T) {
 		"innodb_metrics.log_lsn_checkpoint_age": engine.MetricGauge,
 		"statement_digests.sum_rows_examined":   engine.MetricGauge,
 		"waits.data_file_io_timer_wait":         engine.MetricGauge,
-		changedMetric + "tmp_table_size":        engine.MetricGauge,
 	} {
 		if got := engine.MetricKinds(Name)[name]; got != want {
 			t.Errorf("%s is %q, want %q", name, got, want)

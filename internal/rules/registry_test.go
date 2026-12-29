@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"maps"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/engine/fake"
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -106,4 +109,27 @@ func TestDuplicateRulePanics(t *testing.T) {
 		}
 	}()
 	reg.Register(fakeRule{id: "x"})
+}
+
+type talkingRule struct{ fakeRule }
+
+func (talkingRule) Warnings(rules.Input) []string { return []string{"held back"} }
+
+func (talkingRule) SourceWindows(rules.Input) map[string]time.Duration {
+	return map[string]time.Duration{"b": time.Minute}
+}
+
+func TestWarningsAndSourceWindows(t *testing.T) {
+	r := &rules.Registry{}
+	r.Register(fakeRule{id: "quiet"})
+	in := rules.Input{Version: "16", Snapshot: engine.Snapshot{Windows: map[string]time.Duration{"a": time.Hour}}}
+	if w, got := r.Warnings("fake", in), r.SourceWindows("fake", in); w != nil || !maps.Equal(got, in.Snapshot.Windows) {
+		t.Errorf("warnings = %v, windows = %v", w, got)
+	}
+	r.Register(talkingRule{fakeRule{id: "talking"}})
+	want := map[string]time.Duration{"a": time.Hour, "b": time.Minute}
+	if w, got := r.Warnings("fake", in), r.SourceWindows("fake", in); !slices.Equal(w, []string{"held back"}) ||
+		!maps.Equal(got, want) || len(in.Snapshot.Windows) != 1 {
+		t.Errorf("warnings = %v, windows = %v, snapshot %v", w, got, in.Snapshot.Windows)
+	}
 }

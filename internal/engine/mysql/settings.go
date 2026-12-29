@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 )
@@ -15,6 +16,21 @@ const (
 
 	poolSourcesSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_SOURCE AS source FROM performance_schema.variables_info
 WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances')`
+
+	redoCapacitySQL = `SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'`
+
+	// variableAgesSQL reads how long ago the settings whose rules rest on
+	// ratios were set. A NULL age is a value loaded at startup.
+	variableAgesSQL = `SELECT VARIABLE_NAME AS name, UNIX_TIMESTAMP(NOW()) - UNIX_TIMESTAMP(SET_TIME) AS age
+FROM performance_schema.variables_info
+WHERE (SET_TIME IS NOT NULL OR VARIABLE_SOURCE <> 'COMPILED')
+  AND VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
+
+	// changedAtSuffix marks the settings changeTimes adds.
+	changedAtSuffix = ".changed_at"
+
+	// tmpLimitDefault is what tmp_table_size and max_heap_table_size start as.
+	tmpLimitDefault = "16777216"
 )
 
 // byteVariables are reported in bytes. MySQL does not say so itself.
@@ -49,7 +65,9 @@ func (a *Adapter) variables(ctx context.Context) (map[string]string, error) {
 	return out, nil
 }
 
-// CurrentConfig reads the global variables.
+// CurrentConfig reads the global variables. It also reads what describes the
+// configuration as it is now and must not come from an old sample: the redo log
+// capacity in use, and when the settings judged by ratios were set.
 func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 	if _, err := a.version(ctx); err != nil {
 		return engine.Config{}, err
@@ -74,5 +92,53 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 			}
 		}
 	}
+	// No row before 8.0.30. Falling back to the variable on an error could
+	// shrink a log sized with the older settings, so fail instead.
+	rows, err := a.q.Query(ctx, redoCapacitySQL)
+	if err != nil {
+		return engine.Config{}, fmt.Errorf("read the redo log capacity: %w", err)
+	}
+	for _, r := range rows {
+		c.Settings["status.Innodb_redo_log_capacity_resized"] = engine.Setting{Value: text(r["Value"]), Unit: "B"}
+	}
+	a.changeTimes(ctx, vars, c)
 	return c, nil
+}
+
+// changeTimes records when the settings judged by ratios were set, as
+// "<name>.changed_at" on this machine's clock, the one samples are dated by.
+// The server computes the age, so its own clock and time zone do not matter;
+// Context keeps that age for messages. A value from an option file has no time
+// of its own: it has been in effect since the server started, which a history
+// may reach back beyond. Without SELECT on variables_info nothing is recorded.
+func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config) {
+	rows, err := a.q.Query(ctx, variableAgesSQL)
+	if err != nil {
+		return
+	}
+	var uptime float64
+	if row, err := a.one(ctx, uptimeSQL); err == nil {
+		uptime, _ = number(row["Value"])
+	}
+	now := a.now().UTC()
+	for _, r := range rows {
+		name := text(r["name"])
+		n, ok := number(r["age"])
+		if !ok {
+			// SET_TIME is NULL.
+			n, ok = uptime, uptime > 0
+		}
+		if !ok {
+			continue
+		}
+		// SET SESSION moves SET_TIME too, and any application may run it. A
+		// global value still at its default was not changed by it.
+		if (name == "tmp_table_size" || name == "max_heap_table_size") && vars[name] == tmpLimitDefault {
+			continue
+		}
+		age := seconds(n)
+		c.Settings[name+changedAtSuffix] = engine.Setting{
+			Value: now.Add(-age).Format(time.RFC3339Nano), Context: age.Round(time.Second).String(),
+		}
+	}
 }

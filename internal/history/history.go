@@ -234,6 +234,7 @@ func (a Analysis) View() engine.Snapshot {
 		Metrics:     metrics,
 		Warnings:    slices.Clone(a.Warnings),
 		CollectedAt: a.End,
+		From:        a.Start,
 		Uptime:      a.Uptime,
 		Window:      a.MinCovered,
 		Covered:     a.MinCovered,

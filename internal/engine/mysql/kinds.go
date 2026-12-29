@@ -65,10 +65,4 @@ var metricKinds = map[string]engine.MetricKind{
 	"sys.memory_total_allocated": engine.MetricGauge,
 	"redo_log_files.files":       engine.MetricGauge,
 	"redo_log_files.bytes":       engine.MetricGauge,
-
-	// The ages of the settings changedMetric records.
-	changedMetric + "max_heap_table_size": engine.MetricGauge,
-	changedMetric + "table_open_cache":    engine.MetricGauge,
-	changedMetric + "thread_cache_size":   engine.MetricGauge,
-	changedMetric + "tmp_table_size":      engine.MetricGauge,
 }

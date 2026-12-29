@@ -51,7 +51,8 @@ func fixture(t *testing.T) rules.Input {
 	return rules.Input{
 		Version: "8.0.36",
 		Snapshot: engine.Snapshot{
-			Uptime: 72 * time.Hour,
+			CollectedAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC),
+			Uptime:      72 * time.Hour,
 			Metrics: map[string]float64{
 				"status.Innodb_buffer_pool_read_requests":  1_000_000,
 				"status.Innodb_buffer_pool_reads":          50_000,
@@ -272,7 +273,7 @@ func TestRedoLogRule(t *testing.T) {
 		{name: "never shrinks", knob: capacity, edit: settings(capacity, "8589934592")},
 		// The variable keeps its default when the legacy settings size the log.
 		{name: "never shrinks the capacity in use", knob: capacity,
-			edit: metrics(map[string]float64{"status.Innodb_redo_log_capacity_resized": 8 << 30})},
+			edit: settings("status.Innodb_redo_log_capacity_resized", "8589934592")},
 		{name: "close enough", knob: capacity, edit: settings(capacity, "1006632960")}, // 960 MB
 		{name: "young server", knob: capacity,
 			edit: func(in *rules.Input) { in.Snapshot.Uptime = 30 * time.Second }},
@@ -322,7 +323,7 @@ func TestRedoLogCheckpointAge(t *testing.T) {
 		{name: "against the capacity in use", knob: capacity, want: "1024", conf: recommend.ConfidenceMedium,
 			edit: func(in *rules.Input) {
 				age(70)(in)
-				setMetrics(in, map[string]float64{"status.Innodb_redo_log_capacity_resized": 512 * mib})
+				set(in, "status.Innodb_redo_log_capacity_resized", "536870912")
 			}},
 	})
 

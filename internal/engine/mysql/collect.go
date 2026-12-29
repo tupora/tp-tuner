@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -52,25 +51,6 @@ FROM performance_schema.events_waits_summary_global_by_event_name`
 
 	redoLogFilesSQL = `SELECT COUNT(*) AS files, COALESCE(SUM(END_LSN - START_LSN), 0) AS bytes
 FROM performance_schema.innodb_redo_log_files`
-)
-
-const (
-	// variableAgesSQL reads how long ago the settings whose rules rest on
-	// ratios since server start were set. The server computes the age, so time
-	// zones do not matter.
-	variableAgesSQL = `SELECT VARIABLE_NAME AS name, UNIX_TIMESTAMP(NOW()) - UNIX_TIMESTAMP(SET_TIME) AS age
-FROM performance_schema.variables_info
-WHERE SET_TIME IS NOT NULL
-  AND VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
-
-	// changedMetric prefixes the age in seconds of a setting changed since
-	// server start.
-	changedMetric = "variables_info.changed_"
-
-	startupSlack = 5 * time.Second
-
-	// tmpLimitDefault is what tmp_table_size and max_heap_table_size start as.
-	tmpLimitDefault = "16777216"
 )
 
 const performanceSchemaOff = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; " +
@@ -151,23 +131,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 		snap.Collectors = append(snap.Collectors, c.name)
 	}
-	if w := openFilesWarning(vars, snap.Metrics["status.Max_used_connections"]); w != "" {
-		snap.Warnings = append(snap.Warnings, w)
-	}
-	a.recentChanges(ctx, v, vars, &snap)
 	return snap, ctx.Err()
-}
-
-// openFilesWarning reports a nearly reached connection limit that cannot be
-// raised, because there is then no recommendation to carry the note.
-func openFilesWarning(vars map[string]string, used float64) string {
-	limit, okLimit := number(vars["max_connections"])
-	files, okFiles := number(vars["open_files_limit"])
-	if !okLimit || !okFiles || files <= 0 || used < nearlyFull*limit || limit < files-openFilesReserve {
-		return ""
-	}
-	return fmt.Sprintf("max_connections: no raise, open_files_limit %.0f allows at most %.0f connections; "+
-		"raise open_files_limit first", files, max(files-openFilesReserve, 0))
 }
 
 // named reports whether Inspect named one of the grants as missing.
@@ -188,67 +152,6 @@ func accessDenied(err error) bool {
 		return true
 	}
 	return false
-}
-
-// recentChanges records how long ago the settings judged by ratios since
-// server start were set, and warns when that holds a raise back. Without
-// SELECT on variables_info nothing is recorded.
-func (a *Adapter) recentChanges(ctx context.Context, v serverVersion, vars map[string]string, snap *engine.Snapshot) {
-	rows, err := a.q.Query(ctx, variableAgesSQL)
-	if err != nil {
-		return
-	}
-	memoryEngine := strings.EqualFold(vars["internal_tmp_mem_storage_engine"], "MEMORY")
-	var latestTmp string // the temporary table limit set last
-	for _, r := range rows {
-		name := text(r["name"])
-		n, ok := number(r["age"])
-		// Values set while starting up are as old as the server.
-		if !ok || seconds(n) >= snap.Uptime-startupSlack {
-			continue
-		}
-		if name == "max_heap_table_size" && !memoryEngine {
-			continue
-		}
-		if name == "tmp_table_size" || name == "max_heap_table_size" {
-			// SET SESSION moves SET_TIME too, and any application may run it. A
-			// global value still at its default was not changed by it.
-			if vars[name] == tmpLimitDefault {
-				continue
-			}
-			if latestTmp == "" || n < snap.Metrics[changedMetric+latestTmp] {
-				latestTmp = name
-			}
-		}
-		snap.Metrics[changedMetric+name] = n
-	}
-
-	warn := func(name, since string, r ratio, ok bool) {
-		if _, changed := snap.Metrics[changedMetric+name]; !changed || !ok {
-			return
-		}
-		names := []string{name}
-		if since != "" && memoryEngine {
-			names = []string{"tmp_table_size", "max_heap_table_size"}
-		}
-		if _, held := r.since(shareSince(*snap, names...)); held {
-			return
-		}
-		snap.Warnings = append(snap.Warnings, fmt.Sprintf("%s: set%s %s ago, after the statistics began, so they "+
-			"do not yet show that the current value falls short; no raise until there is more time at this value, "+
-			"or after a server restart", name, since, seconds(snap.Metrics[changedMetric+name]).Round(time.Second)))
-	}
-	if memoryEngine || v.atLeast(8, 0, 28) {
-		r, ok := tmpRatio(snap.Metrics)
-		// The server records GLOBAL and SESSION changes alike.
-		warn(latestTmp, " (GLOBAL or SESSION)", r, ok)
-	}
-	r, ok := threadRatio(snap.Metrics)
-	warn("thread_cache_size", "", r, ok)
-	if size, known := number(vars["table_open_cache"]); known {
-		r, ok = tableRatio(snap.Metrics, size)
-		warn("table_open_cache", "", r, ok)
-	}
 }
 
 // collect reads one source into metrics.

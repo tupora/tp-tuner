@@ -51,3 +51,48 @@ func (s Snapshot) WindowLabel() string {
 	}
 	return "since server start " + s.Uptime.Round(time.Second).String() + " ago"
 }
+
+// SinceStartLabel describes the period of a value that has been accumulating
+// since server start and is read as it stands, so never as a delta.
+func (s Snapshot) SinceStartLabel() string {
+	s.Covered, s.Window = 0, 0
+	return s.WindowLabel()
+}
+
+// CounterSpan is the length of the period the cumulative counters in Metrics
+// cover.
+func (s Snapshot) CounterSpan() time.Duration {
+	if s.Covered > 0 {
+		return s.Covered
+	}
+	if w := s.Window; w > 0 && w < s.Uptime {
+		return w
+	}
+	return s.Uptime
+}
+
+// changeSlack is how long after the start of the counters' period a change
+// still counts as made before it: servers report times in whole seconds.
+const changeSlack = 5 * time.Second
+
+// ShareSince is the share of the counters' period that came after t. A period
+// with holes is assumed to have lost all of them after t, which can only make
+// the share smaller.
+func (s Snapshot) ShareSince(t time.Time) float64 {
+	span := s.CounterSpan()
+	if span <= 0 {
+		return 1
+	}
+	from := s.From
+	if from.IsZero() {
+		from = s.CollectedAt.Add(-span)
+	}
+	before := t.Sub(from)
+	switch {
+	case before <= changeSlack:
+		return 1
+	case !t.Before(s.CollectedAt):
+		return 0
+	}
+	return max(0, float64(span-before)/float64(span))
+}

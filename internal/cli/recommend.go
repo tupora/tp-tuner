@@ -162,10 +162,12 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	}
 	warnings = append(warnings, snap.Warnings...)
 
-	recs := rules.Run(t.Engine, rules.Input{
+	in := rules.Input{
 		Version: info.Version, Snapshot: snap, Config: conf,
 		HostInfo: host, Catalog: catalog, Profile: o.profile,
-	})
+	}
+	recs := rules.Run(t.Engine, in)
+	warnings = append(warnings, rules.Warnings(t.Engine, in)...)
 
 	current := make(map[string]safety.Setting, len(conf.Settings))
 	for setting, s := range conf.Settings {
@@ -181,7 +183,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
 		RAMRatio: t.RAMRatio, Uptime: uptime, Window: window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
-		SourceWindows: snap.Windows,
+		SourceWindows: rules.SourceWindows(t.Engine, in),
 	})
 
 	return recommend.Report{

@@ -45,3 +45,54 @@ func TestMetricKinds(t *testing.T) {
 	}()
 	RegisterMetricKinds("kinds-test", nil)
 }
+
+func TestSinceStartLabel(t *testing.T) {
+	s := Snapshot{Covered: time.Hour, Window: time.Hour, Uptime: 2 * time.Hour}
+	if got := s.SinceStartLabel(); got != "since server start 2h0m0s ago" {
+		t.Errorf("SinceStartLabel = %q", got)
+	}
+}
+
+func TestCounterSpan(t *testing.T) {
+	for want, s := range map[time.Duration]Snapshot{
+		time.Hour:     {Covered: time.Hour, Window: time.Hour, Uptime: 10 * time.Hour},
+		2 * time.Hour: {Window: 2 * time.Hour, Uptime: 10 * time.Hour},
+		3 * time.Hour: {Window: 5 * time.Hour, Uptime: 3 * time.Hour},
+		4 * time.Hour: {Uptime: 4 * time.Hour},
+	} {
+		if got := s.CounterSpan(); got != want {
+			t.Errorf("CounterSpan(%+v) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestShareSince(t *testing.T) {
+	end := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	live := Snapshot{CollectedAt: end, Uptime: 10 * time.Hour}
+	// Two hours of data with holes, spread over five.
+	history := Snapshot{CollectedAt: end, From: end.Add(-5 * time.Hour), Covered: 2 * time.Hour, Uptime: 100 * time.Hour}
+	for name, c := range map[string]struct {
+		s    Snapshot
+		at   time.Time
+		want float64
+	}{
+		"before the period":   {live, end.Add(-11 * time.Hour), 1},
+		"within the slack":    {live, end.Add(-10*time.Hour + changeSlack), 1},
+		"halfway":             {live, end.Add(-5 * time.Hour), 0.5},
+		"just now":            {live, end, 0},
+		"after the last":      {live, end.Add(time.Second), 0},
+		"no period":           {Snapshot{CollectedAt: end}, end, 1},
+		"history, before":     {history, end.Add(-6 * time.Hour), 1},
+		"history, holes":      {history, end.Add(-4 * time.Hour), 0.5},
+		"history, late":       {history, end.Add(-time.Hour), 0},
+		"history, after last": {history, end.Add(time.Minute), 0},
+	} {
+		if got := c.s.ShareSince(c.at); got != c.want {
+			t.Errorf("%s: ShareSince = %v, want %v", name, got, c.want)
+		}
+	}
+	// 0.1s is not rounded up to a second.
+	if got := live.ShareSince(end.Add(-100 * time.Millisecond)); got <= 0 || got > 0.2/36000 {
+		t.Errorf("0.1s ago: ShareSince = %v", got)
+	}
+}

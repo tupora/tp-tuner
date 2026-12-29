@@ -4,11 +4,13 @@ package mysql
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -255,13 +257,23 @@ func TestFlushLowersOnlyItsOwnConfidence(t *testing.T) {
 	}
 }
 
+// setChanged records, as CurrentConfig does, that the setting was set age
+// before the snapshot was taken.
+func setChanged(in *rules.Input, name string, age time.Duration) {
+	in.Config = engine.Config{Settings: maps.Clone(in.Config.Settings)}
+	in.Config.Settings[name+changedAtSuffix] = engine.Setting{
+		Value:   in.Snapshot.CollectedAt.Add(-age).Format(time.RFC3339Nano),
+		Context: age.String(),
+	}
+}
+
 // changed is a server up for 72 hours whose named settings were set that long
 // ago.
 func changed(age time.Duration, values map[string]float64, names ...string) func(*rules.Input) {
 	return func(in *rules.Input) {
 		setMetrics(in, values)
 		for _, name := range names {
-			setMetrics(in, map[string]float64{changedMetric + name: age.Seconds()})
+			setChanged(in, name, age)
 		}
 	}
 }

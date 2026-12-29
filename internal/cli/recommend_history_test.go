@@ -361,7 +361,7 @@ func TestRecommendSourceErrors(t *testing.T) {
 // TestRulesDoNotKnowTheSource keeps history handling out of the rules.
 func TestRulesDoNotKnowTheSource(t *testing.T) {
 	var files []string
-	for _, pattern := range []string{"../engine/postgres/rules*.go", "../rules/*.go"} {
+	for _, pattern := range []string{"../engine/postgres/rules*.go", "../engine/mysql/rules*.go", "../rules/*.go"} {
 		found, err := filepath.Glob(pattern)
 		if err != nil || len(found) == 0 {
 			t.Fatalf("%s: %v, %v", pattern, found, err)

@@ -5,8 +5,10 @@ package rules
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/hostinfo"
@@ -95,4 +97,50 @@ func For(engineName, version string) []Rule { return Default.For(engineName, ver
 // Run evaluates the default registry.
 func Run(engineName string, in Input) []recommend.Recommendation {
 	return Default.Run(engineName, in)
+}
+
+// warner is a rule that also warns about the data as a whole.
+type warner interface {
+	Warnings(in Input) []string
+}
+
+// sourceWindower is a rule that knows the age of counter sources from the data.
+type sourceWindower interface {
+	SourceWindows(in Input) map[string]time.Duration
+}
+
+// Warnings returns what the applicable rules have to say about the data.
+func (r *Registry) Warnings(engineName string, in Input) []string {
+	var out []string
+	for _, rule := range r.For(engineName, in.Version) {
+		if w, ok := rule.(warner); ok {
+			out = append(out, w.Warnings(in)...)
+		}
+	}
+	return out
+}
+
+// SourceWindows returns the snapshot's source windows together with those the
+// applicable rules work out, which history views do not carry.
+func (r *Registry) SourceWindows(engineName string, in Input) map[string]time.Duration {
+	out := maps.Clone(in.Snapshot.Windows)
+	for _, rule := range r.For(engineName, in.Version) {
+		if w, ok := rule.(sourceWindower); ok {
+			for source, age := range w.SourceWindows(in) {
+				if out == nil {
+					out = map[string]time.Duration{}
+				}
+				out[source] = age
+			}
+		}
+	}
+	return out
+}
+
+// Warnings returns the warnings of the default registry.
+func Warnings(engineName string, in Input) []string { return Default.Warnings(engineName, in) }
+
+// SourceWindows returns the source windows of the default registry.
+func SourceWindows(engineName string, in Input) map[string]time.Duration {
+	return Default.SourceWindows(engineName, in)
 }

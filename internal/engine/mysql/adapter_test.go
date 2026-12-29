@@ -81,6 +81,7 @@ func server(version string) *canned {
 			{"name": "innodb_buffer_pool_instances", "source": "COMPILED"},
 		},
 		variableAgesSQL:  {},
+		redoCapacitySQL:  {},
 		sysGrantProbeSQL: one,
 		processProbeSQL:  one,
 		digestsProbeSQL:  one,
@@ -244,22 +245,6 @@ func TestCollectFlushStatusWindow(t *testing.T) {
 	}
 }
 
-func TestCollectOpenFilesWarning(t *testing.T) {
-	for files, warns := range map[string]bool{"961": true, "5000": false} {
-		q := server("8.4.3")
-		q.results[statusSQL] = append(q.results[statusSQL], variable("Max_used_connections", "150"))
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("open_files_limit", files))
-		snap, err := adapter(q).Collect(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := strings.Contains(strings.Join(snap.Warnings, "\n"), "max_connections: no raise, open_files_limit")
-		if got != warns {
-			t.Errorf("open_files_limit %s: warnings = %v", files, snap.Warnings)
-		}
-	}
-}
-
 func TestInspectReplicaCountUnknown(t *testing.T) {
 	detail := func(edit func(*canned)) (string, []string) {
 		q := server("8.4.3")
@@ -386,7 +371,7 @@ func TestInspectRole(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Topology.Role != c.want || (len(got.MissingPrivileges) == 1) != c.missing {
+			if got.Topology.Role != c.want || got.Server.Role != c.want || (len(got.MissingPrivileges) == 1) != c.missing {
 				t.Fatalf("Inspect = %+v", got)
 			}
 			if c.missing && got.MissingPrivileges[0].Name != "REPLICATION CLIENT" {
@@ -759,88 +744,6 @@ func TestRecommendApplyStops(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCollectRecentChanges(t *testing.T) {
-	collect := func(edit func(*canned)) (string, engine.Snapshot) {
-		q := server("8.4.3")
-		// Later rows win: a global value that is not the default.
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "33554432"))
-		// Half of the temporary tables since server start went to disk.
-		q.results[statusSQL] = append(q.results[statusSQL],
-			variable("Created_tmp_tables", "1000"), variable("Created_tmp_disk_tables", "500"))
-		edit(q)
-		snap, err := adapter(q).Collect(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.Join(snap.Warnings, "\n"), snap
-	}
-	aged := func(age int64) func(*canned) {
-		return func(q *canned) { q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": age}} }
-	}
-	if got, _ := collect(aged(7200)); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 2h0m0s ago, after the statistics began") {
-		t.Errorf("warnings = %q", got)
-	}
-	// Long enough ago for the ratio to stand on its own.
-	if got, snap := collect(aged(200000)); got != "" || snap.Metrics[changedMetric+"tmp_table_size"] != 200000 {
-		t.Errorf("old change: warnings = %q, metrics = %v", got, snap.Metrics)
-	}
-	// The measured ratio calls for nothing, so there is nothing to hold back.
-	healthy := func(q *canned) {
-		aged(1)(q)
-		q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "50"))
-	}
-	if got, _ := collect(healthy); got != "" {
-		t.Errorf("healthy ratio: warnings = %q", got)
-	}
-	// Everything spilled, but an immediate second run has seen nothing yet.
-	allBad := func(q *canned) {
-		aged(1)(q)
-		q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "1000"))
-	}
-	if got, _ := collect(allBad); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 1s ago") {
-		t.Errorf("all bad: warnings = %q", got)
-	}
-	caches := func(q *canned) {
-		q.results[variableAgesSQL] = rows{{"name": "thread_cache_size", "age": int64(60)},
-			{"name": "table_open_cache", "age": int64(60)}}
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("table_open_cache", "100"))
-		for name, v := range map[string]string{"Connections": "1000", "Threads_created": "900",
-			"Max_used_connections": "10", "Table_open_cache_overflows": "5", "Table_open_cache_misses": "500",
-			"Table_open_cache_hits": "500", "Open_tables": "100"} {
-			q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
-		}
-	}
-	got, _ := collect(caches)
-	for _, want := range []string{"thread_cache_size: set 1m0s ago", "table_open_cache: set 1m0s ago"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("warnings = %q, want %q", got, want)
-		}
-	}
-	// Loaded at startup from mysqld-auto.cnf, so set before the server started.
-	for _, age := range []int64{259300, 259199} {
-		if got, _ := collect(aged(age)); got != "" {
-			t.Errorf("age %d: warnings = %q", age, got)
-		}
-	}
-	if got, _ := collect(func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") }); got != "" {
-		t.Errorf("unreadable: warnings = %q", got)
-	}
-}
-
-// SET SESSION from any connection moves SET_TIME, which must not silence the
-// rule while the global value is still the default.
-func TestCollectSessionSetIsNotAChange(t *testing.T) {
-	q := server("8.4.3")
-	q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": int64(1)}}
-	snap, err := adapter(q).Collect(context.Background())
-	if err != nil || len(snap.Warnings) != 0 {
-		t.Fatalf("warnings = %v, %v", snap.Warnings, err)
-	}
-	if _, ok := snap.Metrics[changedMetric+"tmp_table_size"]; ok {
-		t.Error("marked as changed")
 	}
 }
 

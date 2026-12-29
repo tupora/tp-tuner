@@ -743,8 +743,8 @@ func TestMySQLPoolNoBudgetRoom(t *testing.T) {
 	}
 }
 
-// A restart names no size past the room the memory budget leaves the pool, and
-// is not asked for where only the budget holds the raise back.
+// A dropped increase names what else fills the budget: the memory of the
+// connections and, with TempTable, temptable_max_ram.
 func TestMySQLPoolDroppedNamesTheOtherParts(t *testing.T) {
 	const dropped = "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM"
 	// A default server: 151 connections of 1.875 MB and 1 GB of temptable_max_ram.
@@ -781,6 +781,8 @@ func TestMySQLPoolDroppedNamesTheOtherParts(t *testing.T) {
 	}
 }
 
+// A restart names no size past the room the memory budget leaves the pool, and
+// is not asked for where only the budget holds the raise back.
 func TestMySQLPoolSettingsWithinBudget(t *testing.T) {
 	const dropped = "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM"
 	for _, c := range []struct {

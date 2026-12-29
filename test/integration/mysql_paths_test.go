@@ -1103,6 +1103,43 @@ func assertGroupPrimary(ctx context.Context, t *testing.T, server mysqlServer) {
 	}
 }
 
+// assertNotInGroup checks that a server with group replication loaded but not
+// online is not taken for a primary, and logs what its member table holds.
+func assertNotInGroup(ctx context.Context, t *testing.T, server mysqlServer, when string) {
+	t.Helper()
+	logMembers(ctx, t, server.root(ctx, t), when)
+	target := server.loopbackTarget(ctx, t)
+	out := inspect(ctx, t, target, server.password)
+	if !strings.Contains(out, "Role:            unknown") ||
+		!strings.Contains(out, "this server is not online in its replication group") {
+		t.Errorf("%s: inspect does not say the role is unknown and the server not online", when)
+	}
+}
+
+// logMembers logs the rows of the group's member table.
+func logMembers(ctx context.Context, t *testing.T, conn *sql.Conn, when string) {
+	t.Helper()
+	rows, err := conn.QueryContext(ctx,
+		`SELECT MEMBER_ROLE, MEMBER_STATE, MEMBER_ID FROM performance_schema.replication_group_members`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	count := 0
+	for rows.Next() {
+		var role, state, id sql.NullString
+		if err := rows.Scan(&role, &state, &id); err != nil {
+			t.Fatal(err)
+		}
+		count++
+		t.Logf("%s: member role %q, state %q, id %q", when, role.String, state.String, id.String)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s: %d member rows", when, count)
+}
+
 func TestMySQLGroupReplicationPrimary(t *testing.T) {
 	t.Parallel()
 	for _, image := range mysqlImages {
@@ -1111,8 +1148,15 @@ func TestMySQLGroupReplicationPrimary(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 			defer cancel()
 			server := groupNode(ctx, t, image, "127.0.0.1", "1", "127.0.0.1:33061")
-			bootstrapGroup(ctx, t, server.root(ctx, t))
+			assertNotInGroup(ctx, t, server, "before the group starts")
+			conn := server.root(ctx, t)
+			bootstrapGroup(ctx, t, conn)
 			assertGroupPrimary(ctx, t, server)
+			execAll(ctx, t, conn, `STOP GROUP_REPLICATION`)
+			// The server may keep a row for itself or none.
+			eventually(ctx, t, conn, `SELECT COUNT(*) FROM performance_schema.replication_group_members
+WHERE MEMBER_ID = @@server_uuid AND MEMBER_STATE = 'ONLINE'`, "0")
+			assertNotInGroup(ctx, t, server, "after the group stopped")
 		})
 	}
 }

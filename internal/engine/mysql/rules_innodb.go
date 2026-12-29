@@ -233,7 +233,10 @@ func ioCapacity(in rules.Input) []recommend.Recommendation {
 	}
 	hdd := in.HostInfo.Storage == hostinfo.StorageHDD
 	raise := !hdd && current < want && differs(current, want)
-	lower := hdd && current > 2000 && !flushingBehind(in)
+	// A reduction needs every counter that could show flushing to be behind.
+	_, seen := values(in.Snapshot.Metrics, "status.Innodb_buffer_pool_wait_free",
+		"status.Innodb_buffer_pool_pages_dirty", "status.Innodb_buffer_pool_pages_total")
+	lower := hdd && current > 2000 && seen && !flushingBehind(in)
 	if !raise && !lower {
 		return nil
 	}

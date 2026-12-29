@@ -389,6 +389,10 @@ func TestMaxConnectionsByTheHighestPeak(t *testing.T) {
 	if rec, ok := run(t, samples("1000", 100, 250, 100))[knob]; ok {
 		t.Errorf("used too much to lower: %+v", rec)
 	}
+	// The raise is sized by the last sample: the peak of 300 would give 380.
+	if rec, ok := run(t, samples("151", 100, 300, 140))[knob]; !ok || rec.Recommended != "190" {
+		t.Errorf("raised by the last peak: %+v", rec)
+	}
 	// The old peak of 140 would raise a limit of 151 again on every run.
 	if rec, ok := run(t, samples("151", 100, 140, 100))[knob]; ok {
 		t.Errorf("raised on an old peak: %+v", rec)
@@ -430,6 +434,12 @@ func TestThreadCacheWarmUpAfterAFlush(t *testing.T) {
 		// Up to max_connections of 151.
 		{name: "may be the first filling", knob: knob, edit: flushed(140)},
 		{name: "more than ever fit", knob: knob, want: "18", edit: flushed(152)},
+		// 150 connections, before the limit of 151 was lowered to 100.
+		{name: "limit lowered since the peak", knob: knob, edit: func(in *rules.Input) {
+			flushed(140)(in)
+			set(in, "max_connections", "100")
+			setMetrics(in, map[string]float64{"status.Max_used_connections": 150})
+		}},
 		{name: "not flushed", knob: knob, want: "18", edit: metrics(map[string]float64{
 			"status.Max_used_connections": 20, "status.Connections": 1000, "status.Threads_created": 140})},
 	})

@@ -236,10 +236,11 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	// Counters that reach back to server start include the threads that first
 	// filled the server up to its peak, which no cache avoids. Counters over a
 	// shorter period do not, so the peak says nothing about them.
-	// FLUSH STATUS restarts the peak but not Threads_created. No server filled
-	// up beyond max_connections.
+	// FLUSH STATUS restarts the peak but not Threads_created, so the server may
+	// have filled up to max_connections before it. The measured peak may be
+	// above that, as the limit can be lowered while the server runs.
 	if limit, ok := setting(in, "max_connections"); ok && peakWindow(s) < s.Uptime {
-		used = limit
+		used = max(used, limit)
 	}
 	warmUp := s.CounterSpan() >= s.Uptime && created <= used
 	if !known || connections < minEvents || warmUp {

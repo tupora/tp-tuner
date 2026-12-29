@@ -403,10 +403,19 @@ func TestIOCapacityNotLoweredWhileFlushingIsBehind(t *testing.T) {
 			setMetrics(in, map[string]float64{name: value})
 		}
 	}
+	unknown := func(name string) func(*rules.Input) {
+		return func(in *rules.Input) {
+			hdd("status.Innodb_buffer_pool_wait_free", 0)(in)
+			delete(in.Snapshot.Metrics, name)
+		}
+	}
 	checkRules(t, []ruleCase{
 		{name: "keeping up", knob: io, want: "200", edit: hdd("status.Innodb_buffer_pool_wait_free", 0)},
 		{name: "waits", knob: io, edit: hdd("status.Innodb_buffer_pool_wait_free", 1)},
 		{name: "dirty pages", knob: io, edit: hdd("status.Innodb_buffer_pool_pages_dirty", 5000)},
+		{name: "waits unknown", knob: io, edit: unknown("status.Innodb_buffer_pool_wait_free")},
+		{name: "dirty pages unknown", knob: io, edit: unknown("status.Innodb_buffer_pool_pages_dirty")},
+		{name: "total pages unknown", knob: io, edit: unknown("status.Innodb_buffer_pool_pages_total")},
 	})
 }
 

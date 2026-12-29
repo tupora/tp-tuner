@@ -1045,6 +1045,7 @@ func TestQueriesNameTheirSettings(t *testing.T) {
 		{variableAgesSQL, "'%s'", judgedByRatios},
 		{persistedSQL, "'%s'", limits},
 		{setStatementsSQL, "'%%%s%%'", limits},
+		{memberRoleSQL, "%s AS state", []string{"MEMBER_STATE"}},
 	} {
 		for _, name := range c.names {
 			if !strings.Contains(c.query, fmt.Sprintf(c.format, name)) {

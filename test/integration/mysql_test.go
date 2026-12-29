@@ -49,10 +49,6 @@ func testMySQLRecommend(t *testing.T, image string) {
 		`GRANT SELECT ON sys.* TO 'sysonly'@'%'`,
 	})
 
-	// The workload's SET SESSION must not silence the temporary table rule, so
-	// run late enough that it does not count as part of the startup.
-	waitUptimeAtLeast(ctx, t, server.root(ctx, t), 15)
-
 	target := server.loopbackTarget(ctx, t)
 	target.User, target.SSLMode = "tuner", "disable"
 	out, err := runRecommend(ctx, t, target, password)
@@ -120,6 +116,29 @@ func testMySQLRecommend(t *testing.T, image string) {
 	if !hasServerEvidence(t, report) {
 		t.Fatalf("no recommendation with server statistic evidence: %s", out)
 	}
+	// Only the global value counts: a SET SESSION leaves it at the default.
+	if _, ok := find(report, "tmp_table_size"); !ok {
+		t.Errorf("no tmp_table_size recommendation: %s", out)
+	}
+
+	// SET PERSIST back to the default, as applying a raise from 8 MB would, is
+	// a change, so it is not raised again at once.
+	t.Run("a persisted default is not raised again", func(t *testing.T) {
+		execAll(ctx, t, server.root(ctx, t), `SET PERSIST tmp_table_size = 16777216`)
+		target.User = "tuner"
+		out, err := runRecommend(ctx, t, target, password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := decodeReport(t, out)
+		t.Logf("warnings: %q", report.Warnings)
+		if r, ok := find(report, "tmp_table_size"); ok {
+			t.Errorf("raised again: %+v", r)
+		}
+		if !warned(report, "tmp_table_size: set ") || warned(report, "could not read") {
+			t.Errorf("warnings = %q", report.Warnings)
+		}
+	})
 }
 
 // hasServerEvidence reports whether a recommendation cites a server statistic,
@@ -247,6 +266,10 @@ func mysqlWorkload(ctx context.Context, t *testing.T, server mysqlServer, setup 
 	}
 	exec(`UPDATE items SET body = REVERSE(body) WHERE id % 2 = 0`)
 	exec(`DELETE FROM items WHERE id % 10 = 0`)
+	// A value set while starting up is not told apart from the start. The SET
+	// SESSION below must count as a later change, which the temporary table
+	// rule has to see past.
+	waitUptimeAtLeast(ctx, t, conn, 15)
 	// The MEMORY engine spills at exactly the size limit, unlike TempTable.
 	exec(`SET SESSION internal_tmp_mem_storage_engine = MEMORY`)
 	exec(`SET SESSION tmp_table_size = 1024`)

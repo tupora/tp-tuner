@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
@@ -109,15 +110,35 @@ var flushed = map[string]bool{"status.Max_used_connections": true}
 // snapshot's Windows and in their evidence.
 const flushSource = "Max_used_connections"
 
-// statsWindow describes the period the named counter covers.
+// peakAge is how long the values FLUSH STATUS resets have been accumulating:
+// the server uptime, or less after a flush. A history carries no Windows, so
+// the status variable tells.
+func peakAge(s engine.Snapshot) time.Duration {
+	if w := s.Windows[flushSource]; w > 0 && w < s.Uptime {
+		return w
+	}
+	// Zero seconds means within this second; the age stays above zero, which
+	// would mean that the start is unknown.
+	if v, ok := s.Metrics["status.Uptime_since_flush_status"]; ok && seconds(v) < s.Uptime-time.Second {
+		return max(seconds(v), time.Second)
+	}
+	return s.Uptime
+}
+
+// statsWindow describes the period the named value covers. A level, and a sum
+// over a table that may have been truncated, claims none.
 func statsWindow(in rules.Input, name string) string {
-	if w := in.Snapshot.Windows[flushSource]; flushed[name] && w > 0 && w < in.Snapshot.Uptime {
-		return "since statistics reset " + w.Round(time.Second).String() + " ago"
+	s := in.Snapshot
+	switch {
+	case flushed[name]:
+		if age := peakAge(s); age < s.Uptime {
+			return "since statistics reset " + age.Round(time.Second).String() + " ago"
+		}
+		return s.SinceStartLabel()
+	case metricKinds[name] == engine.MetricGauge:
+		return "current"
 	}
-	if in.Snapshot.Uptime <= 0 {
-		return "since statistics reset"
-	}
-	return "since server start " + in.Snapshot.Uptime.Round(time.Second).String() + " ago"
+	return s.WindowLabel()
 }
 
 func counter(in rules.Input, name string, value float64) recommend.Evidence {
@@ -139,10 +160,11 @@ func counters(in rules.Input, names ...string) []recommend.Evidence {
 	return out
 }
 
-func hostFact(name, value string) recommend.Evidence {
+// fact is evidence about how things are now.
+func fact(name, value string) recommend.Evidence {
 	return recommend.Evidence{Metric: name, Value: value, Window: "current"}
 }
 
 func ramFact(in rules.Input) recommend.Evidence {
-	return hostFact("host.ram_mb", strconv.FormatInt(in.HostInfo.RAMBytes/mib, 10))
+	return fact("host.ram_mb", strconv.FormatInt(in.HostInfo.RAMBytes/mib, 10))
 }

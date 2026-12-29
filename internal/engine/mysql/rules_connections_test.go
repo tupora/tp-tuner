@@ -4,11 +4,13 @@ package mysql
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -44,8 +46,8 @@ func TestMaxConnectionsRule(t *testing.T) {
 func TestThreadCacheRule(t *testing.T) {
 	const knob = "thread_cache_size"
 	checkRules(t, []ruleCase{
-		{name: "churn", knob: knob, want: "140", conf: recommend.ConfidenceMedium},
-		{name: "heavy churn", knob: knob, want: "140", conf: recommend.ConfidenceHigh,
+		{name: "churn", knob: knob, want: "18", conf: recommend.ConfidenceMedium},
+		{name: "heavy churn", knob: knob, want: "18", conf: recommend.ConfidenceHigh,
 			edit: metrics(map[string]float64{"status.Threads_created": 6000})},
 		{name: "limited by max_connections", knob: knob, want: "151",
 			edit: settings(knob, "100")},
@@ -54,6 +56,8 @@ func TestThreadCacheRule(t *testing.T) {
 			edit: metrics(map[string]float64{"status.Connections": 90, "status.Threads_created": 80})},
 		{name: "only the warm-up", knob: knob,
 			edit: metrics(map[string]float64{"status.Connections": 200, "status.Threads_created": 100})},
+		// Twice the size, not the peak of 140, which the 2x cap would cut.
+		{name: "no jump to the peak", knob: knob, want: "100", edit: settings(knob, "50")},
 		{name: "never shrinks", knob: knob, edit: settings(knob, "200")},
 	})
 }
@@ -255,13 +259,23 @@ func TestFlushLowersOnlyItsOwnConfidence(t *testing.T) {
 	}
 }
 
+// setChanged records, as CurrentConfig does, that the setting was set age
+// before the snapshot was taken.
+func setChanged(in *rules.Input, name string, age time.Duration) {
+	in.Config = engine.Config{Settings: maps.Clone(in.Config.Settings)}
+	in.Config.Settings[name+changedAtSuffix] = engine.Setting{
+		Value:   in.Snapshot.CollectedAt.Add(-age).Format(time.RFC3339Nano),
+		Context: age.String(),
+	}
+}
+
 // changed is a server up for 72 hours whose named settings were set that long
 // ago.
 func changed(age time.Duration, values map[string]float64, names ...string) func(*rules.Input) {
 	return func(in *rules.Input) {
 		setMetrics(in, values)
 		for _, name := range names {
-			setMetrics(in, map[string]float64{changedMetric + name: age.Seconds()})
+			setChanged(in, name, age)
 		}
 	}
 }
@@ -310,7 +324,7 @@ func TestCacheRulesSinceChange(t *testing.T) {
 	}
 	checkRules(t, []ruleCase{
 		{name: "thread cache just changed", knob: thread, edit: changed(time.Minute, threads(2000), thread)},
-		{name: "thread cache still churning", knob: thread, want: "140", conf: recommend.ConfidenceHigh,
+		{name: "thread cache still churning", knob: thread, want: "18", conf: recommend.ConfidenceHigh,
 			edit: changed(36*time.Hour, threads(9000), thread)},
 		{name: "thread cache, all bad at once", knob: thread, edit: changed(time.Second, threads(10000), thread)},
 		{name: "table cache just changed", knob: table, edit: changed(time.Minute, lookups(500, 9500), table)},

@@ -45,10 +45,11 @@ func (q pgxQuerier) Query(ctx context.Context, sql string, args ...any) ([]map[s
 
 // Adapter reads one PostgreSQL server.
 type Adapter struct {
-	q     querier
-	host  string
-	now   func() time.Time
-	close func(context.Context) error
+	q        querier
+	host     string
+	endpoint string // host:port connected to
+	now      func() time.Time
+	close    func(context.Context) error
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -73,7 +74,11 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	if err != nil {
 		return nil, connectError(err)
 	}
-	return &Adapter{q: pgxQuerier{conn}, host: cfg.Host, now: time.Now, close: conn.Close}, nil
+	info := conn.PgConn().ConnectionInfo()
+	return &Adapter{
+		q: pgxQuerier{conn}, host: cfg.Host, endpoint: endpoint(info.Host, info.Port),
+		now: time.Now, close: conn.Close,
+	}, nil
 }
 
 // TargetHost returns the host the driver would connect to, taking PGHOST and
@@ -134,11 +139,14 @@ func connectError(err error) error {
 	return fmt.Errorf("connect to postgres: %w", err)
 }
 
-// finalCause returns the error that ended several connection attempts, or err
-// itself. pgx joins the errors of all attempts in order, for example the
-// refused TLS attempt of sslmode=prefer before the plain one. A later address
-// that could not be dialled says nothing about the server, so the last attempt
-// that reached one wins.
+// finalCause returns the error that best explains several failed connection
+// attempts, or err itself. pgx joins the errors of all attempts in order, for
+// example the refused TLS attempt of sslmode=prefer before the plain one.
+//
+// An answer from a server says more than a refused TLS attempt or a failed
+// dial. Among answers, a pg_hba.conf rejection is the least telling: with
+// hostssl or hostnossl rules it only says that this kind of connection is not
+// the one to use. Otherwise the last attempt that reached a server wins.
 func finalCause(err error) error {
 	var connectErr *pgconn.ConnectError
 	var joined interface{ Unwrap() []error }
@@ -149,13 +157,28 @@ func finalCause(err error) error {
 	if len(attempts) < 2 {
 		return err
 	}
-	for _, attempt := range slices.Backward(attempts) {
+	rank := func(attempt error) int {
+		var pgErr *pgconn.PgError
+		switch {
+		case errors.As(attempt, &pgErr):
+			// The message is translated, but names the file in any language.
+			if pgErr.Code == "28000" && strings.Contains(pgErr.Message, "pg_hba.conf") {
+				return 2
+			}
+			return 3
 		// pgx has no type for a failed dial.
-		if !strings.Contains(attempt.Error(), "): dial error: ") {
-			return attempt
+		case strings.Contains(attempt.Error(), "): dial error: "):
+			return 0
+		}
+		return 1
+	}
+	best := attempts[len(attempts)-1]
+	for _, attempt := range slices.Backward(attempts) {
+		if rank(attempt) > rank(best) {
+			best = attempt
 		}
 	}
-	return attempts[len(attempts)-1]
+	return best
 }
 
 // connString builds a keyword/value connection string without the password.
@@ -177,12 +200,17 @@ func connString(p engine.Params) string {
 	return strings.Join(parts, " ")
 }
 
+// closeTimeout bounds saying goodbye to a server that no longer reads.
+var closeTimeout = 2 * time.Second
+
 // Close closes the connection.
 func (a *Adapter) Close() error {
 	if a.close == nil {
 		return nil
 	}
-	return a.close(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	return a.close(ctx)
 }
 
 // Apply is not supported yet.

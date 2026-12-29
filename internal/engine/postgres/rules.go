@@ -47,13 +47,19 @@ type proposal struct {
 
 // build turns a proposal into a recommendation using the catalog. It returns
 // nothing when the knob is unknown, the value would not change, or the catalog
-// bounds would move it the other way from what the rule wanted.
+// bounds would move it the other way from what the rule wanted. The bounds
+// limit how far a change goes, but never take it past the rule's own target.
 func build(in rules.Input, p proposal) []recommend.Recommendation {
 	k, ok := in.Catalog.Get(p.knob, in.Version)
 	if !ok {
 		return nil
 	}
 	want := k.Clamp(p.want)
+	// The current value can be out of bounds too: a decrease from above the
+	// maximum must stop at the target, not go on down to the maximum.
+	if cmp.Compare(want, p.want) == cmp.Compare(p.want, p.current) {
+		want = p.want
+	}
 	if want == p.current || cmp.Compare(want, p.current) != cmp.Compare(p.want, p.current) {
 		return nil
 	}
@@ -116,13 +122,7 @@ func statsWindow(in rules.Input, source string) string {
 		}
 		return "since statistics reset " + age.Round(time.Second).String() + " ago"
 	}
-	if w := in.Snapshot.Window; w > 0 && w < in.Snapshot.Uptime {
-		return "since statistics reset " + w.Round(time.Second).String() + " ago"
-	}
-	if in.Snapshot.Uptime <= 0 {
-		return "since statistics reset"
-	}
-	return "since server start " + in.Snapshot.Uptime.Round(time.Second).String() + " ago"
+	return in.Snapshot.WindowLabel()
 }
 
 // counter is evidence from the metric "<view>.<column>".

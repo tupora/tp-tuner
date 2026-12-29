@@ -86,10 +86,13 @@ func (q sqlQuerier) Query(ctx context.Context, query string, args ...any) ([]map
 
 // Adapter reads one MySQL server.
 type Adapter struct {
-	q     querier
-	host  string
-	now   func() time.Time
-	close func() error
+	q        querier
+	host     string
+	endpoint string // the address dialled
+	now      func() time.Time
+	close    func() error
+	// abort closes the network connection under close.
+	abort func() error
 
 	// performanceSchemaReported is set once Inspect has named
 	// performance_schema as missing.
@@ -106,6 +109,13 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mysql connection settings: %w", err)
 	}
+	// Close needs the network connection, which the driver does not give out.
+	var netConn net.Conn
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		netConn = c
+		return c, err
+	}
 	connector, err := mysqldriver.NewConnector(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("mysql connection settings: %w", err)
@@ -120,16 +130,20 @@ func Open(ctx context.Context, p engine.Params) (engine.Adapter, error) {
 		_ = db.Close()
 		return nil, connectError(err)
 	}
-	closer := func() error { return errors.Join(conn.Close(), db.Close()) }
+	a := &Adapter{
+		q: sqlQuerier{conn}, host: p.Host, endpoint: endpoint(cfg.Net, cfg.Addr), now: time.Now,
+		close: func() error { return errors.Join(conn.Close(), db.Close()) },
+		abort: netConn.Close,
+	}
 	if err := conn.PingContext(ctx); err != nil {
-		_ = closer()
+		_ = a.Close()
 		return nil, connectError(err)
 	}
 	if _, err := conn.ExecContext(ctx, readOnlySQL); err != nil {
-		_ = closer()
+		_ = a.Close()
 		return nil, fmt.Errorf("connect to mysql: make the session read-only: %w", err)
 	}
-	return &Adapter{q: sqlQuerier{conn}, host: p.Host, now: time.Now, close: closer}, nil
+	return a, nil
 }
 
 // connConfig builds the driver settings. The password is set on the struct, so
@@ -198,10 +212,19 @@ func connectError(err error) error {
 	return fmt.Errorf("connect to mysql: %w", err)
 }
 
-// Close closes the connection.
+// closeTimeout bounds saying goodbye to a server that no longer reads.
+var closeTimeout = 2 * time.Second
+
+// Close closes the connection. The driver sends its goodbye without a
+// deadline, so the network connection is closed under it when that takes too
+// long.
 func (a *Adapter) Close() error {
 	if a.close == nil {
 		return nil
+	}
+	if a.abort != nil {
+		timer := time.AfterFunc(closeTimeout, func() { _ = a.abort() })
+		defer timer.Stop()
 	}
 	return a.close()
 }

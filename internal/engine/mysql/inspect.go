@@ -5,6 +5,7 @@ package mysql
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 
@@ -22,7 +23,7 @@ const (
 	grantSys        = "SELECT on sys"
 )
 
-// roleUnknown is reported for a group member whose role cannot be read.
+// roleUnknown is reported when the role cannot be read.
 const roleUnknown = "unknown"
 
 const (
@@ -84,17 +85,17 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		return true
 	}
 
-	repl := a.role(ctx, v)
-	res.Topology.Role = repl.role
+	var repl replication
+	res.Server, repl = a.identity(ctx, v, vars)
+	res.Topology.Role = res.Server.Role
 	if !repl.statusRead {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
 	}
 	// What stays unknown without SELECT on performance_schema.
 	var unknown []string
-	grouped := repl.groupChannel || vars["group_replication_group_name"] != ""
-	if grouped && !repl.membersRead && repl.role != engine.RoleReplica {
-		res.Topology.Role = roleUnknown
+	// Outside a group the missing REPLICATION CLIENT says it all.
+	if res.Server.Role == roleUnknown && repl.grouped {
 		unknown = append(unknown, "the role of this group replication member, which may be a secondary")
 	}
 	// The threads table is empty without performance_schema, and Replicas has
@@ -118,7 +119,8 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		a.performanceSchemaReported = true
 	} else {
 		if !probe(digestsProbeSQL, waitsProbeSQL) {
-			detail := "statement digests, wait summaries, redo log files and sys views are not read without it"
+			detail := "statement digests, wait summaries, redo log files, sys views and the times settings were changed " +
+				"are not read without it"
 			if len(unknown) > 0 {
 				detail += ", and these are unknown: " + strings.Join(unknown, "; ")
 				unknown = nil
@@ -138,15 +140,55 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	return res, ctx.Err()
 }
 
+// identity says which server the adapter is connected to, for Inspect and
+// Collect alike, so that snapshots match the server they came from. It also
+// returns what was learnt about replication.
+//
+// The ID is @@server_uuid, which SHOW GLOBAL VARIABLES lists. It belongs to one
+// server, so after an asynchronous replication failover the new primary has
+// another ID and its history starts afresh.
+//
+// Instance stays empty: MySQL reports its uptime in whole seconds, so a start
+// time computed from it would wobble by a second and look like a restart in
+// every interval. History compares uptimes instead, with a tolerance.
+//
+// A role that cannot be read is unknown, never primary. An unknown role only
+// matches an unknown role (see Identity.Mismatch). Its samples may come from a
+// secondary, so they are left out once the role can be read, rather than mixed
+// with those of a primary.
+func (a *Adapter) identity(ctx context.Context, v serverVersion, vars map[string]string) (engine.Identity, replication) {
+	repl := a.role(ctx, v)
+	id := engine.Identity{ID: vars["server_uuid"], Endpoint: a.endpoint, Role: repl.role}
+	repl.grouped = repl.groupChannel || vars["group_replication_group_name"] != ""
+	if repl.grouped && !repl.membersRead && repl.role != engine.RoleReplica {
+		id.Role = roleUnknown
+	}
+	return id, repl
+}
+
+// endpoint formats the address that is dialled. A Unix socket is its path.
+func endpoint(network, addr string) string {
+	if network == "unix" {
+		return addr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return net.JoinHostPort(strings.ToLower(strings.TrimSuffix(host, ".")), port)
+}
+
 // replication is what could be learnt about the server's part in replication.
 type replication struct {
 	role         string
 	statusRead   bool // the replication channels could be read
 	groupChannel bool // a group replication channel was among them
+	grouped      bool // the server is in a replication group
 	membersRead  bool // the group's member table could be read
 }
 
-// role reports whether the server is a primary or a replica.
+// role reports whether the server is a primary or a replica, or unknown when
+// neither the replication tables nor SHOW REPLICA STATUS can be read.
 //
 // A replication channel other than group replication's own makes a replica.
 // Group replication has its channels on the primary too, so a group member
@@ -168,6 +210,7 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 		})
 	}
 	if err != nil {
+		out.role = roleUnknown
 		return out
 	}
 	out.statusRead = true

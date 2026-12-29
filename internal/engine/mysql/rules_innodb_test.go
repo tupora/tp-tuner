@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +65,8 @@ func fixture(t *testing.T) rules.Input {
 	return rules.Input{
 		Version: "8.0.36",
 		Snapshot: engine.Snapshot{
-			Uptime: 72 * time.Hour,
+			CollectedAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC),
+			Uptime:      72 * time.Hour,
 			Metrics: map[string]float64{
 				"status.Innodb_buffer_pool_read_requests":  1_000_000,
 				"status.Innodb_buffer_pool_reads":          50_000,
@@ -285,7 +287,7 @@ func TestRedoLogRule(t *testing.T) {
 		{name: "never shrinks", knob: capacity, edit: settings(capacity, "8589934592")},
 		// The variable keeps its default when the legacy settings size the log.
 		{name: "never shrinks the capacity in use", knob: capacity,
-			edit: metrics(map[string]float64{"status.Innodb_redo_log_capacity_resized": 8 << 30})},
+			edit: settings("status.Innodb_redo_log_capacity_resized", "8589934592")},
 		{name: "close enough", knob: capacity, edit: settings(capacity, "1006632960")}, // 960 MB
 		{name: "young server", knob: capacity,
 			edit: func(in *rules.Input) { in.Snapshot.Uptime = 30 * time.Second }},
@@ -335,7 +337,7 @@ func TestRedoLogCheckpointAge(t *testing.T) {
 		{name: "against the capacity in use", knob: capacity, want: "1024", conf: recommend.ConfidenceMedium,
 			edit: func(in *rules.Input) {
 				age(70)(in)
-				setMetrics(in, map[string]float64{"status.Innodb_redo_log_capacity_resized": 512 * mib})
+				set(in, "status.Innodb_redo_log_capacity_resized", "536870912")
 			}},
 	})
 
@@ -389,5 +391,20 @@ func TestRulesApplyFrom80(t *testing.T) {
 	in.Version = "5.7.44"
 	if got := run(t, in); len(got) != 0 {
 		t.Fatalf("recommendations for 5.7: %+v", got)
+	}
+}
+
+// A size above the target is named in the note, as the guardrails may still
+// change the recommended one.
+func TestBufferPoolNoteNamesTheSizeAboveTarget(t *testing.T) {
+	in := fixture(t)
+	in.HostInfo.RAMBytes = 2560 * mib
+	set(&in, "innodb_buffer_pool_size", "3221225472")
+	set(&in, "innodb_buffer_pool_instances", "8")
+	set(&in, safety.MySQLInstancesSource, "COMMAND_LINE")
+	const want = "2048 MB is the smallest size the server keeps of at least half of RAM and 128 MB, above the 1664 MB target"
+	recs := bufferPoolSize(in)
+	if len(recs) != 1 || recs[0].Recommended != "2048" || !slices.Equal(recs[0].Notes, []string{want}) {
+		t.Errorf("recs = %+v", recs)
 	}
 }

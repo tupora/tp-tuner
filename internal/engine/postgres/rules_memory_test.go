@@ -175,6 +175,8 @@ func TestClampNeverReversesTheChange(t *testing.T) {
 		{name: "decrease clamped into an increase", current: 8, want: 4},
 		{name: "no change wanted, current out of bounds", current: 8, want: 8},
 		{name: "decrease clamped but still a decrease", current: 100, want: 4, recommended: "16"},
+		{name: "decrease to a target above the maximum", current: 512_000, want: 262_144, recommended: "262144"},
+		{name: "increase to a target below the minimum", current: 4, want: 8, recommended: "8"},
 	} {
 		var got string
 		for _, r := range build(in, proposal{knob: "shared_buffers", current: c.current, want: c.want}) {

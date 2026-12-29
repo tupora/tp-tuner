@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -53,6 +54,7 @@ func TestBufferPoolTinyHostIsNotSilent(t *testing.T) {
 func TestCurrentConfigPersistedPoolValues(t *testing.T) {
 	const name = "innodb_buffer_pool_instances"
 	q := server("8.0.36")
+	q.errs[poolPersistedSQL] = errors.New("command denied")
 	c, err := adapter(q).CurrentConfig(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +62,7 @@ func TestCurrentConfigPersistedPoolValues(t *testing.T) {
 	if got, ok := c.Settings[safety.MySQLPersistedRead]; ok {
 		t.Errorf("unreadable, yet read = %+v", got)
 	}
+	delete(q.errs, poolPersistedSQL)
 	q.results[poolPersistedSQL] = rows{{"name": name, "value": "4"}}
 	if c, err = adapter(q).CurrentConfig(context.Background()); err != nil {
 		t.Fatal(err)

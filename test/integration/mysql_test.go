@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,7 +21,9 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
+	"github.com/tupora/tp-tuner/internal/store"
 )
 
 var mysqlImages = []string{"mysql:8.0", "mysql:8.4"}
@@ -48,10 +51,6 @@ func testMySQLRecommend(t *testing.T, image string) {
 		`CREATE USER 'sysonly'@'%' IDENTIFIED BY '` + sysOnly + `'`,
 		`GRANT SELECT ON sys.* TO 'sysonly'@'%'`,
 	})
-
-	// The workload's SET SESSION must not silence the temporary table rule, so
-	// run late enough that it does not count as part of the startup.
-	waitUptimeAtLeast(ctx, t, server.root(ctx, t), 15)
 
 	target := server.loopbackTarget(ctx, t)
 	target.User, target.SSLMode = "tuner", "disable"
@@ -119,6 +118,105 @@ func testMySQLRecommend(t *testing.T, image string) {
 	// only on the host flags.
 	if !hasServerEvidence(t, report) {
 		t.Fatalf("no recommendation with server statistic evidence: %s", out)
+	}
+	// Only the global value counts: a SET SESSION leaves it at the default.
+	if _, ok := find(report, "tmp_table_size"); !ok {
+		t.Errorf("no tmp_table_size recommendation: %s", out)
+	}
+
+	t.Run("from snapshots", func(t *testing.T) {
+		target.User = "tuner"
+		testMySQLSnapshots(ctx, t, server, target, password)
+	})
+
+	// SET PERSIST back to the default, as applying a raise from 8 MB would, is
+	// a change, so it is not raised again at once.
+	t.Run("a persisted default is not raised again", func(t *testing.T) {
+		execAll(ctx, t, server.root(ctx, t), `SET PERSIST tmp_table_size = 16777216`)
+		target.User = "tuner"
+		out, err := runRecommend(ctx, t, target, password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := decodeReport(t, out)
+		t.Logf("warnings: %q", report.Warnings)
+		if r, ok := find(report, "tmp_table_size"); ok {
+			t.Errorf("raised again: %+v", r)
+		}
+		if !warned(report, "tmp_table_size: set ") || warned(report, "could not read") {
+			t.Errorf("warnings = %q", report.Warnings)
+		}
+	})
+}
+
+// testMySQLSnapshots collects before and after a second workload and checks
+// that the recommendations rest on what happened in between.
+func testMySQLSnapshots(ctx context.Context, t *testing.T, server mysqlServer, target config.Target, password string) {
+	dir := t.TempDir()
+	configPath, storePath := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "snapshots.db")
+	if err := config.Save(configPath, &config.Config{Targets: map[string]config.Target{"it": target}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvPath, configPath)
+	t.Setenv(store.EnvPath, storePath)
+	t.Setenv(passwordEnv, password)
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := runCLI(ctx, args)
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return out
+	}
+	// Each run takes a snapshot at its start and at its end.
+	collect := []string{"collect", "it", "--interval", "1s", "--duration", "1s"}
+	run(collect...)
+	mysqlSpill(ctx, t, server.root(ctx, t))
+	run(collect...)
+
+	report := decodeReport(t, run("recommend", "it", "--source", "snapshots",
+		"--ram", "8GB", "--cpus", "4", "--storage", "ssd", "--format", "json"))
+	t.Logf("warnings: %q", report.Warnings)
+	// "skipped" is how an interval taken for a restart is reported.
+	if warned(report, "skipped ") || warned(report, "unknown kind") {
+		t.Errorf("warnings = %q", report.Warnings)
+	}
+	kinds := engine.MetricKinds("mysql")
+	for _, r := range report.Recommendations {
+		for _, e := range r.Evidence {
+			if kinds[e.Metric] == engine.MetricCounter && !strings.HasPrefix(e.Window, "delta over ") {
+				t.Errorf("%s: %s has window %q", r.Knob, e.Metric, e.Window)
+			}
+		}
+	}
+
+	out, err := runRecommend(ctx, t, target, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const spilled = "status.Created_tmp_disk_tables"
+	delta, total := evidence(t, report, spilled), evidence(t, decodeReport(t, out), spilled)
+	t.Logf("%s: %v from snapshots, %v since server start", spilled, delta, total)
+	if delta <= 0 || delta >= total {
+		t.Errorf("%s: delta %v, live %v: want 0 < delta < live", spilled, delta, total)
+	}
+
+	s, err := store.Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	series, err := s.Source("it").Series(ctx, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(series.Samples) < 4 {
+		t.Fatalf("%d snapshots, want at least 4", len(series.Samples))
+	}
+	for _, sample := range series.Samples {
+		if sample.Server.ID == "" {
+			t.Errorf("snapshot of %s has no server ID", sample.At)
+		}
 	}
 }
 
@@ -247,12 +345,25 @@ func mysqlWorkload(ctx context.Context, t *testing.T, server mysqlServer, setup 
 	}
 	exec(`UPDATE items SET body = REVERSE(body) WHERE id % 2 = 0`)
 	exec(`DELETE FROM items WHERE id % 10 = 0`)
+	// A value set while starting up is not told apart from the start. The SET
+	// SESSION below must count as a later change, which the temporary table
+	// rule has to see past.
+	waitUptimeAtLeast(ctx, t, conn, 15)
+	mysqlSpill(ctx, t, conn)
+}
+
+// mysqlSpill makes conn's session write temporary tables to disk. It needs
+// the items table.
+func mysqlSpill(ctx context.Context, t *testing.T, conn *sql.Conn) {
+	t.Helper()
 	// The MEMORY engine spills at exactly the size limit, unlike TempTable.
-	exec(`SET SESSION internal_tmp_mem_storage_engine = MEMORY`)
-	exec(`SET SESSION tmp_table_size = 1024`)
-	exec(`SET SESSION max_heap_table_size = 16384`)
+	execAll(ctx, t, conn,
+		`SET SESSION internal_tmp_mem_storage_engine = MEMORY`,
+		`SET SESSION tmp_table_size = 1024`,
+		`SET SESSION max_heap_table_size = 16384`)
 	for range 120 {
-		exec(`SELECT grp, body, COUNT(*) FROM items WHERE id < 3000 GROUP BY grp, body ORDER BY COUNT(*), body`)
+		execAll(ctx, t, conn,
+			`SELECT grp, body, COUNT(*) FROM app.items WHERE id < 3000 GROUP BY grp, body ORDER BY COUNT(*), body`)
 	}
 	// Prove that the queries did spill.
 	var name string

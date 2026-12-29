@@ -41,6 +41,8 @@ func (c *canned) Query(_ context.Context, sql string, _ ...any) ([]map[string]an
 	return r, nil
 }
 
+const serverUUID = "3e11fa47-71ca-11e1-9e33-c80aa9429562"
+
 func variable(name, value string) map[string]any {
 	return map[string]any{"Variable_name": name, "Value": value}
 }
@@ -55,6 +57,7 @@ func server(version string) *canned {
 			variable("innodb_buffer_pool_size", "134217728"),
 			variable("max_connections", "151"),
 			variable("performance_schema", "ON"),
+			variable("server_uuid", serverUUID),
 			variable("temptable_max_ram", "1073741824"),
 			variable("tmp_table_size", "16777216"),
 			variable("max_heap_table_size", "16777216"),
@@ -76,8 +79,14 @@ func server(version string) *canned {
 		poolSourcesSQL: {
 			{"name": "innodb_buffer_pool_chunk_size", "source": "COMPILED"},
 			{"name": "innodb_buffer_pool_instances", "source": "COMPILED"},
+			{"name": "innodb_buffer_pool_size", "source": "COMPILED"},
+			{"name": "innodb_read_io_threads", "source": "COMPILED"},
+			{"name": "innodb_parallel_read_threads", "source": "COMPILED"},
 		},
+		poolPersistedSQL: {},
 		variableAgesSQL:  {},
+		persistedSQL:     {},
+		redoCapacitySQL:  {},
 		sysGrantProbeSQL: one,
 		processProbeSQL:  one,
 		digestsProbeSQL:  one,
@@ -241,22 +250,6 @@ func TestCollectFlushStatusWindow(t *testing.T) {
 	}
 }
 
-func TestCollectOpenFilesWarning(t *testing.T) {
-	for files, warns := range map[string]bool{"961": true, "5000": false} {
-		q := server("8.4.3")
-		q.results[statusSQL] = append(q.results[statusSQL], variable("Max_used_connections", "150"))
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("open_files_limit", files))
-		snap, err := adapter(q).Collect(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := strings.Contains(strings.Join(snap.Warnings, "\n"), "max_connections: no raise, open_files_limit")
-		if got != warns {
-			t.Errorf("open_files_limit %s: warnings = %v", files, snap.Warnings)
-		}
-	}
-}
-
 func TestInspectReplicaCountUnknown(t *testing.T) {
 	detail := func(edit func(*canned)) (string, []string) {
 		q := server("8.4.3")
@@ -369,7 +362,7 @@ func TestInspectRole(t *testing.T) {
 				q.errs[replicationSQL] = denied
 				q.results[replicaStatusSQL] = rows{}
 			}},
-		{name: "unreadable", version: "8.4.3", want: "primary", missing: true,
+		{name: "unreadable", version: "8.4.3", want: "unknown", missing: true,
 			edit: func(q *canned) {
 				q.errs[replicationSQL] = denied
 				q.errs[replicaStatusSQL] = denied
@@ -383,7 +376,7 @@ func TestInspectRole(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Topology.Role != c.want || (len(got.MissingPrivileges) == 1) != c.missing {
+			if got.Topology.Role != c.want || got.Server.Role != c.want || (len(got.MissingPrivileges) == 1) != c.missing {
 				t.Fatalf("Inspect = %+v", got)
 			}
 			if c.missing && got.MissingPrivileges[0].Name != "REPLICATION CLIENT" {
@@ -759,88 +752,6 @@ func TestRecommendApplyStops(t *testing.T) {
 	}
 }
 
-func TestCollectRecentChanges(t *testing.T) {
-	collect := func(edit func(*canned)) (string, engine.Snapshot) {
-		q := server("8.4.3")
-		// Later rows win: a global value that is not the default.
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "33554432"))
-		// Half of the temporary tables since server start went to disk.
-		q.results[statusSQL] = append(q.results[statusSQL],
-			variable("Created_tmp_tables", "1000"), variable("Created_tmp_disk_tables", "500"))
-		edit(q)
-		snap, err := adapter(q).Collect(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.Join(snap.Warnings, "\n"), snap
-	}
-	aged := func(age int64) func(*canned) {
-		return func(q *canned) { q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": age}} }
-	}
-	if got, _ := collect(aged(7200)); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 2h0m0s ago, after the statistics began") {
-		t.Errorf("warnings = %q", got)
-	}
-	// Long enough ago for the ratio to stand on its own.
-	if got, snap := collect(aged(200000)); got != "" || snap.Metrics[changedMetric+"tmp_table_size"] != 200000 {
-		t.Errorf("old change: warnings = %q, metrics = %v", got, snap.Metrics)
-	}
-	// The measured ratio calls for nothing, so there is nothing to hold back.
-	healthy := func(q *canned) {
-		aged(1)(q)
-		q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "50"))
-	}
-	if got, _ := collect(healthy); got != "" {
-		t.Errorf("healthy ratio: warnings = %q", got)
-	}
-	// Everything spilled, but an immediate second run has seen nothing yet.
-	allBad := func(q *canned) {
-		aged(1)(q)
-		q.results[statusSQL] = append(q.results[statusSQL], variable("Created_tmp_disk_tables", "1000"))
-	}
-	if got, _ := collect(allBad); !strings.Contains(got, "tmp_table_size: set (GLOBAL or SESSION) 1s ago") {
-		t.Errorf("all bad: warnings = %q", got)
-	}
-	caches := func(q *canned) {
-		q.results[variableAgesSQL] = rows{{"name": "thread_cache_size", "age": int64(60)},
-			{"name": "table_open_cache", "age": int64(60)}}
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("table_open_cache", "100"))
-		for name, v := range map[string]string{"Connections": "1000", "Threads_created": "900",
-			"Max_used_connections": "10", "Table_open_cache_overflows": "5", "Table_open_cache_misses": "500",
-			"Table_open_cache_hits": "500", "Open_tables": "100"} {
-			q.results[statusSQL] = append(q.results[statusSQL], variable(name, v))
-		}
-	}
-	got, _ := collect(caches)
-	for _, want := range []string{"thread_cache_size: set 1m0s ago", "table_open_cache: set 1m0s ago"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("warnings = %q, want %q", got, want)
-		}
-	}
-	// Loaded at startup from mysqld-auto.cnf, so set before the server started.
-	for _, age := range []int64{259300, 259199} {
-		if got, _ := collect(aged(age)); got != "" {
-			t.Errorf("age %d: warnings = %q", age, got)
-		}
-	}
-	if got, _ := collect(func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") }); got != "" {
-		t.Errorf("unreadable: warnings = %q", got)
-	}
-}
-
-// SET SESSION from any connection moves SET_TIME, which must not silence the
-// rule while the global value is still the default.
-func TestCollectSessionSetIsNotAChange(t *testing.T) {
-	q := server("8.4.3")
-	q.results[variableAgesSQL] = rows{{"name": "tmp_table_size", "age": int64(1)}}
-	snap, err := adapter(q).Collect(context.Background())
-	if err != nil || len(snap.Warnings) != 0 {
-		t.Fatalf("warnings = %v, %v", snap.Warnings, err)
-	}
-	if _, ok := snap.Metrics[changedMetric+"tmp_table_size"]; ok {
-		t.Error("marked as changed")
-	}
-}
-
 // S8: after Inspect has named a grant, Collect does not report each source it
 // covers.
 func TestMissingGrantsReportedOnce(t *testing.T) {
@@ -869,6 +780,17 @@ func TestMissingGrantsReportedOnce(t *testing.T) {
 	// Collect alone still warns about each source.
 	if snap, err := failing(none).Collect(ctx); err != nil || len(snap.Warnings) != 5 {
 		t.Errorf("alone: %v, %v", snap.Warnings, err)
+	}
+	// One missing grant does not silence a source it does not cover.
+	a = failing(map[string]error{
+		processProbeSQL: denied(1227), innodbMetricsSQL: denied(1227), redoLogFilesSQL: denied(1142),
+	})
+	if _, err := a.Inspect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := a.Collect(ctx); err != nil || len(snap.Warnings) != 1 ||
+		!strings.HasPrefix(snap.Warnings[0], "could not read redo_log_files:") {
+		t.Errorf("only PROCESS missing: %v, %v", snap.Warnings, err)
 	}
 	// Any other failure still warns.
 	other := maps.Clone(none)
@@ -909,4 +831,137 @@ func TestConnectErrorHintsOnlyForTLSRefusal(t *testing.T) {
 	if err := connectError(mysqldriver.ErrNoTLS); !strings.Contains(err.Error(), "does not offer TLS") {
 		t.Errorf("no TLS: %v", err)
 	}
+}
+
+func TestEndpoint(t *testing.T) {
+	for _, c := range []struct {
+		host string
+		port int
+		want string
+	}{
+		{want: "127.0.0.1:3306"},
+		{host: "DB.Example.com.", port: 3307, want: "db.example.com:3307"},
+		{host: "[FE80::1]", want: "[fe80::1]:3306"},
+		{host: "/tmp/MySQL.sock", want: "/tmp/MySQL.sock"},
+	} {
+		cfg, err := connConfig(engine.Params{Host: c.host, Port: c.port, User: "u", Password: "hunter2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := endpoint(cfg.Net, cfg.Addr); got != c.want {
+			t.Errorf("endpoint of %q = %q, want %q", c.host, got, c.want)
+		}
+	}
+}
+
+// Inspect and Collect must name the server alike, or every snapshot would be
+// left out as another server's.
+func TestIdentity(t *testing.T) {
+	denied := errors.New("command denied")
+	for name, c := range map[string]struct {
+		edit func(*canned)
+		role string
+	}{
+		"primary": {func(*canned) {}, engine.RolePrimary},
+		"replica": {func(q *canned) { q.results[replicationSQL] = rows{{"ok": int64(1)}} }, engine.RoleReplica},
+		"unreadable replication": {func(q *canned) {
+			q.errs[replicationSQL] = denied
+			q.errs[replicaStatusSQL] = denied
+		}, roleUnknown},
+		"group member with an unreadable role": {func(q *canned) {
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", "g"))
+			q.errs[memberRoleSQL] = denied
+		}, roleUnknown},
+	} {
+		q := server("8.4.3")
+		c.edit(q)
+		a := adapter(q)
+		a.endpoint = "db.internal:3306"
+		want := engine.Identity{ID: serverUUID, Endpoint: "db.internal:3306", Role: c.role}
+		res, err := a.Inspect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := a.Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Server != want || snap.Server != want || res.Topology.Role != c.role {
+			t.Errorf("%s: Inspect = %+v, Collect = %+v, want %+v", name, res.Server, snap.Server, want)
+		}
+	}
+}
+
+// Without the variables a snapshot could not say which server it is from.
+func TestCollectRequiresVariables(t *testing.T) {
+	q := server("8.4.3")
+	q.errs[variablesSQL] = errors.New("boom")
+	if _, err := adapter(q).Collect(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+// A server that stopped reading must not keep Close, and so collect, waiting.
+func TestCloseIsBounded(t *testing.T) {
+	defer func(d time.Duration) { closeTimeout = d }(closeTimeout)
+	closeTimeout = 50 * time.Millisecond
+	// Nothing reads the other end, so the write blocks.
+	conn, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	a := &Adapter{
+		close: func() error {
+			_, err := conn.Write([]byte("quit"))
+			return err
+		},
+		abort: conn.Close,
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = a.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close still blocks")
+	}
+}
+
+// acceptSession speaks enough of the protocol for Open to succeed.
+func acceptSession(conn net.Conn) {
+	greetWithoutTLS(conn)
+	buf := make([]byte, 4096)
+	// The login, the ping and the read-only statement.
+	for _, seq := range []byte{2, 1, 1} {
+		if _, err := conn.Read(buf); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{7, 0, 0, seq, 0, 0, 0, 2, 0, 0, 0})
+	}
+	_, _ = conn.Read(buf)
+}
+
+func TestOpenKeepsTheAddressAndTheConnection(t *testing.T) {
+	port := listen(t, acceptSession)
+	opened, err := Open(context.Background(), engine.Params{
+		Host: "127.0.0.1", Port: port, User: "u", SSLMode: "disable", Password: "hunter2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := opened.(*Adapter)
+	if want := net.JoinHostPort("127.0.0.1", strconv.Itoa(port)); a.endpoint != want {
+		t.Errorf("endpoint = %q, want %q", a.endpoint, want)
+	}
+	// abort must be the connection the driver uses.
+	if a.abort == nil {
+		t.Fatal("no abort")
+	}
+	if err := a.abort(); err != nil {
+		t.Errorf("abort: %v", err)
+	}
+	if _, err := a.q.Query(context.Background(), versionSQL); err == nil {
+		t.Error("the connection still works after abort")
+	}
+	_ = a.Close()
 }

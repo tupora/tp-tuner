@@ -57,7 +57,8 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	free, okFree := metric(in, "status.Innodb_buffer_pool_pages_free")
 	total, _ := metric(in, "status.Innodb_buffer_pool_pages_total")
 	waitFree, _ := metric(in, "status.Innodb_buffer_pool_wait_free")
-	// Free pages and no waits mean the data already fits.
+	// Free pages and no waits mean the data already fits. Waits that history
+	// left out are unknown; keeping the current size is then the safe choice.
 	if tooSmall && okFree && total > 0 && free/total > 0.2 && waitFree == 0 {
 		return nil
 	}
@@ -69,7 +70,9 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		evidence:   []recommend.Evidence{ramFact(in)},
 	}
 	if want > target {
-		p.notes = []string{fmt.Sprintf("this is the smallest size the server keeps of at least half of RAM and 128 MB, above the %.0f MB target", target)}
+		p.notes = []string{fmt.Sprintf(
+			"%.0f MB is the smallest size the server keeps of at least half of RAM and 128 MB, above the %.0f MB target",
+			want, target)}
 	}
 	if want < target {
 		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+
@@ -109,11 +112,12 @@ func redoLogCapacity(in rules.Input) []recommend.Recommendation {
 		return nil
 	}
 	written, ok := metric(in, "status.Innodb_os_log_written")
-	uptime := in.Snapshot.Uptime.Seconds()
-	if !ok || uptime < 60 {
+	// The time the bytes were written in, which in a history is not the uptime.
+	span := in.Snapshot.CounterSpan().Seconds()
+	if !ok || span < 60 {
 		return nil
 	}
-	perHour := written / uptime * 3600
+	perHour := written / span * 3600
 	want := math.Ceil(perHour/mib/64) * 64
 
 	p := proposal{
@@ -139,9 +143,11 @@ func redoLogCapacity(in rules.Input) []recommend.Recommendation {
 		current, ok := settingIn(in, "innodb_redo_log_capacity", "MB")
 		// A server sized with the older innodb_log_file_size settings keeps the
 		// default in the variable, so prefer the capacity actually in use.
-		if used, found := metric(in, "status.Innodb_redo_log_capacity_resized"); found && used > 0 {
+		// It describes the configuration, so it is read with the settings:
+		// an old sample would not show a change made since.
+		if used, found := setting(in, "status.Innodb_redo_log_capacity_resized"); found && used > 0 {
 			current, ok = used/mib, true
-			p.evidence = append(p.evidence, counter(in, "status.Innodb_redo_log_capacity_resized", used))
+			p.evidence = append(p.evidence, fact("status.Innodb_redo_log_capacity_resized", recommend.FormatNumber(used)))
 		}
 		if !ok || want <= current || !differs(current, want) {
 			return nil
@@ -151,7 +157,7 @@ func redoLogCapacity(in rules.Input) []recommend.Recommendation {
 		head, okHead := metric(in, "status.Innodb_redo_log_current_lsn")
 		tail, okTail := metric(in, "status.Innodb_redo_log_checkpoint_lsn")
 		if age := head - tail; okHead && okTail && age >= 0 {
-			p.evidence = append(p.evidence, counter(in, "redo_checkpoint_age", age))
+			p.evidence = append(p.evidence, fact("redo_checkpoint_age", recommend.FormatNumber(age)))
 			if p.confidence != recommend.ConfidenceHigh && age > 0.6*current*mib {
 				p.confidence = recommend.ConfidenceHigh
 				p.reason += "; the checkpoint age is above 60% of the redo log capacity"
@@ -186,7 +192,7 @@ func ioProposal(in rules.Input, knob string, current, want float64) proposal {
 		knob: knob, current: current, want: want,
 		reason:     knob + " should match what the storage can do",
 		confidence: recommend.ConfidenceLow,
-		evidence:   []recommend.Evidence{hostFact("host.storage", in.HostInfo.Storage)},
+		evidence:   []recommend.Evidence{fact("host.storage", in.HostInfo.Storage)},
 	}
 	stats := counters(in, "status.Innodb_buffer_pool_pages_dirty",
 		"status.Innodb_buffer_pool_pages_total", "status.Innodb_buffer_pool_wait_free")

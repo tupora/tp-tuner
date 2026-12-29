@@ -23,15 +23,19 @@ var autovacuumRules = []rule{
 
 // churn reports the update and delete evidence of a write-heavy server.
 func churn(in rules.Input) ([]recommend.Evidence, bool) {
-	updated, _ := metric(in, "pg_stat_database.tup_updated")
-	deleted, _ := metric(in, "pg_stat_database.tup_deleted")
-	if updated+deleted < writeHeavy {
+	// An unknown count can only lower the sum, and is not shown as a zero.
+	var sum float64
+	var evidence []recommend.Evidence
+	for _, name := range []string{"pg_stat_database.tup_updated", "pg_stat_database.tup_deleted"} {
+		if rows, ok := metric(in, name); ok {
+			sum += rows
+			evidence = append(evidence, counter(in, name, rows))
+		}
+	}
+	if sum < writeHeavy {
 		return nil, false
 	}
-	return []recommend.Evidence{
-		counter(in, "pg_stat_database.tup_updated", updated),
-		counter(in, "pg_stat_database.tup_deleted", deleted),
-	}, true
+	return evidence, true
 }
 
 func scaleFactor(knob, verb string) func(rules.Input) []recommend.Recommendation {

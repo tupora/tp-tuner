@@ -29,6 +29,8 @@ const roleUnknown = "unknown"
 const (
 	uptimeSQL = `SHOW GLOBAL STATUS LIKE 'Uptime'`
 
+	gtidSQL = `SELECT @@GLOBAL.gtid_executed AS executed`
+
 	replicationSQL = `SELECT 1 AS ok FROM performance_schema.replication_connection_configuration
 WHERE CHANNEL_NAME NOT IN ('group_replication_applier', 'group_replication_recovery') LIMIT 1`
 	memberRoleSQL = `SELECT MEMBER_ROLE AS role FROM performance_schema.replication_group_members
@@ -88,6 +90,11 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	var repl replication
 	res.Server, repl = a.identity(ctx, v, vars)
 	res.Topology.Role = res.Server.Role
+	// SHOW GLOBAL VARIABLES cuts the value at 1024 characters. Without it the
+	// history of an earlier primary is left out, which is reported there.
+	if row, err := a.one(ctx, gtidSQL); err == nil {
+		res.Predecessors = predecessors(text(row["executed"]), res.Server.ID)
+	}
 	if !repl.statusRead {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
@@ -119,7 +126,8 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		a.performanceSchemaReported = true
 	} else {
 		if !probe(digestsProbeSQL, waitsProbeSQL) {
-			detail := "statement digests, wait summaries, redo log files and sys views are not read without it"
+			detail := "statement digests, wait summaries, redo log files and sys views are not read without it, " +
+				"so a temporary table limit at its default counts as changed even after only a SET SESSION"
 			if len(unknown) > 0 {
 				detail += ", and these are unknown: " + strings.Join(unknown, "; ")
 				unknown = nil
@@ -145,7 +153,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 //
 // The ID is @@server_uuid, which SHOW GLOBAL VARIABLES lists. It belongs to one
 // server, so after an asynchronous replication failover the new primary has
-// another ID and its history starts afresh.
+// another ID; predecessors ties the two together.
 //
 // Instance stays empty: MySQL reports its uptime in whole seconds, so a start
 // time computed from it would wobble by a second and look like a restart in
@@ -163,6 +171,21 @@ func (a *Adapter) identity(ctx context.Context, v serverVersion, vars map[string
 		id.Role = roleUnknown
 	}
 	return id, repl
+}
+
+// predecessors lists the servers whose transactions the set of executed GTIDs
+// holds, other than the server itself: a new primary has those of the one it
+// took over from. Without GTIDs there is none. Group replication writes under
+// the ID of the group, so there the set does not name the members.
+func predecessors(executed, self string) []string {
+	var out []string
+	for _, set := range strings.Split(executed, ",") {
+		id, _, ok := strings.Cut(strings.TrimSpace(set), ":")
+		if ok && !strings.EqualFold(id, self) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // endpoint formats the address that is dialled. A Unix socket is its path.

@@ -28,6 +28,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/recommend"
+	"github.com/tupora/tp-tuner/internal/store"
 )
 
 // The tests in this file run in parallel, so they cannot use t.Setenv. They
@@ -37,13 +38,19 @@ var cliEnv sync.Mutex
 // runOn runs a tp-tuner command against target, named "it".
 func runOn(ctx context.Context, t *testing.T, target config.Target, password string, args ...string) (string, error) {
 	t.Helper()
+	return runWithStore(ctx, t, target, password, filepath.Join(t.TempDir(), "snapshots.db"), args...)
+}
+
+// runWithStore is runOn with the given snapshot store.
+func runWithStore(ctx context.Context, t *testing.T, target config.Target, password, storePath string, args ...string) (string, error) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := config.Save(path, &config.Config{Targets: map[string]config.Target{"it": target}}); err != nil {
 		t.Fatal(err)
 	}
 	cliEnv.Lock()
 	defer cliEnv.Unlock()
-	for name, value := range map[string]string{config.EnvPath: path, passwordEnv: password} {
+	for name, value := range map[string]string{config.EnvPath: path, store.EnvPath: storePath, passwordEnv: password} {
 		if err := os.Setenv(name, value); err != nil {
 			t.Fatal(err)
 		}
@@ -316,7 +323,7 @@ func TestMySQLTmpTables(t *testing.T) {
 			// Equal limits: a rule blind to the engine would raise both.
 			{"TempTable", "1048576", "1048576", "tmp_table_size", "max_heap_table_size"},
 			// The smaller limit governs.
-			{"MEMORY", "8388608", "1048576", "max_heap_table_size", "tmp_table_size"},
+			{"MEMORY", "33554432", "1048576", "max_heap_table_size", "tmp_table_size"},
 		} {
 			t.Run(image+"/"+c.engine, func(t *testing.T) {
 				t.Parallel()
@@ -355,6 +362,14 @@ func TestMySQLTmpTables(t *testing.T) {
 				}
 				if !warned(report, c.knob+": set (GLOBAL or SESSION)") {
 					t.Errorf("no warning about the change: %q", report.Warnings)
+				}
+
+				// So does the default, which only the statement's digest gives
+				// away.
+				execAll(ctx, t, conn, "SET GLOBAL "+c.knob+" = 16777216")
+				report = recommendFor(ctx, t, target, server.password, "8GB", 4)
+				if r, got := find(report, c.knob); got || !warned(report, c.knob+": set (GLOBAL or SESSION)") {
+					t.Errorf("default set globally: %+v, warnings %q", r, report.Warnings)
 				}
 			})
 		}
@@ -1009,28 +1024,12 @@ func TestMySQLReplica(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 			defer cancel()
-			nw := newNetwork(ctx, t)
-			node := func(name, id string) mysqlServer {
-				return startMySQLWith(ctx, t, image, onNetwork(nw, name), testcontainers.WithCmdArgs(
-					"--server-id="+id, "--gtid-mode=ON", "--enforce-gtid-consistency=ON"))
-			}
-			primary, replica := node("primary", "1"), node("replica", "2")
+			primary, replica := replicatedPair(ctx, t, image)
 			source, target := primary.root(ctx, t), replica.root(ctx, t)
-
-			replPassword, limited := rand.Text(), rand.Text()
-			execAll(ctx, t, source,
-				`CREATE USER 'repl'@'%' IDENTIFIED BY '`+replPassword+`'`,
-				`GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%'`)
-			// What the primary did so far, the replica's own setup did too.
-			executed := queryString(ctx, t, source, `SELECT @@global.gtid_executed`)
+			limited := rand.Text()
 			execAll(ctx, t, target,
-				`SET @@global.gtid_purged = '+`+executed+`'`,
-				`CHANGE REPLICATION SOURCE TO SOURCE_HOST='primary', SOURCE_USER='repl', SOURCE_PASSWORD='`+
-					replPassword+`', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1`,
-				`START REPLICA`,
 				`CREATE USER 'limited'@'%' IDENTIFIED BY '`+limited+`'`,
 				`GRANT REPLICATION CLIENT ON *.* TO 'limited'@'%'`)
-			eventually(ctx, t, target, `SELECT SERVICE_STATE FROM performance_schema.replication_connection_status`, "ON")
 			eventually(ctx, t, source, `SELECT COUNT(*) FROM performance_schema.threads
 WHERE PROCESSLIST_COMMAND = 'Binlog Dump GTID'`, "1")
 

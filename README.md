@@ -105,15 +105,15 @@ Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/
 
 #### Which snapshots are used
 
-`recommend --source snapshots` uses only the snapshots of the server it is connected to, and warns about those it leaves out. PostgreSQL gives the server identifier through `pg_control_system()`, which any role may run unless that right was revoked. Physical replicas, and clones restored from a physical backup, share the identifier, so it is not enough on its own:
+`recommend --source snapshots` uses only the snapshots of the server it is connected to and, after a MySQL failover, of the earlier primary as described below, and warns about those it leaves out. PostgreSQL gives the server identifier through `pg_control_system()`, which any role may run unless that right was revoked. Physical replicas, and clones restored from a physical backup, share the identifier, so it is not enough on its own:
 
 - With an identifier on both sides, the identifier and the role (primary or replica) must be equal, and either the host and port or the server process.
 - Without an identifier on both sides, the host and port and the role must be equal.
 - An identifier on one side only never matches.
 
-MySQL uses `server_uuid` as the identifier. It records no process start, so the identifier, the role and the host and port must all be equal. A role that cannot be read is unknown, and matches only unknown.
+MySQL uses `server_uuid` as the identifier. It records no process start, so the identifier, the role and the host and port must all be equal, except after a failover as described below. A role that cannot be read is unknown, and matches only unknown.
 
-A PostgreSQL failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. A MySQL failover to another server changes `server_uuid`, even behind the same address, so the history starts afresh. A target that now points at a replica, a clone or another server uses none of the old history. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
+A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. MySQL servers never share an identifier. There, the history of an earlier primary at the same address is kept when the connected primary holds its transactions (GTIDs) and the snapshots show one handover: an unbroken run of the earlier server's, followed by the first of the connected one's. The interval across the change is skipped here too. Without GTIDs, and in group replication, the history starts afresh. A target that now points at a replica, a clone or another server uses none of the old history, except that a writable MySQL copy with the GTIDs of its origin cannot be told from a failover once it has snapshots of its own. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
 
 ### Prometheus
 
@@ -162,7 +162,7 @@ In a live read, each PostgreSQL statistics view also has its own age: a recommen
 
 ### Restarts and resets
 
-An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. PostgreSQL snapshots record when the server process started, so any change of it is a restart. MySQL snapshots and other sources compare the start time implied by the uptime.
+An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. PostgreSQL snapshots record when the server process started, so any change of it is a restart. MySQL snapshots and other sources compare the start time implied by the uptime, and for MySQL snapshots a change of the identifier counts as a restart too.
 
 ## License
 

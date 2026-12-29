@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -51,6 +52,9 @@ func testMySQLRecommend(t *testing.T, image string) {
 		`CREATE USER 'sysonly'@'%' IDENTIFIED BY '` + sysOnly + `'`,
 		`GRANT SELECT ON sys.* TO 'sysonly'@'%'`,
 	})
+
+	// A refused SET GLOBAL changes nothing, so it must not hold advice back.
+	refused(ctx, t, server, "nobody", unprivileged, `SET GLOBAL tmp_table_size = 16777216`)
 
 	target := server.loopbackTarget(ctx, t)
 	target.User, target.SSLMode = "tuner", "disable"
@@ -129,24 +133,70 @@ func testMySQLRecommend(t *testing.T, image string) {
 		testMySQLSnapshots(ctx, t, server, target, password)
 	})
 
+	// SET GLOBAL to the default leaves the server's records of the value as a
+	// SET SESSION does, but for the digest of the statement.
+	t.Run("a default set globally is not raised again", func(t *testing.T) {
+		execAll(ctx, t, server.root(ctx, t),
+			`SET GLOBAL tmp_table_size = 8388608`, `SET GLOBAL tmp_table_size = 16777216`)
+		target.User = "tuner"
+		assertHeldBack(ctx, t, target, password)
+		// The last of several equal statements counts, not the first.
+		time.Sleep(6 * time.Second)
+		execAll(ctx, t, server.root(ctx, t), `SET GLOBAL tmp_table_size = 16777216`)
+		if report := assertHeldBack(ctx, t, target, password); warned(report, "SESSION) 6s ago") ||
+			warned(report, "SESSION) 7s ago") {
+			t.Error("dated by the first statement")
+		}
+	})
+
 	// SET PERSIST back to the default, as applying a raise from 8 MB would, is
 	// a change, so it is not raised again at once.
 	t.Run("a persisted default is not raised again", func(t *testing.T) {
-		execAll(ctx, t, server.root(ctx, t), `SET PERSIST tmp_table_size = 16777216`)
+		// Without the digests, only the persisted settings can tell.
+		execAll(ctx, t, server.root(ctx, t), `SET PERSIST tmp_table_size = 16777216`,
+			`TRUNCATE TABLE performance_schema.events_statements_summary_by_digest`)
 		target.User = "tuner"
-		out, err := runRecommend(ctx, t, target, password)
-		if err != nil {
-			t.Fatal(err)
-		}
-		report := decodeReport(t, out)
-		t.Logf("warnings: %q", report.Warnings)
-		if r, ok := find(report, "tmp_table_size"); ok {
-			t.Errorf("raised again: %+v", r)
-		}
-		if !warned(report, "tmp_table_size: set ") || warned(report, "could not read") {
-			t.Errorf("warnings = %q", report.Warnings)
-		}
+		assertHeldBack(ctx, t, target, password)
 	})
+}
+
+// assertHeldBack checks that a live read does not raise tmp_table_size and says
+// that it was just set.
+func assertHeldBack(ctx context.Context, t *testing.T, target config.Target, password string) recommend.Report {
+	t.Helper()
+	out, err := runRecommend(ctx, t, target, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := decodeReport(t, out)
+	t.Logf("warnings: %q", report.Warnings)
+	if r, ok := find(report, "tmp_table_size"); ok {
+		t.Errorf("raised again: %+v", r)
+	}
+	if !warned(report, "tmp_table_size: set ") || warned(report, "could not read") {
+		t.Errorf("warnings = %q", report.Warnings)
+	}
+	return report
+}
+
+// refused runs a statement that the server must turn down for lack of a
+// privilege.
+func refused(ctx context.Context, t *testing.T, server mysqlServer, user, password, statement string) {
+	t.Helper()
+	target := server.loopbackTarget(ctx, t)
+	cfg := mysqldriver.NewConfig()
+	cfg.User, cfg.Passwd, cfg.TLSConfig = user, password, "preferred"
+	cfg.Net, cfg.Addr = "tcp", net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	connector, err := mysqldriver.NewConnector(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+	var denied *mysqldriver.MySQLError
+	if _, err := db.ExecContext(ctx, statement); !errors.As(err, &denied) || denied.Number != 1227 {
+		t.Fatalf("%s: %v, want it refused", statement, err)
+	}
 }
 
 // testMySQLSnapshots collects before and after a second workload and checks

@@ -358,6 +358,46 @@ func TestRecommendSourceErrors(t *testing.T) {
 	}
 }
 
+// After a failover the snapshots of the earlier primary count, and the report
+// says how many there are.
+func TestRecommendSnapshotsOfAnEarlierPrimary(t *testing.T) {
+	a := fake.New()
+	a.Info.Server = engine.Identity{ID: "7", Endpoint: "db:3306", Role: engine.RolePrimary}
+	a.Info.Predecessors = []string{"6"}
+	useFake(t, a)
+	path := filepath.Join(t.TempDir(), "snapshots.db")
+	t.Setenv(store.EnvPath, path)
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for age, id := range map[int]string{5: "6", 4: "6", 3: "6", 2: "7", 1: "7"} {
+		metrics := map[string]float64{}
+		for name, delta := range fake.New().Snapshot.Metrics {
+			metrics[name] = delta * float64(100-age)
+		}
+		server := a.Info.Server
+		server.ID = id
+		snap := engine.Snapshot{Metrics: metrics, Server: server, CollectedAt: now().Add(-time.Duration(age) * time.Hour)}
+		if err := s.Save(context.Background(), "prod", "postgres", snap, engine.MetricKinds("postgres")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(recommendJSON(t, "--source", "snapshots").Warnings, "\n")
+	// Two hours of the one, one of the other, and not the hour between them.
+	for _, want := range []string{"3 of 5 snapshot(s) are of an earlier primary at this address", "data covers 3h0m0s"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("warnings miss %q: %s", want, got)
+		}
+	}
+	if strings.Contains(got, "left out") {
+		t.Errorf("warnings = %s", got)
+	}
+}
+
 // TestRulesDoNotKnowTheSource keeps history handling out of the rules.
 func TestRulesDoNotKnowTheSource(t *testing.T) {
 	var files []string

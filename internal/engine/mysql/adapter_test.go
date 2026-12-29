@@ -61,6 +61,8 @@ func server(version string) *canned {
 			variable("temptable_max_ram", "1073741824"),
 			variable("tmp_table_size", "16777216"),
 			variable("max_heap_table_size", "16777216"),
+			variable("table_open_cache", "4000"),
+			variable("thread_cache_size", "9"),
 		},
 		statusSQL: {
 			variable("Uptime", "259200"),
@@ -68,6 +70,7 @@ func server(version string) *canned {
 			variable("Innodb_buffer_pool_load_status", "completed"),
 		},
 		uptimeSQL:            {variable("Uptime", "259200")},
+		gtidSQL:              {{"executed": ""}},
 		performanceSchemaSQL: {variable("performance_schema", "ON")},
 		innodbMetricsSQL:     {{"name": "log_lsn_checkpoint_age", "count": int64(42)}},
 		digestsSQL:           {{"digests": int64(3), "count_star": "50", "sum_created_tmp_disk_tables": "7"}},
@@ -86,6 +89,7 @@ func server(version string) *canned {
 		poolPersistedSQL: {},
 		variableAgesSQL:  {},
 		persistedSQL:     {},
+		setStatementsSQL: {},
 		redoCapacitySQL:  {},
 		sysGrantProbeSQL: one,
 		processProbeSQL:  one,
@@ -474,8 +478,10 @@ func TestInspectMissingPrivileges(t *testing.T) {
 	}
 
 	// variables_info and persisted_variables need no grant, so the times
-	// settings were changed are not among what is lost.
-	const unread = "statement digests, wait summaries, redo log files and sys views are not read without it, "
+	// settings were changed are still read. Only the statement digests, which
+	// tell a SET GLOBAL to the default from a SET SESSION, need it.
+	const unread = "statement digests, wait summaries, redo log files and sys views are not read without it, " +
+		"so a temporary table limit at its default counts as changed even after only a SET SESSION, "
 	if detail := got.MissingPrivileges[1].Detail; !strings.HasPrefix(detail, unread) {
 		t.Errorf("performance_schema detail = %q, want the prefix %q", detail, unread)
 	}

@@ -112,7 +112,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		missing(grantProcess, "InnoDB metrics are not read without it; GRANT PROCESS ON *.* TO the tuning user")
 	}
 	if !perfSchema {
-		missing("performance_schema", "is OFF; set performance_schema=ON in my.cnf and restart "+
+		missing("performance_schema", "is OFF; "+enablePerfSchema(detectManaged(vars, a.host))+" "+
 			"to read statement and wait statistics; until then the replica count is unknown")
 		// Collect on this adapter need not say it again.
 		a.performanceSchemaReported = true
@@ -182,6 +182,17 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 		out.role = engine.RoleReplica
 	}
 	return out
+}
+
+const selfManagedPerfSchema = "set performance_schema=ON in my.cnf and restart"
+
+// enablePerfSchema says how to turn performance_schema on. A managed service's
+// customers have no my.cnf.
+func enablePerfSchema(service string) string {
+	if service != "" {
+		return "turn performance_schema on through the provider (" + service + ") and restart"
+	}
+	return selfManagedPerfSchema
 }
 
 // detectManaged recognizes managed services from their variables and host

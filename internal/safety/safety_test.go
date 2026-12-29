@@ -479,7 +479,7 @@ func TestMySQLPoolTruncatedChunk(t *testing.T) {
 func TestMySQLPoolDoubt(t *testing.T) {
 	const mib = 1 << 20
 	const pendingChunk, pendingInstances = chunkKnob + MySQLPending, instancesKnob + MySQLPending
-	const restart, byHand, cpus = "restart the server", "by hand", "--cpus"
+	const restart, byHand, cpus = "restart the server", "then restart", "--cpus"
 	for name, c := range map[string]struct {
 		size, chunk, instances int
 		cpus                   int // zero stands for 8.0
@@ -522,7 +522,7 @@ func TestMySQLPoolDoubt(t *testing.T) {
 		// size of a small pool was cut down, and is not the one to count with.
 		"configured number hidden by a small resize": {size: 960, chunk: 96, instances: 1,
 			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE", MySQLPoolSizeSource: "DYNAMIC"},
-			want:     1200, floor: 768, doubt: "by hand, to a multiple of 128 MB"},
+			want:     1200, floor: 768, doubt: "SET PERSIST_ONLY to a multiple of 128 MB"},
 		"one instance configured": {size: 1152, chunk: 128, instances: 1,
 			settings: map[string]string{MySQLInstancesSource: "COMMAND_LINE"}, want: 1500, floor: 1408},
 		// 1000 MB starts with one instance and is then rounded up to 1 GB.
@@ -560,8 +560,9 @@ func TestMySQLPoolDoubt(t *testing.T) {
 		"8.4 rounded up to 1 GB": {size: 1024, chunk: 128, instances: 1, cpus: 8, want: 2048, floor: 2048},
 		"8.4 resized from a small pool": {size: 2048, chunk: 128, instances: 1, cpus: 16,
 			settings: map[string]string{MySQLPoolSizeSource: "DYNAMIC"}, want: 3900, floor: 3584},
-		"8.4 sees the same CPUs": {size: 2048, chunk: 128, instances: 4, cpus: 16, want: 3900, floor: 3584},
-		"8.4 has as many as fit": {size: 2048, chunk: 128, instances: 8, cpus: 200, want: 3900, floor: 3072},
+		"8.4 sees the same CPUs":     {size: 2048, chunk: 128, instances: 4, cpus: 16, want: 3900, floor: 3584},
+		"8.4 has as many as fit":     {size: 2048, chunk: 128, instances: 8, cpus: 200, want: 3900, floor: 3072},
+		"8.4 has the most instances": {size: 65536, chunk: 128, instances: 64, cpus: 512, want: 131072, floor: 131072},
 		// 1.1 GB allows 4 instances, which round it up to 1.5 GB.
 		"8.4 rounded up at the start": {size: 1536, chunk: 128, instances: 4, cpus: 64, want: 2100, floor: 2048},
 		"8.4 with the number configured": {size: 2048, chunk: 128, instances: 4, cpus: 4,
@@ -636,16 +637,39 @@ func TestMySQLPoolAssumptionAfterResize(t *testing.T) {
 // The size to set by hand has to last, so the text cannot point at the number
 // of instances of a pool below 1 GB.
 func TestMySQLPoolByHand(t *testing.T) {
-	for name, c := range map[string]struct{ version, source, want string }{
-		"8.0":        {"8.0.46", "COMPILED", "times 8 instances"},
-		"8.4":        {"8.4.13", "COMPILED", "one for every 4 CPUs"},
-		"configured": {"8.0.46", "COMMAND_LINE", "times the configured innodb_buffer_pool_instances"},
+	for name, c := range map[string]struct{ version, source, pending, want string }{
+		"8.0":             {"8.0.46", "COMPILED", "", "times 8 instances, then restart"},
+		"8.4":             {"8.4.13", "COMPILED", "", "one for every 4 CPUs"},
+		"configured":      {"8.0.46", "COMMAND_LINE", "", "times the configured innodb_buffer_pool_instances"},
+		"changed later":   {"8.0.46", "COMPILED", "ON", "times the number of instances the next start uses"},
+		"reset later":     {"8.0.46", "PERSISTED", "ON", "times the number of instances the next start uses"},
+		"0 in the option": {"8.4.13", "COMMAND_LINE", "", "configured as 0, remove that first"},
 	} {
 		settings := map[string]string{poolKnob: "134217728", instancesKnob: "1", chunkKnob: "134217728",
-			MySQLInstancesSource: c.source, MySQLChunkSource: "COMMAND_LINE"}
+			MySQLInstancesSource: c.source, instancesKnob + MySQLPending: c.pending, MySQLChunkSource: "COMMAND_LINE"}
 		pool := MySQLPool{Version: c.version, CPUs: 4, Setting: func(n string) string { return settings[n] }}
-		if got := pool.Doubt(3 << 30); !strings.Contains(got, c.want) {
+		if got := pool.Doubt(3 << 30); !strings.Contains(got, c.want) ||
+			c.source == "COMPILED" && strings.Contains(got, "configured as 0") {
 			t.Errorf("%s: %q", name, got)
+		}
+	}
+
+	// From 1 GB, 0 instances in an option file crash 8.4 at the next start.
+	for name, c := range map[string]struct {
+		version, source, size string
+		warn                  bool
+	}{
+		"small":          {"8.4.13", "COMMAND_LINE", "671088640", true},
+		"resized":        {"8.4.13", "COMMAND_LINE", "2147483648", true},
+		"8.0":            {"8.0.46", "COMMAND_LINE", "671088640", false},
+		"persisted":      {"8.4.13", "PERSISTED", "671088640", false},
+		"not set at all": {"8.4.13", "COMPILED", "671088640", false},
+	} {
+		settings := map[string]string{poolKnob: c.size, instancesKnob: "1", chunkKnob: "134217728", MySQLChunkSource: "COMPILED",
+			MySQLInstancesSource: c.source, instancesKnob + MySQLPending: MySQLDiffers, MySQLPoolSizeSource: "DYNAMIC"}
+		pool := MySQLPool{Version: c.version, CPUs: 4, Setting: func(n string) string { return settings[n] }}
+		if got := pool.Doubt(3 << 30); strings.Contains(got, "configured as 0") != c.warn {
+			t.Errorf("0 instances, %s: %q", name, got)
 		}
 	}
 }

@@ -73,6 +73,9 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	}
 	if want > target {
 		p.notes = []string{fmt.Sprintf("the server keeps no size up to %.0f MB; this is the smallest it keeps", target)}
+		if refused := pool.Refused(target * mib); refused != "" {
+			p.notes = []string{fmt.Sprintf("the target is %.0f MB, but %s", target, refused)}
+		}
 	}
 	if want < target {
 		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+

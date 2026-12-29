@@ -241,15 +241,26 @@ func TestBufferPoolOnHugeHost(t *testing.T) {
 	}
 }
 
-// S1: 65% of 1536 MB has no size 8.0 keeps with 8 instances, but the pool is
-// larger than RAM.
+// S1: 65% of 1536 MB is below 1 GB, which a running server with 8 instances
+// refuses, but the pool is larger than RAM. The note says how to go on.
 func TestBufferPoolLargerThanRAM(t *testing.T) {
 	in := fixture(t)
 	in.HostInfo.RAMBytes = 1536 << 20
 	set(&in, "innodb_buffer_pool_size", "2147483648")
 	set(&in, "innodb_buffer_pool_instances", "8")
 	got := run(t, in)["innodb_buffer_pool_size"]
-	if got.Recommended != "1024" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "smallest") {
+	if got.Recommended != "1024" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "SET PERSIST_ONLY") {
+		t.Fatalf("record = %+v", got)
+	}
+
+	// Started with 96 MB: multiples of 96 MB now, and of 128 MB later.
+	in = fixture(t)
+	in.HostInfo.RAMBytes = 512 << 20
+	set(&in, "innodb_buffer_pool_size", "503316480")
+	set(&in, "innodb_buffer_pool_chunk_size", "100663296")
+	set(&in, safety.MySQLChunkSource, "COMPILED")
+	got = run(t, in)["innodb_buffer_pool_size"]
+	if got.Recommended != "384" || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "smallest") {
 		t.Fatalf("record = %+v", got)
 	}
 }

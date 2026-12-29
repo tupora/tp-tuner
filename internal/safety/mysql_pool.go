@@ -113,8 +113,10 @@ func startedSmall(size, chunk, instances int64) bool {
 
 // nextInstances describes the number of instances the next start uses.
 func (p MySQLPool) nextInstances() string {
-	source, _ := p.instancesState()
+	source, pending := p.instancesState()
 	switch {
+	case pending != "":
+		return "the number of instances the next start uses"
 	case configured(source):
 		return "the configured " + instancesKnob
 	case !p.picks():
@@ -134,6 +136,11 @@ func (p MySQLPool) Doubt(want float64) string {
 	nextChunk := p.Setting(chunkKnob + MySQLPending)
 	source, nextInstances := p.instancesState()
 	hidden := unconfirmed(source, nextInstances) && instances == 1 && size > 0
+	zero := "" // configured outside of the persisted settings, 0 shows as 1
+	if hidden && source != "PERSISTED" && p.picks() {
+		zero = "; if " + instancesKnob + " is configured as 0, remove that first: " +
+			"MySQL 8.4 can crash with it at a start with 1 GB or more"
+	}
 	// The server cuts the chunk size down when the pool it starts with has no
 	// room for one chunk per instance, and reports only the result.
 	switch {
@@ -144,8 +151,8 @@ func (p MySQLPool) Doubt(want float64) string {
 		return changed(chunkKnob)
 	case unconfirmed(p.Setting(MySQLChunkSource), nextChunk) && (p.resized() || chunk*instances >= size):
 		return chunkKnob + " was configured, and MySQL may have cut it down to fit the pool at the last start, " +
-			"so the one a larger pool would start with is unknown; set the pool size by hand, to a multiple of " +
-			"the configured chunk size, and from 1 GB of that times " + p.nextInstances()
+			"so the one a larger pool would start with is unknown; set the pool size with SET PERSIST_ONLY to a multiple of " +
+			"the configured chunk size, and from 1 GB of that times " + p.nextInstances() + ", then restart" + zero
 	case nextChunk != "":
 		return changed(chunkKnob)
 	case want < poolOneInstance:
@@ -154,11 +161,11 @@ func (p MySQLPool) Doubt(want float64) string {
 		return changed(instancesKnob)
 	case hidden && size >= poolOneInstance && p.resized():
 		return instancesKnob + " was configured and the pool was resized since the server started, " +
-			"so the number the next start uses is unknown; restart the server and run this again"
+			"so the number the next start uses is unknown; restart the server and run this again" + zero
 	case hidden && startedSmall(size, chunk, instances):
 		return fmt.Sprintf("%s was configured and the pool started, or may have started, below 1 GB, "+
-			"so the number a larger pool would start with is unknown; to go further, set the pool size by hand, "+
-			"to a multiple of %d MB times the configured number", instancesKnob, p.restartChunk()>>20)
+			"so the number a larger pool would start with is unknown; to go further, set the pool size with SET PERSIST_ONLY "+
+			"to a multiple of %d MB times the configured number, then restart", instancesKnob, p.restartChunk()>>20) + zero
 	case nextInstances != "":
 		return changed(instancesKnob)
 	case p.otherCPUs(size, chunk, instances):
@@ -166,6 +173,16 @@ func (p MySQLPool) Doubt(want float64) string {
 			"it counts all CPUs of its host, even in a container, so pass that number as --cpus", instances, p.CPUs)
 	}
 	return ""
+}
+
+// Refused says why the running server does not take a pool of this size, which
+// is smaller than the current one. It is empty when it does.
+func (p MySQLPool) Refused(size float64) string {
+	if size >= poolOneInstance || p.number(instancesKnob, 1) == 1 {
+		return ""
+	}
+	return "a running server refuses to go below 1 GB with more than one buffer pool instance; " +
+		"to shrink it that far, set the size with SET PERSIST_ONLY and restart"
 }
 
 // picksByCPUs reports whether the server picks the number of instances from
@@ -248,8 +265,7 @@ func (p MySQLPool) fit(want float64, step int64) float64 {
 			break
 		}
 		size := k * unit
-		refused := size < poolOneInstance && instances > 1
-		if !refused && p.Doubt(float64(size)) == "" && size%(chunk*p.restartInstances(size, chunk)) == 0 {
+		if p.Refused(float64(size)) == "" && p.Doubt(float64(size)) == "" && size%(chunk*p.restartInstances(size, chunk)) == 0 {
 			return float64(size)
 		}
 		k += step
@@ -294,9 +310,8 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 		switch {
 		case why != "":
 			reason = why
-		case want < current && want < poolOneInstance && pool.number(instancesKnob, 1) > 1:
-			reason = "a running server refuses to go below 1 GB with more than one buffer pool instance; " +
-				"to shrink it, set the size with SET PERSIST_ONLY and restart"
+		case want < current && pool.Refused(want) != "":
+			reason = pool.Refused(want)
 		}
 		warning := fmt.Sprintf("%s: change to %s dropped, %s", poolKnob, recs[i].Recommended, reason)
 		return slices.Delete(recs, i, i+1), []string{warning}

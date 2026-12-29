@@ -62,12 +62,12 @@ MySQL 8.0 and later is read live or from `collect` snapshots; Prometheus history
 - Default temporary table limits: `SET SESSION` moves the time MySQL keeps for a setting, so a limit at its 16 MB default counts as changed only if it was persisted, a statement digest shows a `SET GLOBAL` or `SET PERSIST` of it, or snapshots show another value before. A `SET GLOBAL` leaves no such digest when it runs as a prepared statement or in a stored procedure, when `performance_schema` or the `statements_digest` consumer is off, or when the digest table is full or was truncated since; it then goes unnoticed in a live read.
 - Buffer pool size: the server rounds `innodb_buffer_pool_size` up to a multiple of `innodb_buffer_pool_chunk_size` times `innodb_buffer_pool_instances`, and the next start may use other values for both. Only sizes that the running server and the next start both keep are recommended. No size is recommended, and a warning says why, when
   - the chunk size was changed for the next start (`SET PERSIST_ONLY`, `RESET PERSIST`), or was configured and may have been cut down to fit the pool at the last start (a persisted value is compared with the running one);
-  - the pool would have to shrink below 1 GB while it has several instances, which a running server refuses.
+  - the pool should shrink below 1 GB while it has several instances, which a running server refuses, and it already has the smallest size from 1 GB up that the server keeps. A larger one is first reduced to that size, with a note.
 
   Below 1 GB the server always runs one instance. So sizes are kept below 1 GB, or held back when the pool is larger already, when
   - the number of instances was changed for the next start;
   - it was configured, but the running pool is, or may have started, below 1 GB, which hides the number;
-  - it is persisted as 0 (`SET PERSIST_ONLY ... = DEFAULT`) on MySQL 8.4, which crashed at such a start with a pool of 1 GB or more (8.4.13). On 8.0 this is the default;
+  - it is persisted as 0 (`SET PERSIST_ONLY ... = DEFAULT`) on MySQL 8.4, which crashed at such a start with a pool of 1 GB or more (8.4.13). On 8.0 this is the default. A 0 from an option file cannot be told from another number there, so the warning names it;
   - MySQL 8.4 picked a number that does not fit the given CPU count. It counts the CPUs of the machine, even in a container.
 
   A wrong CPU count that the running number of instances does not contradict cannot be noticed: a restart can then round the size up by half at most, and the recommendation carries a note. It also says when the source of the settings could not be read.

@@ -71,6 +71,7 @@ type Level struct {
 	// not record the gauge; zero when there is none.
 	Other time.Time
 	Last  time.Time // the last sample that has the gauge
+	Max   float64   // the highest value of all samples that have it
 }
 
 // Span is a stretch of time between two samples.

@@ -431,11 +431,11 @@ func TestLevels(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]engine.Level{
-		"steady": {Since: when(0), Last: when(3)},
-		"moved":  {Since: when(2), Other: when(1), Last: when(3)},
-		"back":   {Since: when(2), Other: when(1), Last: when(3)},
-		"late":   {Since: when(2), Last: when(3)},
-		"gone":   {Since: when(0), Last: when(1)},
+		"steady": {Since: when(0), Last: when(3), Max: 1},
+		"moved":  {Since: when(2), Other: when(1), Last: when(3), Max: 2},
+		"back":   {Since: when(2), Other: when(1), Last: when(3), Max: 2},
+		"late":   {Since: when(2), Last: when(3), Max: 1},
+		"gone":   {Since: when(0), Last: when(1), Max: 1},
 	}
 	if got := a.View().Levels; !maps.Equal(got, want) {
 		t.Errorf("levels = %+v, want %+v", got, want)
@@ -458,7 +458,7 @@ func TestLevelAfterAHandover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := engine.Level{Since: at(3, 0, nil).At, Other: at(1, 0, nil).At, Last: at(3, 0, nil).At}
+	want := engine.Level{Since: at(3, 0, nil).At, Other: at(1, 0, nil).At, Last: at(3, 0, nil).At, Max: 1}
 	if got := a.Levels["g"]; got != want {
 		t.Errorf("level = %+v, want %+v", got, want)
 	}

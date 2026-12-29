@@ -38,14 +38,20 @@ func roundUp10(v float64) float64 { return math.Ceil(v/10) * 10 }
 
 // maxConnections raises the limit when the peak use nearly reaches it and
 // lowers a large limit that is barely used. Refused connections alone do not
-// raise it: the counter never goes down, so every run would raise again.
+// raise it: the counter never goes down, so every run would raise again. A
+// history gives the peak of its last sample: a raise goes by that one, so that
+// an old peak does not raise again, and a reduction by the highest of all.
 func maxConnections(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "max_connections")
 	used, okUsed := metric(in, "status.Max_used_connections")
 	if !ok || !okUsed {
 		return nil
 	}
-	refused, _ := metric(in, "status.Connection_errors_max_connections")
+	refused, okRefused := metric(in, "status.Connection_errors_max_connections")
+	peak := used
+	if level, ok := in.Snapshot.Levels["status.Max_used_connections"]; ok {
+		peak = max(used, level.Max)
+	}
 	// The peak starts again at FLUSH STATUS, however long the other data covers.
 	window := peakWindow(in.Snapshot)
 	p := proposal{
@@ -69,8 +75,13 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 				return nil
 			}
 		}
-	case current > 500 && used*4 < current && window >= minLoweringWindow:
-		p.want = max(151, roundUp10(used*2))
+	case current > 500 && okRefused && refused == 0 && peak*4 < current && window >= minLoweringWindow:
+		p.want = max(151, roundUp10(peak*2))
+		if peak > used {
+			// The peak comes first in the evidence.
+			p.evidence[0].Value = recommend.FormatNumber(peak)
+			p.evidence[0].Window = "highest of the samples since " + in.Snapshot.From.UTC().Format("2006-01-02 15:04 MST")
+		}
 		p.reason = "far fewer connections are used than allowed, and each one may need its own buffers"
 		p.confidence = recommend.ConfidenceLow
 	default:

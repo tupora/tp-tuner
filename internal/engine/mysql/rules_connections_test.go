@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/history"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -353,4 +354,63 @@ func TestBuildDoesNotReverseAChange(t *testing.T) {
 			t.Errorf("%+v: %+v", p, got)
 		}
 	}
+}
+
+// A history gives the peak of its last sample. A reduction is judged by the
+// highest one in the window, a raise by the last.
+func TestMaxConnectionsByTheHighestPeak(t *testing.T) {
+	const knob, peak = "max_connections", "status.Max_used_connections"
+	samples := func(current string, values ...float64) rules.Input {
+		in := fixture(t)
+		set(&in, knob, current)
+		end := in.Snapshot.CollectedAt
+		s := history.Series{Kinds: engine.MetricKinds(Name)}
+		for i, v := range values {
+			ago := time.Duration(len(values)-1-i) * 24 * time.Hour
+			s.Samples = append(s.Samples, history.Sample{At: end.Add(-ago), Uptime: 720*time.Hour - ago,
+				Metrics: map[string]float64{peak: v, "status.Connection_errors_max_connections": 0}})
+		}
+		a, err := history.Analyze(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Snapshot = a.View()
+		return in
+	}
+
+	got := run(t, samples("1000", 100, 240, 100))
+	if rec, ok := got[knob]; !ok || rec.Recommended != "480" {
+		t.Fatalf("lowered by the highest peak: %+v", rec)
+	}
+	e := evidenceOf(got[knob])[peak]
+	if e.Value != "240" || e.Window != "highest of the samples since 2026-01-02 00:00 UTC" {
+		t.Errorf("evidence = %+v", e)
+	}
+	if rec, ok := run(t, samples("1000", 100, 250, 100))[knob]; ok {
+		t.Errorf("used too much to lower: %+v", rec)
+	}
+	// The old peak of 140 would raise a limit of 151 again on every run.
+	if rec, ok := run(t, samples("151", 100, 140, 100))[knob]; ok {
+		t.Errorf("raised on an old peak: %+v", rec)
+	}
+}
+
+// Without the count of refused connections, none may have been refused.
+func TestMaxConnectionsNotLoweredWithoutRefusedCount(t *testing.T) {
+	const knob = "max_connections"
+	large := func(refused float64, known bool) func(*rules.Input) {
+		return func(in *rules.Input) {
+			set(in, knob, "1000")
+			setMetrics(in, map[string]float64{"status.Max_used_connections": 100,
+				"status.Connection_errors_max_connections": refused})
+			if !known {
+				delete(in.Snapshot.Metrics, "status.Connection_errors_max_connections")
+			}
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "none refused", knob: knob, want: "200", edit: large(0, true)},
+		{name: "some refused", knob: knob, edit: large(4, true)},
+		{name: "unknown", knob: knob, edit: large(0, false)},
+	})
 }

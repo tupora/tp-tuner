@@ -51,6 +51,15 @@ Every source yields samples with a declared kind per metric (counter or gauge). 
 - Redirects: with a Prometheus token or basic authentication configured, a redirect to another scheme, host or port is refused.
 - Duplicate series: only labels the metric mapping declares (`datid` and `datname` for `pg_stat_database`) are aggregated away. Series that differ in any other label are an error that names it.
 
+## MySQL
+MySQL 8.0 and later is read live or from `collect` snapshots; Prometheus history is PostgreSQL only. The documented grants are `PROCESS`, `REPLICATION CLIENT`, and `SELECT` on `performance_schema` and `sys`.
+
+- Snapshots: only the metrics listed with a kind in the MySQL adapter are kept. High-water marks, levels and sums over `performance_schema` summary tables are gauges, so a `TRUNCATE` of those tables does not drop an interval. From history, counters are deltas over the covered span and gauges are the last value. Settings, the redo log capacity in use and the times settings were changed are always read live.
+- Identity: the server ID is `server_uuid`, the endpoint is the dialled address without credentials, and the role is primary, replica or unknown. A role that cannot be read is unknown, never primary, and only matches unknown. MySQL reports uptime in whole seconds, so no process start is recorded: a restart is detected from uptime with a tolerance, and history is matched by server ID, role and endpoint.
+- Failover: a failover to another server changes `server_uuid`, even behind the same address, so history starts afresh.
+- Flush: `FLUSH STATUS` restarts `Max_used_connections` but not the counters the rules read. That peak is judged by the time since the flush or the server start, whichever is shorter, both live and from history.
+- Changed settings: a ratio rule counts only the part of the counters' period after `tmp_table_size`, `max_heap_table_size`, `table_open_cache` or `thread_cache_size` was set, and holds advice back when that is too little. A value from an option file has no time of its own and is dated from the server start.
+
 ## Recommendation record
 Knob, current value, recommended value, unit, reason, evidence (metric, value, window), confidence (high, medium, low), risk (safe, caution, dangerous), whether a restart is required, apply method.
 
@@ -59,7 +68,7 @@ Knob, current value, recommended value, unit, reason, evidence (metric, value, w
 - Memory budget check: summed memory knobs must fit within the RAM ratio.
 - A change is capped at 2x per run.
 - Uptime or window under 24 hours lowers confidence to low and prints a warning. For history sources the covered span takes their place.
-- In a live read, a recommendation resting on a statistics view younger than 24 hours is low, and one resting on a view with an unknown start is at most medium, each with a warning. History reads carry no per-view ages.
+- In a live read, a recommendation resting on a statistics view younger than 24 hours is low, and one resting on a view with an unknown start is at most medium, each with a warning. History reads carry no per-view ages, except that of MySQL's `Max_used_connections`.
 - Durability knobs (`innodb_flush_log_at_trx_commit`, `fsync`, `synchronous_commit`, translog durability) are never changed without `--allow-durability-tradeoffs`.
 - Every apply writes a rollback file first.
 - MySQL and PostgreSQL do not expose host RAM or CPU over SQL, so `--ram` and `--cpus` are required for remote targets.

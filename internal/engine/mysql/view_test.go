@@ -589,8 +589,11 @@ func TestSessionSetIsNotAChange(t *testing.T) {
 		}
 	})
 	for _, name := range limits {
-		if _, ok := in.Config.Settings[name+changedAtSuffix]; ok {
-			t.Errorf("%s marked as changed", name)
+		if got, ok := changedAt(in, name); !ok || !got.Equal(serverNow.Add(-72*time.Hour)) {
+			t.Errorf("%s: changed at %v, %v, want the server start", name, got, ok)
+		}
+		if _, loaded := in.Config.Settings[name+loadedSuffix]; !loaded {
+			t.Errorf("%s: not marked as in effect since the start", name)
 		}
 	}
 	if got := rules.Warnings(Name, in); len(got) != 0 {
@@ -747,12 +750,12 @@ func TestInEffectSince(t *testing.T) {
 		// SET PERSIST, then a restart an hour ago, or a SET SESSION.
 		"seen all along": {hour, 9, engine.Level{Since: ago(48 * hour)}, ago(48 * hour)},
 		// SET PERSIST_ONLY, activated by that restart.
-		"activated by a restart":  {hour, 9, engine.Level{Since: ago(hour / 2), Other: ago(2 * hour)}, ago(hour)},
-		"another server's before": {200 * hour, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(2 * hour)},
-		"set before the samples":  {200 * hour, 9, engine.Level{Since: ago(48 * hour)}, ago(200 * hour)},
-		"only the samples tell":   {0, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(hour)},
-		"never changed":           {0, 9, engine.Level{Since: ago(48 * hour)}, time.Time{}},
-		"since the last sample":   {-hour, 8, engine.Level{Since: ago(48 * hour), Last: end}, ago(-hour)},
+		"activated by a restart": {hour, 9, engine.Level{Since: ago(hour / 2), Other: ago(2 * hour)}, ago(hour)},
+		"before another value":   {200 * hour, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(hour)},
+		"set before the samples": {200 * hour, 9, engine.Level{Since: ago(48 * hour)}, ago(200 * hour)},
+		"only the samples tell":  {0, 9, engine.Level{Since: ago(hour), Other: ago(2 * hour)}, ago(hour)},
+		"never changed":          {0, 9, engine.Level{Since: ago(48 * hour)}, time.Time{}},
+		"since the last sample":  {-hour, 8, engine.Level{Since: ago(48 * hour), Last: end}, ago(-hour)},
 		// Later samples are of a version that did not record the setting.
 		"last recorded long ago": {20 * hour, 8, engine.Level{Since: ago(48 * hour), Last: ago(21 * hour)}, ago(20 * hour)},
 		"before it was recorded": {30 * hour, 8, engine.Level{Since: ago(48 * hour), Last: ago(21 * hour)}, ago(21 * hour)},
@@ -845,7 +848,7 @@ func TestInEffectSinceAHandover(t *testing.T) {
 		since time.Duration // the first sample of the value, zero when it was not recorded
 		want  time.Duration
 	}{
-		"same value before":            {200 * time.Hour, 48 * time.Hour, 200 * time.Hour},
+		"same value before":            {200 * time.Hour, 48 * time.Hour, 48 * time.Hour},
 		"not recorded before":          {200 * time.Hour, 10 * time.Hour, 10 * time.Hour},
 		"not recorded before, no time": {0, 10 * time.Hour, 10 * time.Hour},
 		"not recorded at all":          {200 * time.Hour, 0, 10 * time.Hour},
@@ -870,6 +873,20 @@ func TestInEffectSinceAHandover(t *testing.T) {
 		if got, ok := inEffectSince(in, knob); !ok || !got.Equal(end.Add(-c.want)) {
 			t.Errorf("%s: %v, %v, want %v before the end", name, got, ok, c.want)
 		}
+	}
+}
+
+// Only the earlier primary recorded the setting, at another value.
+func TestLastRecordedBeforeAHandover(t *testing.T) {
+	const knob, metric = "thread_cache_size", variablePrefix + "thread_cache_size"
+	in := historyInput(t, 48*time.Hour)
+	end := in.Snapshot.CollectedAt
+	in.Snapshot.Handover = end.Add(-10 * time.Hour)
+	setChanged(&in, knob, 200*time.Hour)
+	setMetrics(&in, map[string]float64{metric: 8})
+	in.Snapshot.Levels = map[string]engine.Level{metric: {Since: in.Snapshot.From, Last: end.Add(-20 * time.Hour)}}
+	if got, ok := inEffectSince(in, knob); !ok || !got.Equal(in.Snapshot.Handover) {
+		t.Errorf("%v, %v, want the handover", got, ok)
 	}
 }
 

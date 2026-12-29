@@ -48,7 +48,7 @@ type Sample struct {
 //
 // A predecessor is only a server whose data the connected one holds, which a
 // copy of a running server does too. So its samples must look like a handover:
-// one unbroken run, with samples of the connected server after it.
+// one unbroken run, and only then the first samples of the connected server.
 func FilterServer(s Series, connected engine.Identity, predecessors []string) (kept Series, excluded int, reasons []string) {
 	kept = Series{Kinds: s.Kinds}
 	seen := map[string]bool{}
@@ -97,7 +97,9 @@ func handovers(samples []Sample, connected engine.Identity, predecessors []strin
 			runs[server]++
 			last = server
 		}
-		if own {
+		// Only what came before the first of its own samples was handed over. A
+		// server that was there earlier has a history of its own to go on with.
+		if own && len(out) == 0 {
 			for earlier := range runs {
 				out[earlier] = true
 			}

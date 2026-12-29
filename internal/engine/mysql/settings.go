@@ -22,11 +22,10 @@ WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_ins
 	redoCapacitySQL = `SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'`
 
 	// variableAgesSQL reads how long ago the settings whose rules rest on
-	// ratios were set. A NULL age is a value loaded at startup.
+	// ratios were set. A NULL age is a value in effect since the start.
 	variableAgesSQL = `SELECT VARIABLE_NAME AS name, UNIX_TIMESTAMP(NOW()) - UNIX_TIMESTAMP(SET_TIME) AS age
 FROM performance_schema.variables_info
-WHERE (SET_TIME IS NOT NULL OR VARIABLE_SOURCE <> 'COMPILED')
-  AND VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
+WHERE VARIABLE_NAME IN ('max_heap_table_size', 'table_open_cache', 'thread_cache_size', 'tmp_table_size')`
 
 	// persistedSQL names the temporary table limits kept by SET PERSIST.
 	persistedSQL = `SELECT VARIABLE_NAME AS name FROM performance_schema.persisted_variables
@@ -188,9 +187,9 @@ func (a *Adapter) globalSets(ctx context.Context) (map[string]float64, error) {
 // changeTimes records when the settings judged by ratios were set, as
 // "<name>.changed_at" on this machine's clock, the one samples are dated by.
 // The server computes the age, so its own clock and time zone do not matter;
-// Context keeps that age for messages. A value from an option file has no time
-// of its own: it has been in effect since the server started, which a history
-// may reach back beyond. The same goes for a persisted value set before the
+// Context keeps that age for messages. A default or a value from an option file
+// has no time of its own: it has been in effect since the server started, which
+// a history may reach back beyond. The same goes for a persisted value set before the
 // start: SET PERSIST_ONLY only takes effect there, and the server does not say
 // which of the two it was. A history that saw the value earlier knows better.
 // When the ages cannot be read, that is recorded instead, unless Inspect has
@@ -240,17 +239,20 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 			continue
 		}
 		// SET SESSION moves SET_TIME too, and any application may run it. A
-		// global value at its default that was not persisted was changed only if
-		// a statement says so, and then at the time of that statement.
+		// global value at its default that was not persisted was changed since
+		// the start only if a statement says so, and then at the time of that
+		// statement.
 		if (name == "tmp_table_size" || name == "max_heap_table_size") && vars[name] == tmpLimitDefault &&
 			keptErr == nil && !persisted[name] {
-			g, found := global[name]
-			if !found {
+			if g, found := global[name]; found {
+				// A refused statement counts in the digest too. It does not
+				// move SET_TIME, and every one that worked does.
+				n = max(n, g)
+			} else if uptime > 0 {
+				n, loaded = uptime, true
+			} else {
 				continue
 			}
-			// A refused statement counts in the digest too. It does not move
-			// SET_TIME, and every one that worked does.
-			n = max(n, g)
 		}
 		age := seconds(n)
 		c.Settings[name+changedAtSuffix] = engine.Setting{

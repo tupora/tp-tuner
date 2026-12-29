@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -49,69 +50,127 @@ func TestCollectInTheFirstSecond(t *testing.T) {
 	}
 }
 
-// A replica restarted for maintenance and then made the primary keeps the
-// history of the earlier one, as long as both ran with the same value.
-func TestFailoverToARestartedReplica(t *testing.T) {
-	end := fixture(t).Snapshot.CollectedAt
+// table_open_cache is 4000 now. What it was on whichever server had the address,
+// as the snapshots tell, decides how much of a week of history says something
+// about 4000.
+func TestTableOpenCacheAcrossAWeek(t *testing.T) {
+	type state struct {
+		old   bool    // the sample is of the earlier primary
+		cache float64 // zero when it was not recorded
+	}
+	const never = 1000 // hours ago, before any sample
 	for name, c := range map[string]struct {
-		before float64 // the value on the earlier primary; it is 4000 now
-		raised bool
+		sample  func(ago int) (s state, taken bool)
+		age     int // hours since the time the server gives, zero when it gives none
+		loaded  bool
+		started int // hours since the start of the connected server
+		share   float64
 	}{
-		"same value":    {4000, true},
-		"another value": {2000, false},
+		"failover, same value": {func(ago int) (state, bool) {
+			return state{ago > 2, 4000}, true
+		}, never, true, never, 1},
+		"to a replica restarted before it took over": {func(ago int) (state, bool) {
+			return state{ago > 2, 4000}, true
+		}, 26, true, 26, 1},
+		"to a replica set before it took over": {func(ago int) (state, bool) {
+			return state{ago > 2, 4000}, true
+		}, 26, false, never, 1},
+		"failover, another value": {func(ago int) (state, bool) {
+			return state{ago > 40, map[bool]float64{true: 2000, false: 4000}[ago > 40]}, true
+		}, never, true, never, 40. / 166},
+		"failover, value not recorded before": {func(ago int) (state, bool) {
+			return state{ago > 40, map[bool]float64{true: 0, false: 4000}[ago > 40]}, true
+		}, never, true, never, 40. / 166},
+		"recorded from before the failover": {func(ago int) (state, bool) {
+			return state{ago > 2, map[bool]float64{true: 0, false: 4000}[ago > 38]}, true
+		}, never, true, never, 37. / 166},
+		"recorded from after the failover": {func(ago int) (state, bool) {
+			return state{ago > 160, map[bool]float64{true: 0, false: 4000}[ago > 5]}, true
+		}, never, true, never, 160. / 166},
+		"same, and the server gives no time": {func(ago int) (state, bool) {
+			return state{ago > 160, map[bool]float64{true: 0, false: 4000}[ago > 5]}, true
+		}, 0, false, never, 160. / 166},
+		"raised in a gap before the failover": {func(ago int) (state, bool) {
+			return state{ago > 2, map[bool]float64{true: 2000, false: 4000}[ago >= 110]}, ago >= 110 || ago <= 40
+		}, never, true, never, 39. / 166},
+		"same, to a replica restarted in the gap": {func(ago int) (state, bool) {
+			return state{ago > 2, map[bool]float64{true: 2000, false: 4000}[ago >= 110]}, ago >= 110 || ago <= 40
+		}, 109, true, 109, 39. / 166},
+		"another primary for an hour": {func(ago int) (state, bool) {
+			return state{ago == 10, map[bool]float64{true: 8000, false: 4000}[ago == 10]}, true
+		}, never, true, never, 1},
+		// Changed and put back on the connected server before that.
+		"failback, set in a gap": {func(ago int) (state, bool) {
+			return state{ago >= 45 && ago <= 49, 4000}, ago <= 49 || ago == 100
+		}, 51, false, never, 0.51},
+		"back at the default since a restart, not recorded": {func(ago int) (state, bool) {
+			return state{false, map[bool]float64{true: 0, false: 4000}[ago > 24]}, true
+		}, 57, true, 57, 57. / 166},
+		"restart, same value": {func(int) (state, bool) {
+			return state{false, 4000}, true
+		}, 57, true, 57, 1},
 	} {
+		in := fixture(t)
+		end := in.Snapshot.CollectedAt
+		before := func(hours int) time.Time { return end.Add(-time.Duration(hours) * time.Hour) }
 		connected := engine.Identity{ID: serverUUID, Endpoint: "db:3306", Role: engine.RolePrimary}
-		old := connected
-		old.ID = "old"
-		var s history.Series
-		s.Kinds = engine.MetricKinds(Name)
-		add := func(server engine.Identity, at time.Time, uptime time.Duration, cache float64) {
-			n := uptime.Hours() * 1000
-			s.Samples = append(s.Samples, history.Sample{At: at, Uptime: uptime, Server: server, Metrics: map[string]float64{
-				"variables.table_open_cache": cache, "status.Open_tables": cache,
-				"status.Table_open_cache_hits": n, "status.Table_open_cache_misses": n / 2,
-				"status.Table_open_cache_overflows": n / 2,
-			}})
+		s := history.Series{Kinds: engine.MetricKinds(Name)}
+		for ago := 167; ago >= 0; ago-- {
+			state, taken := c.sample(ago)
+			if !taken {
+				continue
+			}
+			sample := history.Sample{At: before(ago), Server: connected, Metrics: map[string]float64{}}
+			// Seconds after a start, not on it.
+			sample.Uptime = time.Duration(c.started-ago)*time.Hour + time.Minute
+			if state.old || ago > c.started {
+				sample.Uptime = time.Duration(2*never-ago) * time.Hour
+			}
+			if state.old {
+				sample.Server.ID = "old"
+			}
+			if state.cache != 0 {
+				sample.Metrics["variables.table_open_cache"] = state.cache
+			}
+			s.Samples = append(s.Samples, sample)
 		}
-		for h := range 160 {
-			add(old, end.Add(time.Duration(h-162)*time.Hour), time.Duration(1000+h)*time.Hour, c.before)
-		}
-		add(connected, end.Add(-time.Hour), 25*time.Hour, 4000)
-		add(connected, end, 26*time.Hour, 4000)
 		kept, _, _ := history.FilterServer(s, connected, []string{"old"})
 		a, err := history.Analyze(kept)
 		if err != nil {
 			t.Fatal(err)
 		}
-		in := fixture(t)
 		in.Snapshot = a.View()
-		setChanged(&in, "table_open_cache", 26*time.Hour)
-		if _, ok := run(t, in)["table_open_cache"]; ok != c.raised {
-			t.Errorf("%s: raised %v, in effect for %v of the period", name, ok, shareSince(in, "table_open_cache"))
+		if c.age != 0 {
+			setChanged(&in, "table_open_cache", time.Duration(c.age)*time.Hour)
+		}
+		if c.loaded {
+			in.Config.Settings["table_open_cache"+loadedSuffix] = engine.Setting{Value: "ON"}
+		}
+		if got := shareSince(in, "table_open_cache"); math.Abs(got-c.share) > 0.01 {
+			since, ok := inEffectSince(in, "table_open_cache")
+			t.Errorf("%s: share %.3f, want %.3f (since %v, %v)", name, got, c.share, end.Sub(since), ok)
 		}
 	}
+}
 
-	// A few old samples do not outweigh days of the server's own.
-	connected := engine.Identity{ID: serverUUID, Endpoint: "db:3306", Role: engine.RolePrimary}
-	old := connected
-	old.ID = "old"
-	s := history.Series{Kinds: engine.MetricKinds(Name)}
-	for h := range 3 {
-		s.Samples = append(s.Samples, history.Sample{At: end.Add(time.Duration(h-168) * time.Hour), Server: old,
-			Uptime: time.Duration(500+h) * time.Hour, Metrics: map[string]float64{"variables.table_open_cache": 2000}})
-	}
-	for h := range 97 {
-		s.Samples = append(s.Samples, history.Sample{At: end.Add(time.Duration(h-96) * time.Hour), Server: connected,
-			Uptime: time.Duration(500+h) * time.Hour, Metrics: map[string]float64{"variables.table_open_cache": 4000}})
-	}
-	kept, _, _ := history.FilterServer(s, connected, []string{"old"})
-	a, err := history.Analyze(kept)
-	if err != nil {
-		t.Fatal(err)
-	}
-	in := fixture(t)
-	in.Snapshot = a.View()
-	if f := shareSince(in, "table_open_cache"); f < 0.97 || f >= 1 {
-		t.Errorf("share = %v, want 96 of 98 hours", f)
+// A start is dated in whole seconds, so it can seem to come after a sample taken
+// right behind it. The samples agree on both sides, which settles the value.
+func TestStartDatedAfterTheFirstSample(t *testing.T) {
+	for _, loaded := range []bool{true, false} {
+		in := historyInput(t, 48*time.Hour)
+		end := in.Snapshot.CollectedAt
+		restart := end.Add(-time.Hour)
+		set(&in, "table_open_cache", "4000")
+		setChanged(&in, "table_open_cache", time.Hour-time.Second)
+		setMetrics(&in, map[string]float64{"variables.table_open_cache": 4000})
+		if loaded {
+			in.Config.Settings["table_open_cache"+loadedSuffix] = engine.Setting{Value: "ON"}
+		}
+		in.Snapshot.Levels = map[string]engine.Level{
+			"variables.table_open_cache": {Since: in.Snapshot.From, Last: end}}
+		in.Snapshot.Kept = []engine.Span{{From: in.Snapshot.From, To: restart.Add(-time.Minute)}, {From: restart, To: end}}
+		if got := shareSince(in, "table_open_cache") == 1; got != loaded {
+			t.Errorf("loaded %v: in effect throughout %v", loaded, got)
+		}
 	}
 }

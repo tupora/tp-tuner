@@ -343,7 +343,10 @@ func TestFilterServerPredecessor(t *testing.T) {
 		"not a predecessor": {"aaabb", same, same, []string{"x"}, "bb"},
 		"none known":        {"aaabb", same, same, nil, "bb"},
 		"chain":             {"aacbb", same, same, []string{"a", "c"}, "aacbb"},
-		"failback":          {"baabb", same, same, []string{"a"}, "baabb"},
+		// The connected server goes on with the history of its own.
+		"failback":        {"baabb", same, same, []string{"a"}, "bbb"},
+		"back and forth":  {"aabab", same, same, []string{"a"}, "bb"},
+		"interlude later": {"aabcb", same, same, []string{"a", "c"}, "aabb"},
 		// A copy that was never sampled: nothing shows that a handed over.
 		"no samples of its own":  {"aaa", same, same, []string{"a"}, ""},
 		"none after the other's": {"bbaa", same, same, []string{"a"}, "bb"},

@@ -121,56 +121,55 @@ var sessionSettings = []string{"max_heap_table_size", "tmp_table_size"}
 
 // inEffectSince is when the named setting took its current value, as far as
 // the server and the samples tell. The server's own time is that of the last
-// SET, which may have been a SET SESSION or have come before a restart, so where
-// the samples recorded the value it is held to what they show: no earlier than
-// the last sample at another value, and no later than the first at this one. It
-// says nothing about a server that handed over to this one, so unless that
-// one's samples show the same value, the handover is the earliest.
+// SET, which may have been a SET SESSION, or that of its start, so where the
+// samples recorded the value it is held to what they show. It says nothing about
+// a server that handed over to this one: unless the samples show that one at the
+// same value up to the handover, the handover is the earliest.
 func inEffectSince(in rules.Input, name string) (time.Time, bool) {
-	t, ok := sampledSince(in, name)
-	level, seen := in.Snapshot.Levels[variablePrefix+name]
-	if h := in.Snapshot.Handover; !h.IsZero() && (!seen || !level.Since.Before(h)) && (!ok || t.Before(h)) {
-		return h, true
-	}
-	return t, ok
-}
-
-func sampledSince(in rules.Input, name string) (time.Time, bool) {
 	t, ok := changedAt(in, name)
+	handover := in.Snapshot.Handover
 	level, seen := in.Snapshot.Levels[variablePrefix+name]
 	last, _ := metric(in, variablePrefix+name)
 	current, known := setting(in, name)
+	sampled := seen && known
 	switch {
-	case !seen || !known:
-		return t, ok
-	case last != current:
+	case sampled && last != current:
 		// Changed after the last sample that has the value.
 		if !ok {
 			return in.Snapshot.CollectedAt, true
 		}
-		if t.Before(level.Last) {
-			t = level.Last
-		}
+		return later(t, later(level.Last, handover)), true
+	case sampled && ok && t.After(later(level.Since, handover)) && setUnseen(in, name, t):
 		return t, true
-	case !ok:
-		return level.Since, !level.Other.IsZero()
-	case t.After(level.Since) && t.Before(in.Snapshot.Handover):
-		// The samples up to the handover are of another server, which had the
-		// value already. What happened to this one meanwhile did not touch it.
+	case sampled && (level.Since.Before(handover) || ok && t.After(level.Since)):
 		return level.Since, true
-	case t.After(level.Since):
-		// The samples on both sides agree, but the value may have been another
-		// one in between. That matters when the interval weighs much, and is
-		// certain for a setting that SET SESSION cannot touch.
-		around := in.Snapshot.ShareAround(t)
-		if around > maxDoubt || around > 0 && !slices.Contains(sessionSettings, name) {
-			return t, true
-		}
+	case sampled && !level.Other.IsZero() && !level.Other.Before(handover) && (!ok || t.Before(level.Other)):
+		// This server was at another value, and its own time does not say when
+		// that ended.
 		return level.Since, true
-	case t.Before(level.Other):
-		return level.Other, true
+	case ok || !handover.IsZero():
+		return later(t, handover), true
 	}
-	return t, true
+	return time.Time{}, false
+}
+
+// setUnseen says whether a time between two samples that agree on the value
+// stands: the value may have been another one until then. That matters when the
+// interval weighs much, and is certain for a setting that SET SESSION cannot
+// touch. A server start is no such change, and its interval is not counted.
+func setUnseen(in rules.Input, name string, t time.Time) bool {
+	if _, loaded := in.Config.Settings[name+loadedSuffix]; loaded {
+		return false
+	}
+	around := in.Snapshot.ShareAround(t)
+	return around > maxDoubt || around > 0 && !slices.Contains(sessionSettings, name)
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // shareSince is the share of the counters' period for which the values of the

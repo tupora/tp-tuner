@@ -512,6 +512,10 @@ func TestMySQLPoolSetOnlineOnly(t *testing.T) {
 		{"set globally", "DYNAMIC", "", true},
 		{"persisted at another size", "DYNAMIC", "134217728", true},
 		{"persisted online", "DYNAMIC", "4294967296", false},
+		// A resize that ended below what SET PERSIST stored.
+		{"persisted above", "DYNAMIC", "4303355904", false},
+		// SET PERSIST_ONLY stores the size as given, which a start rounds up.
+		{"persisted between chunks", "DYNAMIC", "4288675840", false},
 		{"configured", file, "", false},
 	} {
 		ctx := poolContext(t, "8.0.46", 16384, 4096, 8, 1, c.source, file, file)

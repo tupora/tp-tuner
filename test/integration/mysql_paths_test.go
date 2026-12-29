@@ -855,8 +855,13 @@ func TestMySQLBufferPoolOnlineLoss(t *testing.T) {
 			server := startMySQL(ctx, t, image, "--innodb-buffer-pool-size=3888M", "--innodb-buffer-pool-chunk-size=9M",
 				"--innodb-buffer-pool-instances=1")
 			got := setPool(ctx, t, server.root(ctx, t), "SET PERSIST innodb_buffer_pool_size = 7776 * 1048576")
-			if got != megabytes(t, "7767") {
-				t.Errorf("7776 MB set online gives %s bytes, want 7767 MB", got)
+			// How many chunks go depends on the memory layout.
+			size, err := strconv.ParseInt(got, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lost := 7776<<20 - size; lost <= 0 || lost%(9<<20) != 0 {
+				t.Errorf("7776 MB set online gives %d bytes, want whole 9 MB chunks less", size)
 			}
 			if got := queryString(ctx, t, restart(ctx, t, server), poolSizeQuery); got != "7776" {
 				t.Errorf("restarted with %s MB", got)

@@ -386,10 +386,11 @@ func (p MySQLPool) allowing(want, ram float64) (chunk, instances int64, ok bool)
 	return 0, 0, false
 }
 
-// onlyOnline reports that a restart would lose the running size.
+// onlyOnline reports that a restart would lose the running size: none is
+// persisted, or a start would make less of it.
 func (p MySQLPool) onlyOnline() bool {
 	v, ok := p.persisted(poolKnob)
-	return p.changedOnline() && (!ok || v != p.size())
+	return p.changedOnline() && (!ok || p.atStart(v, p.chunk(), p.instances(), 0) < p.size())
 }
 
 // held says why a change from current to want bytes may have no size, as far

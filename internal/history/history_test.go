@@ -306,3 +306,21 @@ func TestView(t *testing.T) {
 		t.Fatalf("view = %+v", v)
 	}
 }
+
+// ShareSince needs the start of the period, holes and all: without From it
+// takes the covered time to have run without a break up to the last sample.
+func TestViewSpansFromTheFirstSample(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sample := func(at time.Duration) Sample {
+		return Sample{At: start.Add(at), Uptime: time.Hour + at, Metrics: map[string]float64{"c": 1}}
+	}
+	a, err := Analyze(Series{Kinds: map[string]engine.MetricKind{"c": engine.MetricCounter},
+		Samples: []Sample{sample(0), sample(time.Hour), sample(10 * time.Hour)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := a.View()
+	if !view.From.Equal(start) {
+		t.Errorf("From = %v, want %v", view.From, start)
+	}
+}

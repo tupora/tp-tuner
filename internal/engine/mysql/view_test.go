@@ -57,6 +57,10 @@ func TestEvidenceWindows(t *testing.T) {
 	setMetrics(&in, map[string]float64{
 		"statement_digests.sum_created_tmp_disk_tables": 7,
 		"status.Uptime_since_flush_status":              259200,
+		// A redo log too small for the writes, for the level read beside them.
+		"status.Innodb_os_log_written":          1 << 30,
+		"status.Innodb_redo_log_current_lsn":    100,
+		"status.Innodb_redo_log_checkpoint_lsn": 50,
 	})
 	windows := func(in rules.Input) map[string]string {
 		out := map[string]string{}
@@ -73,6 +77,7 @@ func TestEvidenceWindows(t *testing.T) {
 		"status.Innodb_buffer_pool_pages_free":          "current",
 		"statement_digests.sum_created_tmp_disk_tables": "current",
 		"status.Max_used_connections":                   "since server start 72h0m0s ago",
+		"redo_checkpoint_age":                           "current",
 	}
 	got := windows(in)
 	for name, window := range want {
@@ -104,17 +109,22 @@ func guarded(t *testing.T, in rules.Input) (map[string]recommend.Recommendation,
 // A history has no Windows, so the peak's age must come from its metrics.
 func TestPeakAgeInHistory(t *testing.T) {
 	const knob = "max_connections"
-	const warning = "observation window of Max_used_connections is 1h0m0s"
-	young := map[string]func(*rules.Input){
-		"flushed": metrics(map[string]float64{"status.Uptime_since_flush_status": 3600}),
+	const warning = "observation window of Max_used_connections is "
+	young := map[string]struct {
+		edit func(*rules.Input)
+		age  string
+	}{
+		"flushed": {metrics(map[string]float64{"status.Uptime_since_flush_status": 3600}), "1h0m0s"},
+		// Within this second, which is not an unknown start.
+		"flushed just now": {metrics(map[string]float64{"status.Uptime_since_flush_status": 0}), "1s"},
 		// The history reaches back beyond the restart.
-		"restarted": func(in *rules.Input) { in.Snapshot.Uptime = time.Hour },
+		"restarted": {func(in *rules.Input) { in.Snapshot.Uptime = time.Hour }, "1h0m0s"},
 	}
-	for name, edit := range young {
+	for name, c := range young {
 		in := historyInput(t, 48*time.Hour)
-		edit(&in)
+		c.edit(&in)
 		recs, warnings := guarded(t, in)
-		if recs[knob].Confidence != recommend.ConfidenceLow || !strings.Contains(warnings, warning) {
+		if recs[knob].Confidence != recommend.ConfidenceLow || !strings.Contains(warnings, warning+c.age) {
 			t.Errorf("%s: %+v, warnings %q", name, recs[knob], warnings)
 		}
 		// A young peak does not show that a large limit is barely used.
@@ -153,6 +163,66 @@ func TestThreadCacheAgainstAnOlderPeak(t *testing.T) {
 		warned := strings.Contains(strings.Join(rules.Warnings(Name, in), "\n"), "thread_cache_size: set")
 		if warned != (c.want != "") {
 			t.Errorf("%s: warned %v", name, warned)
+		}
+	}
+}
+
+// An unknown peak lowers nothing: it is not a peak of zero.
+func TestMissingPeakDoesNotLower(t *testing.T) {
+	in := historyInput(t, 48*time.Hour)
+	set(&in, "max_connections", "1000")
+	setMetrics(&in, map[string]float64{"status.Max_used_connections": 100})
+	if _, ok := run(t, in)["max_connections"]; !ok {
+		t.Fatal("no recommendation to begin with")
+	}
+	delete(in.Snapshot.Metrics, "status.Max_used_connections")
+	if got, ok := run(t, in)["max_connections"]; ok {
+		t.Errorf("%+v", got)
+	}
+}
+
+// The warning names the temporary table limit set last.
+func TestHeldBackWarningNamesTheLatestLimit(t *testing.T) {
+	for latest, earlier := range map[string]string{
+		"tmp_table_size":      "max_heap_table_size",
+		"max_heap_table_size": "tmp_table_size",
+	} {
+		in := fixture(t)
+		setChanged(&in, earlier, 2*time.Hour)
+		setChanged(&in, latest, time.Minute)
+		got := strings.Join(rules.Warnings(Name, in), "\n")
+		if !strings.HasPrefix(got, latest+": set (GLOBAL or SESSION) 1m0s ago") {
+			t.Errorf("latest %s: warnings = %q", latest, got)
+		}
+	}
+}
+
+// Under a day of the counters' period at a value is too little, however long
+// the server has been up. A value set at server start is as old as the server,
+// which the window guard judges.
+func TestBriefIsMeasuredByTheCountersPeriod(t *testing.T) {
+	const knob = "thread_cache_size"
+	bad := map[string]float64{"status.Connections": 1e6, "status.Threads_created": 1e6}
+	in := historyInput(t, 30*time.Hour)
+	in.Snapshot.Uptime = 240 * time.Hour
+	setMetrics(&in, bad)
+	setChanged(&in, knob, 3*time.Hour)
+	if got := run(t, in)[knob]; got.Confidence != recommend.ConfidenceLow {
+		t.Errorf("30h history: %+v", got)
+	}
+	for name, in := range map[string]rules.Input{"live": fixture(t), "history": historyInput(t, 3*time.Hour)} {
+		in.Snapshot.Uptime = 3 * time.Hour
+		setMetrics(&in, bad)
+		setChanged(&in, knob, 3*time.Hour)
+		recs, _ := safety.Apply(rules.Run(Name, in), safety.Context{Catalog: in.Catalog, Version: in.Version,
+			Host: in.HostInfo, Uptime: max(in.Snapshot.Uptime, in.Snapshot.Covered), Window: in.Snapshot.Covered})
+		for _, r := range recs {
+			if r.Knob == knob && r.Confidence != recommend.ConfidenceLow {
+				t.Errorf("%s, restarted 3h ago: %+v", name, r)
+			}
+		}
+		if len(recs) == 0 {
+			t.Errorf("%s, restarted 3h ago: nothing recommended", name)
 		}
 	}
 }
@@ -448,7 +518,8 @@ func TestConfidenceCountsWhatWasSeenOfTheValue(t *testing.T) {
 		return map[string]rules.Input{"live": live, "history": history}
 	}
 	for age, want := range map[time.Duration]recommend.Confidence{
-		3 * time.Hour: recommend.ConfidenceLow, 2 * day: recommend.ConfidenceHigh,
+		3 * time.Hour: recommend.ConfidenceLow, 23 * time.Hour: recommend.ConfidenceLow,
+		25 * time.Hour: recommend.ConfidenceHigh, 2 * day: recommend.ConfidenceHigh,
 	} {
 		for view, in := range tenDays() {
 			setMetrics(&in, all(1e6))
@@ -498,12 +569,17 @@ func TestCurrentConfigChangeTimes(t *testing.T) {
 // SET SESSION from any connection moves SET_TIME, which must not silence the
 // rule while the global value is still the default.
 func TestSessionSetIsNotAChange(t *testing.T) {
+	limits := []string{"tmp_table_size", "max_heap_table_size"}
 	in := report(t, func(q *canned) {
-		aged(int64(1))(q)
-		q.results[variablesSQL] = append(q.results[variablesSQL], variable("tmp_table_size", "16777216"))
+		for _, name := range limits {
+			q.results[variableAgesSQL] = append(q.results[variableAgesSQL], map[string]any{"name": name, "age": int64(1)})
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable(name, "16777216"))
+		}
 	})
-	if _, ok := in.Config.Settings["tmp_table_size"+changedAtSuffix]; ok {
-		t.Error("marked as changed")
+	for _, name := range limits {
+		if _, ok := in.Config.Settings[name+changedAtSuffix]; ok {
+			t.Errorf("%s marked as changed", name)
+		}
 	}
 	if got := rules.Warnings(Name, in); len(got) != 0 {
 		t.Errorf("warnings = %q", got)

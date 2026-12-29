@@ -298,7 +298,7 @@ func poolRec(recs []recommend.Recommendation) *recommend.Recommendation {
 	return &recs[i]
 }
 
-var aboveNote = regexp.MustCompile(`both set online and after a restart, above (\d+) MB|half of RAM up to (\d+) MB`)
+var aboveNote = regexp.MustCompile(`both set online and after a restart, above (\d+) MB|of at least half of RAM and 128 MB, above the (\d+) MB target`)
 
 // openRange is the reduction or raise a run is due, and the sizes open to it.
 func (s poolServer) openRange(ramMB int64, recs []recommend.Recommendation) (tooSmall, tooLarge bool, low, high int64) {
@@ -516,82 +516,154 @@ var restartRequest = regexp.MustCompile(`(?:SET PERSIST_ONLY innodb_buffer_pool_
 
 var wantedSize = regexp.MustCompile(`change to ([\d.]+) dropped`)
 
-// followAdvice does what a warning asks and nothing else, and restarts the
-// server: it must then have the size named, which is between the one it ran
-// with and the one wanted, and the next run must give a size, find none due, or
-// have no room for it. unmet reports the one exception: with nothing found to
-// allow the change, a server that loads no persisted settings is asked to keep
-// what it runs with, and the next run says why it still gets no size.
-func followAdvice(base rules.Input, s poolServer, ramMB int64, warnings []string) (msg string, unmet bool) {
-	all := strings.Join(warnings, "\n")
-	if !strings.Contains(all, "restart, then") {
-		return "", false
+// followed is what following the advice to its end took.
+type followed struct {
+	restarts int
+	// unmet is the one exception to a restart that brings a size: with nothing
+	// found to allow the change, a server that loads no persisted settings is
+	// asked to keep what it runs with, and the next run says why it still gets
+	// no size.
+	unmet bool
+	// overBudget counts restarts naming more than the server ran with and more
+	// than the memory budget leaves.
+	overBudget int
+	// overshot counts the excused reversals: a size given before any restart
+	// went past the target, the server keeping none between, so the advice
+	// turns back.
+	overshot int
+}
+
+// followAdvice does what the advice says and nothing else, run after run, until
+// no size is given and no restart asked for. A restart must bring the size
+// named, and no step may turn a raise into a reduction or the other way round.
+// A self-managed server is asked to restart once at most.
+func followAdvice(base rules.Input, s poolServer, ramMB int64, recs []recommend.Recommendation,
+	warnings []string) (f followed, msg string) {
+	start := s
+	tooSmall, _, _, _ := s.openRange(ramMB, recs)
+	changed := false
+	fail := func(format string, args ...any) (followed, string) {
+		return f, fmt.Sprintf(format, args...) + fmt.Sprintf("; now %+v, started as %+v", s, start)
 	}
-	m := restartRequest.FindStringSubmatch(all)
-	if m == nil {
-		return fmt.Sprintf("a restart that does not name all three settings: %q", warnings), false
-	}
-	named := m[1:4]
-	if s.managed {
-		named = m[4:7]
-	}
-	number := func(i int) int64 {
-		v, _ := strconv.ParseInt(named[i], 10, 64)
-		return v
-	}
-	size, chunk, instances := number(0), number(1), number(2)
-	v := s
-	if s.managed {
-		// The provider configures them; persisted values are either not there
-		// or not loaded.
-		v.cfgSize, v.cfgChunk, v.cfgInstances = size, chunk, instances
-		v.resetChunk, v.resetInstances = false, false
-	} else {
-		v.rowSize, v.rowChunk, v.rowInstances, v.resetChunk, v.resetInstances = true, true, true, false, false
-		v.persistSize, v.persistChunk, v.persistInst = size, chunk, instances
-		if m[7] != "" {
-			v.loadOff = false
+	target := int64(max(math.Floor(0.65*float64(ramMB)/128)*128, 128)) * testMiB
+	past := false
+	reverses := func(size int64) bool { return tooSmall && size < s.size || !tooSmall && size > s.size }
+	for step := 0; ; step++ {
+		if step == 40 {
+			return fail("no end to the advice: %q", warnings)
 		}
-		if v.loadOff {
-			return fmt.Sprintf("persisted settings are still not loaded: %q", warnings), false
+		all := strings.Join(warnings, "\n")
+		rec := poolRec(recs)
+		restarted := false
+		switch {
+		case rec != nil:
+			mb, err := strconv.ParseFloat(rec.Recommended, 64)
+			if err != nil {
+				return fail("%v", err)
+			}
+			size := int64(mb * float64(testMiB))
+			if reverses(size) {
+				if !past {
+					return fail("%d reverses the direction", size)
+				}
+				f.overshot++
+				tooSmall, past = !tooSmall, false
+			}
+			if f.restarts == 0 && (tooSmall && size > target || !tooSmall && size < target) {
+				past = true
+			}
+			// Set online and kept for the next start.
+			s.size, changed = s.online(size), true
+			if s.managed {
+				s.cfgSize = size
+			} else {
+				s.rowSize, s.persistSize = true, size
+			}
+		case strings.Contains(all, "restart, then"):
+			m := restartRequest.FindStringSubmatch(all)
+			if m == nil {
+				return fail("a restart that does not name all three settings: %q", warnings)
+			}
+			named := m[1:4]
+			if s.managed {
+				named = m[4:7]
+			}
+			number := func(i int) int64 {
+				v, _ := strconv.ParseInt(named[i], 10, 64)
+				return v
+			}
+			size, chunk, instances := number(0), number(1), number(2)
+			if f.restarts++; f.restarts > 1 && !s.managed {
+				return fail("a second restart: %q", warnings)
+			}
+			if reverses(size) {
+				if !past {
+					return fail("%q reverses the direction", warnings)
+				}
+				f.overshot++
+				tooSmall, past = !tooSmall, false
+			}
+			if size > s.size && size > s.room(ramMB, recs) {
+				f.overBudget++
+			}
+			v := s
+			if s.managed {
+				// The provider configures them; persisted values are either not
+				// there or not loaded.
+				v.cfgSize, v.cfgChunk, v.cfgInstances = size, chunk, instances
+				v.resetChunk, v.resetInstances = false, false
+			} else {
+				v.rowSize, v.rowChunk, v.rowInstances, v.resetChunk, v.resetInstances = true, true, true, false, false
+				v.persistSize, v.persistChunk, v.persistInst = size, chunk, instances
+				if m[7] != "" {
+					v.loadOff = false
+				}
+				if v.loadOff {
+					return fail("persisted settings are still not loaded: %q", warnings)
+				}
+				v.cfgChunk, v.cfgInstances = chunk, instances
+			}
+			stored := v.cfgSize
+			if !v.loadOff && v.rowSize {
+				stored = v.persistSize
+			}
+			v = v.start(stored)
+			if v.size != size || v.chunk != chunk || v.instances != instances {
+				return fail("%q restarts with %d, %d x %d", warnings, v.size, v.chunk, v.instances)
+			}
+			if w := wantedSize.FindStringSubmatch(all); w != nil {
+				mb, _ := strconv.ParseFloat(w[1], 64)
+				wanted := int64(mb * float64(testMiB))
+				if size < min(s.size, wanted) || size > max(s.size, wanted) {
+					return fail("%q names a size outside %d to %d", warnings, s.size, wanted)
+				}
+			}
+			s, changed, restarted = v, false, true
+		default:
+			return f, ""
 		}
-		v.cfgChunk, v.cfgInstances = chunk, instances
-	}
-	stored := v.cfgSize
-	if !v.loadOff && v.rowSize {
-		stored = v.persistSize
-	}
-	v = v.start(stored)
-	if v.size != size || v.chunk != chunk || v.instances != instances {
-		return fmt.Sprintf("%q restarts with %d, %d x %d", warnings, v.size, v.chunk, v.instances), false
-	}
-	if w := wantedSize.FindStringSubmatch(all); w != nil {
-		mb, _ := strconv.ParseFloat(w[1], 64)
-		wanted := int64(mb * float64(testMiB))
-		if size < min(s.size, wanted) || size > max(s.size, wanted) {
-			return fmt.Sprintf("%q names a size outside %d to %d", warnings, s.size, wanted), false
+		asked, before := warnings, s
+		recs, warnings = poolAdvice(base, s, ramMB, changed)
+		var pool []string
+		for _, w := range warnings {
+			if strings.HasPrefix(w, "innodb_buffer_pool_size:") && !strings.Contains(w, "increase dropped") {
+				pool = append(pool, w)
+			}
+		}
+		if restarted && poolRec(recs) == nil && len(pool) > 0 {
+			// Or what could not be read before the restart still cannot be.
+			kept := start.loadOff && !start.managed &&
+				(before.chunk == start.chunk && before.instances == start.instances && f.restarts == 1 ||
+					(start.unread != 0 || start.rowsUnread) && strings.Contains(strings.Join(pool, "\n"), "could not be read"))
+			if !kept {
+				return fail("%q, followed, gives %q", asked, pool)
+			}
+			f.unmet = true
+		}
+		if msg := checkAdvice(s, ramMB, recs, warnings); msg != "" {
+			return fail("%q, followed: %s", asked, msg)
 		}
 	}
-	recs, after := poolAdvice(base, v, ramMB, false)
-	var pool []string
-	for _, w := range after {
-		if strings.HasPrefix(w, "innodb_buffer_pool_size:") && !strings.Contains(w, "increase dropped") {
-			pool = append(pool, w)
-		}
-	}
-	if poolRec(recs) == nil && len(pool) > 0 {
-		// Or what could not be read before the restart still cannot be.
-		asked := s.loadOff && !s.managed && (chunk == s.chunk && instances == s.instances ||
-			(s.unread != 0 || s.rowsUnread) && strings.Contains(strings.Join(pool, "\n"), "could not be read"))
-		if !asked {
-			return fmt.Sprintf("%q, followed, gives %q", warnings, pool), false
-		}
-		unmet = true
-	}
-	if msg := checkAdvice(v, ramMB, recs, after); msg != "" {
-		return fmt.Sprintf("%q, followed by %+v: %s", warnings, v, msg), false
-	}
-	return "", unmet
 }
 
 // The whole grid takes over a minute, so a plain run checks one case in
@@ -650,7 +722,8 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}
 
 	base := fixture(t)
-	var cases, emitted, coarse, fallbacks, failures int
+	var cases, emitted, coarse, fallbacks, failures, overBudget, overshot int
+	var restarts [2][4]int // self-managed and managed, by restarts asked for
 	full := os.Getenv("TP_TUNER_FULL_POOL_GRID") != ""
 	// Apart from the generator of the cases, so that both runs see the same ones.
 	sample := rand.New(rand.NewPCG(3, 4))
@@ -668,10 +741,18 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 		}
 		msg := checkAdvice(s, ramMB, recs, warnings)
 		if msg == "" {
-			var unmet bool
-			if msg, unmet = followAdvice(base, s, ramMB, warnings); unmet {
+			var f followed
+			f, msg = followAdvice(base, s, ramMB, recs, warnings)
+			if f.unmet {
 				fallbacks++
 			}
+			overBudget += f.overBudget
+			overshot += f.overshot
+			managed := 0
+			if s.managed {
+				managed = 1
+			}
+			restarts[managed][min(f.restarts, 3)]++
 		}
 		if msg != "" {
 			if failures++; failures <= 15 {
@@ -802,6 +883,8 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}
 	t.Logf("%d cases, %d sizes emitted, %d held for coarse steps, %d kept as running and still held, %d failures",
 		cases, emitted, coarse, fallbacks, failures)
+	t.Logf("by restarts asked for (0, 1, 2, more): self-managed %v, managed %v; %d name more than the budget leaves; %d reversals excused",
+		restarts[0], restarts[1], overBudget, overshot)
 	if failures > 0 || emitted < 1000 || coarse < 100 {
 		t.Errorf("%d failures, %d sizes emitted, %d held for coarse steps", failures, emitted, coarse)
 	}

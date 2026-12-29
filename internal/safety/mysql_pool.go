@@ -3,6 +3,7 @@
 package safety
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -99,13 +100,14 @@ func (p MySQLPool) from84() bool     { return knobs.CompareVersion(p.Version, "8
 func (p MySQLPool) loadsPersisted() bool { return p.Setting("persisted_globals_load") != "OFF" }
 
 // persisted is the value the next start takes from mysqld-auto.cnf, applied
-// already or not. A start that does not load persisted settings takes none.
+// already or not. A start that does not load persisted settings takes none. A
+// number too large for an int64 counts as the largest one.
 func (p MySQLPool) persisted(name string) (int64, bool) {
 	if !p.loadsPersisted() {
 		return 0, false
 	}
 	v, err := strconv.ParseInt(p.Setting(name+MySQLPersisted), 10, 64)
-	return v, err == nil
+	return v, err == nil || errors.Is(err, strconv.ErrRange)
 }
 
 // next is what the next start has configured for a variable, zero for nothing:
@@ -165,7 +167,7 @@ func (p MySQLPool) started(size, chunk, instances, quarter int64) (int64, int64,
 	default:
 		instances = max(min(size/chunk/2, quarter, 64), 1)
 	}
-	if chunk*instances > size {
+	if chunk > size/instances { // chunk*instances may overflow
 		chunk = roundUp(roundUp(size, instances)/instances, poolChunkStep)
 	}
 	return roundUp(size, chunk*instances), chunk, instances
@@ -310,11 +312,15 @@ func (p MySQLPool) keptAtStart(size int64) bool {
 		last = max(first, size)
 	}
 	low, high := p.quarters()
-	for c := first; c <= last; c += poolChunkStep {
+	for c := first; ; c += poolChunkStep {
 		for q := low; q <= high; q++ {
 			if p.atStart(size, c, instances, q) != size {
 				return false
 			}
+		}
+		// A persisted chunk size can be the largest int64.
+		if last-c < poolChunkStep {
+			break
 		}
 	}
 	return true
@@ -391,12 +397,22 @@ func (p MySQLPool) restarted(size, chunk, instances int64) MySQLPool {
 			set[name+MySQLPersisted], set[name+".source"] = "", "COMMAND_LINE"
 		}
 	}
+	return p.with(set)
+}
+
+// with is the pool reporting these settings in place of its own.
+func (p MySQLPool) with(set map[string]string) MySQLPool {
 	return MySQLPool{Version: p.Version, Setting: func(name string) string {
 		if v, ok := set[name]; ok {
 			return v
 		}
 		return p.Setting(name)
 	}}
+}
+
+// setTo is the pool after its size was set online.
+func (p MySQLPool) setTo(size int64) MySQLPool {
+	return p.with(map[string]string{poolKnob: strconv.FormatInt(size, 10), MySQLSizeSource: "DYNAMIC"})
 }
 
 // rounded is the running size in whole units, rounded up for a raise to want
@@ -408,43 +424,79 @@ func (p MySQLPool) rounded(unit int64, want float64) int64 {
 	return p.size() / unit * unit
 }
 
-// allowing is the first size, chunk size and number of instances with which a
-// restarted server would be given a size for want: above the size running now
-// for a raise and below it for a reduction, since a restart that only leads
-// back to it is for nothing. The size is the running one, rounded towards want
-// to what the other two keep, and never past it. The running chunk size and
-// number of instances come first.
+// allowing is the size, chunk size and number of instances to restart with so
+// that the next run is given a size for want: above the size running now for a
+// raise and below it for a reduction, since a restart that only leads back to
+// it is for nothing. The size is the running one, rounded towards want to what
+// the other two keep, and never past it; a raise from 1 GB up also tries the
+// smallest such size at which one instance is no longer ambiguous, the only way
+// there for a managed service. Best is the one from which the runs after the
+// restart get closest to where the advice ends, then the one that changes the
+// running size least, then the first of the running chunk size and instances,
+// chunks from 128 MB down and fewer instances. A want at the 2x cap on a change
+// is not the end: a raise goes on to half of RAM, a reduction to 80% of it.
 func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok bool) {
 	running := p.size()
 	raise := want > float64(running)
-	allows := func(chunk, instances int64) bool {
-		size = p.rounded(chunk*instances, want)
-		if size <= 0 || float64(size) < min(float64(running), want) || float64(size) > max(float64(running), want) {
-			return false
-		}
-		if s, c, n := p.started(size, chunk, instances, 0); s != size || c != chunk || n != instances {
-			return false
-		}
-		// A raise that lands on the size wanted below half of RAM leaves the
-		// next run to raise it again, to double or to half of RAM.
-		next := want
-		if raise && float64(size) == want {
-			next = max(want, min(2*want, ram/2))
-		}
-		got := p.restarted(size, chunk, instances).choose(float64(size), next, ram)
-		return got > 0 && got != float64(running) && (got > float64(running)) == raise
+	goal := want
+	switch {
+	case raise && want >= 2*float64(running):
+		goal = max(want, ram/2)
+	// The cap rounds half of an odd number of MB up.
+	case !raise && want < float64(running)/2+poolChunkStep:
+		goal = min(want, 0.8*ram)
 	}
-	if chunk, instances = p.chunk(), p.instances(); allows(chunk, instances) {
-		return size, chunk, instances, true
+	// onwards reports a size further towards the goal than x.
+	onwards := func(next, x float64) bool { return next > 0 && next != x && (next > x) == raise }
+	// wanted is what a run asks for with x running.
+	wanted := func(x float64) float64 {
+		if raise {
+			return max(want, min(2*x, goal))
+		}
+		return goal
 	}
-	for instances = p.instances(); instances > 0; instances /= 2 {
-		for chunk = poolChunk; chunk >= 8<<20; chunk /= 2 {
-			if allows(chunk, instances) {
-				return size, chunk, instances, true
+	var miss, change float64
+	try := func(s, c, n int64) {
+		if s <= 0 || float64(s) < min(float64(running), want) || float64(s) > max(float64(running), want) {
+			return
+		}
+		d := math.Abs(float64(s - running))
+		if ok && miss == 0 && d >= change {
+			return // no better, and choose is slow
+		}
+		if s2, c2, n2 := p.started(s, c, n, 0); s2 != s || c2 != c || n2 != n {
+			return
+		}
+		after := p.restarted(s, c, n)
+		got := after.choose(float64(s), wanted(float64(s)), ram)
+		if !onwards(got, float64(running)) {
+			return
+		}
+		// The runs after that one set their size online.
+		for {
+			next := after.setTo(int64(got)).choose(got, wanted(got), ram)
+			if !onwards(next, got) {
+				break
 			}
+			got = next
+		}
+		if m := math.Abs(got - goal); !ok || m < miss || m == miss && d < change {
+			size, chunk, instances, ok, miss, change = s, c, n, true, m, d
 		}
 	}
-	return 0, 0, 0, false
+	candidate := func(c, n int64) {
+		try(p.rounded(c*n, want), c, n)
+		if raise && want >= poolOneInstance {
+			try(roundUp(max(running, poolOneInstance+c), c*n), c, n)
+		}
+	}
+	candidate(p.chunk(), p.instances())
+	for n := p.instances(); n > 0; n /= 2 {
+		for c := int64(poolChunk); c >= 8<<20; c /= 2 {
+			candidate(c, n)
+		}
+	}
+	return size, chunk, instances, ok
 }
 
 // advice words the request to configure a pool. It names all three settings,
@@ -515,13 +567,9 @@ func (p MySQLPool) held(current, want, ram float64) string {
 		}
 		return none
 	}
-	switch {
-	case cause != "":
-	// With the running two named, what is configured was in the way.
-	case chunk == p.chunk() && instances == p.instances():
-		cause = "the settings the next start takes do not allow it"
-	default:
-		cause = "the running " + chunkVariable + " and " + instancesVariable + " do not allow it"
+	if cause == "" {
+		cause = "the " + chunkVariable + " and " + instancesVariable +
+			" the server runs with or would start with do not allow it"
 	}
 	return cause + ": " + p.advice(size, chunk, instances, "")
 }

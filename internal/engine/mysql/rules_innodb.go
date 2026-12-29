@@ -69,7 +69,7 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		evidence:   []recommend.Evidence{ramFact(in)},
 	}
 	if want > target {
-		p.notes = []string{fmt.Sprintf("the server keeps no size from half of RAM up to %.0f MB; this is the smallest it keeps above that", target)}
+		p.notes = []string{fmt.Sprintf("this is the smallest size the server keeps of at least half of RAM and 128 MB, above the %.0f MB target", target)}
 	}
 	if want < target {
 		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+

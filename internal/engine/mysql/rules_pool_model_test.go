@@ -524,9 +524,6 @@ type followed struct {
 	// asked to keep what it runs with, and the next run says why it still gets
 	// no size.
 	unmet bool
-	// overBudget counts restarts naming more than the server ran with and more
-	// than the memory budget leaves.
-	overBudget int
 	// overshot counts the excused reversals: a size given before any restart
 	// went past the target, the server keeping none between, so the advice
 	// turns back.
@@ -689,8 +686,8 @@ func followAdvice(base rules.Input, s poolServer, ramMB int64, recs []recommend.
 				f.overshot++
 				tooSmall, past = !tooSmall, false
 			}
-			if size > s.size && size > s.room(ramMB, recs) {
-				f.overBudget++
+			if size > max(s.size, s.room(ramMB, recs)) {
+				return fail("%q names more than runs and than the budget leaves", warnings)
 			}
 			if instances < s.instances && f.fewer == nil {
 				f.fewer = &restartPoint{s: s, recs: recs, warnings: warnings, before: f.restarts - 1}
@@ -794,7 +791,7 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}
 
 	base := fixture(t)
-	var cases, emitted, coarse, fallbacks, failures, overBudget, overshot, fewer int
+	var cases, emitted, coarse, fallbacks, failures, overshot, fewer int
 	var restarts [2][4]int // self-managed and managed, by restarts asked for
 	full := os.Getenv("TP_TUNER_FULL_POOL_GRID") != ""
 	// Apart from the generator of the cases, so that both runs see the same ones.
@@ -822,7 +819,6 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 			if f.unmet {
 				fallbacks++
 			}
-			overBudget += f.overBudget
 			overshot += f.overshot
 			managed := 0
 			if s.managed {
@@ -959,9 +955,9 @@ func TestBufferPoolAgainstServerModel(t *testing.T) {
 	}
 	t.Logf("%d cases, %d sizes emitted, %d held for coarse steps, %d kept as running and still held, %d failures",
 		cases, emitted, coarse, fallbacks, failures)
-	t.Logf("by restarts asked for (0, 1, 2, more): self-managed %v, managed %v; %d name more than the budget leaves; %d reversals excused; "+
+	t.Logf("by restarts asked for (0, 1, 2, more): self-managed %v, managed %v; %d reversals excused; "+
 		"%d name fewer instances, none where the running number would do",
-		restarts[0], restarts[1], overBudget, overshot, fewer)
+		restarts[0], restarts[1], overshot, fewer)
 	if failures > 0 || emitted < 1000 || coarse < 100 {
 		t.Errorf("%d failures, %d sizes emitted, %d held for coarse steps", failures, emitted, coarse)
 	}

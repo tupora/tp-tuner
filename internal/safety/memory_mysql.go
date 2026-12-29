@@ -23,8 +23,9 @@ var mysqlScaled = []string{"innodb_buffer_pool_size", "max_connections"}
 
 // guardMemoryMySQL scales back increases until the MySQL memory budget fits:
 // innodb_buffer_pool_size + max_connections * the session buffers + the memory
-// for temporary tables.
-func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
+// for temporary tables. A buffer pool raise that no size is given for is
+// explained with the room the other settings leave it.
+func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend.Recommendation, warnings []string) {
 	// The TempTable engine, the default, shares one cap. With the MEMORY
 	// engine every connection has its own.
 	memoryEngine := strings.EqualFold(c.Current["internal_tmp_mem_storage_engine"].Value, "MEMORY")
@@ -32,9 +33,24 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 	if memoryEngine {
 		tempKnobs = []string{"tmp_table_size", "max_heap_table_size"}
 	}
+	ratio := c.RAMRatio
+	if ratio <= 0 {
+		ratio = DefaultRAMRatio
+	}
 	// The 2x cap can leave a buffer pool size the server would round up.
-	raised := raisesPool(recs)
-	recs, warnings := guardMySQLPoolSize(recs, c)
+	recs, held := guardMySQLPoolSize(recs, c)
+	// Unbounded until the budget is checked. A restart names no size past room;
+	// later runs have more where a temporary table raise gives way to the pool.
+	room, later := math.Inf(1), math.Inf(1)
+	if held != nil {
+		defer func() {
+			warning := held(room, later)
+			if warning == "" {
+				warning = fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", poolKnob, ratio)
+			}
+			warnings = slices.Insert(warnings, 0, warning)
+		}()
+	}
 	required := slices.Concat(mysqlScaled, mysqlSessionBuffers)
 	budgetKnobs := slices.Concat(required, tempKnobs)
 	touched := slices.ContainsFunc(recs, func(r recommend.Recommendation) bool { return slices.Contains(budgetKnobs, r.Knob) })
@@ -84,10 +100,6 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 		return sum
 	}
 
-	ratio := c.RAMRatio
-	if ratio <= 0 {
-		ratio = DefaultRAMRatio
-	}
 	budget := ratio * float64(c.Host.RAMBytes)
 	// Temporary table limits give way first, as work_mem does for PostgreSQL.
 	// Only the smaller of the two counts, so both are cut to the same value.
@@ -116,13 +128,10 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 			}
 		}
 	}
-	// A raise held back where there is no room at all is for the budget to
-	// explain: nothing done about the pool would give it.
-	if raised && !raisesPool(recs) && total() >= budget {
-		i := slices.IndexFunc(warnings, func(w string) bool { return strings.HasPrefix(w, poolKnob+":") })
-		if i >= 0 {
-			warnings[i] = fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", poolKnob, ratio)
-		}
+	room = budget - (total() - proposed[poolKnob])
+	later = room
+	if memoryEngine {
+		later += proposed["max_connections"] * max(smaller(proposed)-smaller(current), 0)
 	}
 	for _, name := range mysqlScaled {
 		excess := total() - budget
@@ -167,13 +176,4 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) ([]recommend.R
 			total()/(1<<20), budget/(1<<20), ratio, strings.Join(tempKnobs, ", ")))
 	}
 	return recs, warnings
-}
-
-// raisesPool reports whether recs raise the buffer pool size.
-func raisesPool(recs []recommend.Recommendation) bool {
-	return slices.ContainsFunc(recs, func(r recommend.Recommendation) bool {
-		current, _ := amount(r.Current, r.Unit)
-		want, _ := amount(r.Recommended, r.Unit)
-		return r.Knob == poolKnob && want > current
-	})
 }

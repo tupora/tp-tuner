@@ -4,6 +4,7 @@ package safety
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,8 +33,13 @@ func poolContext(t *testing.T, version string, ramMB, sizeMB, chunkMB, instances
 }
 
 func guardPool(c Context, current, proposed int) ([]recommend.Recommendation, []string) {
-	return guardMySQLPoolSize([]recommend.Recommendation{
+	out, held := guardMySQLPoolSize([]recommend.Recommendation{
 		rec("innodb_buffer_pool_size", strconv.Itoa(current), strconv.Itoa(proposed), "MB")}, c)
+	if held == nil {
+		return out, nil
+	}
+	// Without a memory budget.
+	return out, []string{held(math.Inf(1), math.Inf(1))}
 }
 
 const (
@@ -733,6 +739,63 @@ func TestMySQLPoolNoBudgetRoom(t *testing.T) {
 	// With room, the pool's own reason stands.
 	if out, warnings = raise(16384); len(out) != 0 || !contains(warnings, "do not allow it") {
 		t.Errorf("room: %+v %q", out, warnings)
+	}
+}
+
+// A restart names no size past the room the memory budget leaves the pool, and
+// is not asked for where only the budget holds the raise back.
+func TestMySQLPoolSettingsWithinBudget(t *testing.T) {
+	const dropped = "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM"
+	for _, c := range []struct {
+		name                                               string
+		ram, size, chunk, instances, connections, proposed int
+		managed                                            bool
+		want                                               string
+	}{
+		// Room for 629 MB.
+		{"600 MB chunk", 1774, 600, 600, 1, 340, 1152, true, dropped},
+		// Room for 948 MB.
+		{"896 MB pool", 2600, 896, 128, 1, 500, 1664, true, provider(896, 16, 1)},
+		// Room for 1026 MB.
+		{"1 GB pool", 2704, 1024, 128, 1, 500, 1664, true, dropped},
+		// Room for 1218 MB. Configured with chunks of 192 MB, which startup cut.
+		{"8 instances", 2960, 1152, 144, 8, 500, 1920, false, persist(1152, 8, 8)},
+	} {
+		ctx := poolContext(t, "8.0.46", c.ram, c.size, c.chunk, c.instances, file, file, file)
+		if c.managed {
+			ctx = onService(ctx)
+			ctx.Current["persisted_globals_load"] = Setting{Value: "OFF"}
+		}
+		for name, v := range map[string]int{"sort_buffer_size": 256 << 10, "join_buffer_size": 256 << 10,
+			"read_buffer_size": 128 << 10, "read_rnd_buffer_size": 256 << 10, "thread_stack": 1 << 20,
+			"temptable_max_ram": 64 << 20} {
+			ctx.Current[name] = Setting{Value: strconv.Itoa(v), Unit: "B"}
+		}
+		ctx.Current["max_connections"] = Setting{Value: strconv.Itoa(c.connections)}
+		out, warnings := guardMemoryMySQL([]recommend.Recommendation{
+			rec("innodb_buffer_pool_size", strconv.Itoa(c.size), strconv.Itoa(c.proposed), "MB")}, ctx)
+		if len(out) != 0 || len(warnings) != 1 || !contains(warnings, c.want) {
+			t.Errorf("%s: %+v, no %q in %q", c.name, out, c.want, warnings)
+		}
+	}
+}
+
+// With the MEMORY engine a temporary table raise gives way to a later pool
+// raise, so the restart is chosen for the room that leaves.
+func TestMySQLPoolSettingsWithTemporaryTableRaise(t *testing.T) {
+	ctx := poolContext(t, "8.0.46", 32768, 3072, 256, 12, file, file, file)
+	for name, v := range map[string]int{"sort_buffer_size": 256 << 10, "join_buffer_size": 256 << 10,
+		"read_buffer_size": 128 << 10, "read_rnd_buffer_size": 256 << 10, "thread_stack": 1 << 20,
+		"tmp_table_size": 16 << 20, "max_heap_table_size": 16 << 20} {
+		ctx.Current[name] = Setting{Value: strconv.Itoa(v), Unit: "B"}
+	}
+	ctx.Current["max_connections"] = Setting{Value: "1130"}
+	ctx.Current["internal_tmp_mem_storage_engine"] = Setting{Value: "MEMORY"}
+	_, warnings := guardMemoryMySQL([]recommend.Recommendation{
+		rec("innodb_buffer_pool_size", "3072", "6144", "MB"),
+		rec("tmp_table_size", "16", "32", "MB"), rec("max_heap_table_size", "16", "32", "MB")}, ctx)
+	if want := "innodb_buffer_pool_instances = 12, restart"; !contains(warnings, want) {
+		t.Errorf("no %q in %q", want, warnings)
 	}
 }
 

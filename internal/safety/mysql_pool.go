@@ -447,8 +447,9 @@ func (p MySQLPool) rounded(unit int64, want float64) int64 {
 //   - the smaller change of the running size.
 //
 // The goal is want, but a want at the 2x cap on a change is not the end: the
-// advice then goes on to the target of the buffer pool rule.
-func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok bool) {
+// advice then goes on to the target of the buffer pool rule. A raise goes to
+// room at most after the restart, and names no size past limit.
+func (p MySQLPool) allowing(want, limit, ram, room float64) (size, chunk, instances int64, ok bool) {
 	running := p.size()
 	raise := want > float64(running)
 	// The advice ends at goal. Any end from low to high is as good as it.
@@ -456,7 +457,7 @@ func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok
 	target := MySQLPoolTarget(ram/(1<<20)) * (1 << 20)
 	switch {
 	case raise && want >= 2*float64(running):
-		goal = max(want, target)
+		goal = max(want, min(target, room))
 		low, high = max(want, min(ram/2, goal)), goal
 	// The rule rounded its target down to the running multiple: the next run
 	// asks for the target again.
@@ -485,7 +486,7 @@ func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok
 	// A rank orders what can be named, the smaller first.
 	var best []float64
 	try := func(s, c, n int64) {
-		if s <= 0 || float64(s) < min(float64(running), want) || float64(s) > max(float64(running), want) {
+		if s <= 0 || float64(s) < min(float64(running), want) || float64(s) > max(float64(running), limit) {
 			return
 		}
 		change := math.Abs(float64(s - running))
@@ -516,6 +517,11 @@ func (p MySQLPool) allowing(want, ram float64) (size, chunk, instances int64, ok
 			got = next
 		}
 		if !onwards(got, float64(running)) {
+			return
+		}
+		// Under the memory budget a restart for one step of 5% or less would be
+		// followed by others for ever smaller ones.
+		if raise && goal >= room && got-float64(running) <= 0.05*goal {
 			return
 		}
 		rank[0], rank[1] = flag(onwards(due, got)), max(math.Ceil(max(low-got, got-high, 0)/(0.05*goal))-1, 0)
@@ -588,25 +594,40 @@ func (p MySQLPool) unknown(current, want float64) string {
 }
 
 // held says why a change from current to want bytes may have no size, as far
-// as the settings tell, and what to do about it.
-func (p MySQLPool) held(current, want, ram float64) string {
+// as the settings tell, and what to do about it. No size named for a restart
+// raises the pool past room, what the memory budget leaves it now; the runs
+// after it have later. Empty means that only the budget stands in the way.
+func (p MySQLPool) held(current, want, ram, room, later float64) string {
+	wanted, limit := want, want
+	if want > current {
+		// No restart is for a raise there is no room for.
+		if room <= current {
+			return ""
+		}
+		wanted, limit = min(want, later), min(want, room)
+	}
 	cause, restart := p.blocked()
 	if cause == "" {
-		cause = p.unknown(current, want)
+		cause = p.unknown(current, limit)
 	} else if !restart {
 		return cause
 	}
-	size, chunk, instances, ok := p.allowing(want, ram)
+	size, chunk, instances, ok := p.allowing(wanted, limit, ram, later)
 	if !p.loadsPersisted() && p.Setting(MySQLManagedService) == "" {
 		if !ok {
 			chunk, instances = p.chunk(), p.instances()
-			size = p.rounded(chunk*instances, want)
+			size = p.rounded(chunk*instances, limit)
 		}
 		return cause + ": " + p.advice(size, chunk, instances, "turn it ON in the startup options, ") +
 			"; that restart also loads every other setting in performance_schema.persisted_variables, " +
 			"so check those first"
 	}
 	if !ok {
+		if limit < want {
+			if _, _, _, unbounded := p.allowing(want, want, ram, math.Inf(1)); unbounded {
+				return ""
+			}
+		}
 		none := "no " + chunkVariable + " and " + instancesVariable + " were found that allow it"
 		if cause != "" {
 			none = cause + "; " + none
@@ -621,8 +642,10 @@ func (p MySQLPool) held(current, want, ram float64) string {
 }
 
 // guardMySQLPoolSize moves a buffer pool recommendation to a size the server
-// keeps, or takes it out and says why.
-func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
+// keeps, or takes it out and returns what says why, given the room the memory
+// budget leaves the pool, as held takes it. That is empty when only the budget
+// stands in the way.
+func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, func(room, later float64) string) {
 	i := slices.IndexFunc(recs, func(r recommend.Recommendation) bool { return r.Knob == poolKnob })
 	if i < 0 {
 		return recs, nil
@@ -637,9 +660,15 @@ func guardMySQLPoolSize(recs []recommend.Recommendation, c Context) ([]recommend
 	ram := float64(c.Host.RAMBytes)
 	fitted := pool.choose(current, want, ram)
 	if fitted <= 0 {
-		warning := fmt.Sprintf("%s: change to %s dropped, no size within this run's limits is certain to be kept "+
-			"both when set online and after a restart; %s", poolKnob, recs[i].Recommended, pool.held(current, want, ram))
-		return slices.Delete(recs, i, i+1), []string{warning}
+		recommended := recs[i].Recommended
+		return slices.Delete(recs, i, i+1), func(room, later float64) string {
+			why := pool.held(current, want, ram, room, later)
+			if why == "" {
+				return ""
+			}
+			return fmt.Sprintf("%s: change to %s dropped, no size within this run's limits is certain to be kept "+
+				"both when set online and after a restart; %s", poolKnob, recommended, why)
+		}
 	}
 	if fitted != want {
 		recs[i].Recommended = recommend.FormatNumber(fitted / float64(unit))

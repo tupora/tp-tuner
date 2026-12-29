@@ -55,6 +55,7 @@ type InspectResult struct {
 	Topology          Topology
 	ManagedService    string // empty when self-managed
 	MissingPrivileges []Privilege
+	Warnings          []string // what could not be read for another reason than a privilege
 	Uptime            time.Duration
 	Server            Identity // the connected server
 	// Predecessors are the IDs of servers whose data this one continues. Only
@@ -70,6 +71,7 @@ type Level struct {
 	// not record the gauge; zero when there is none.
 	Other time.Time
 	Last  time.Time // the last sample that has the gauge
+	Max   float64   // the highest value of all samples that have it
 }
 
 // Span is a stretch of time between two samples.

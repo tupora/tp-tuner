@@ -156,16 +156,26 @@ func TestTableOpenCacheAcrossAWeek(t *testing.T) {
 
 // B was the primary, then A, then B again, which was restarted before it became
 // a replica. Its low peak is mostly that of the idle replica, so it lowers
-// max_connections only once B has been back for long enough.
+// max_connections only once B has been back for long enough, and not below what
+// B needed before, if the snapshots show that.
 func TestPeakAfterAFailback(t *testing.T) {
-	for back, lowered := range map[int]bool{1: false, 23: false, 24: true} {
+	for _, c := range []struct {
+		back    int // hours
+		before  float64
+		lowered bool
+	}{
+		{1, 600, false}, {24, 600, false},
+		// A quiet time before says nothing against lowering.
+		{1, 20, false}, {23, 20, false}, {24, 20, true},
+	} {
+		back := c.back
 		in := fixture(t)
 		end := in.Snapshot.CollectedAt
 		connected := engine.Identity{ID: serverUUID, Endpoint: "db:3306", Role: engine.RolePrimary}
 		s := history.Series{Kinds: engine.MetricKinds(Name)}
 		for ago := 167; ago >= 0; ago-- {
 			sample := history.Sample{At: end.Add(-time.Duration(ago) * time.Hour), Server: connected}
-			peak := 600.
+			peak := c.before
 			switch {
 			case ago > back && ago < 50:
 				sample.Server.ID = "old"
@@ -176,7 +186,8 @@ func TestPeakAfterAFailback(t *testing.T) {
 			default:
 				sample.Uptime = time.Duration(1000-ago) * time.Hour
 			}
-			sample.Metrics = map[string]float64{"status.Max_used_connections": peak}
+			sample.Metrics = map[string]float64{"status.Max_used_connections": peak,
+				"status.Connection_errors_max_connections": 0}
 			s.Samples = append(s.Samples, sample)
 		}
 		kept, _, _ := history.FilterServer(s, connected, []string{"old"})
@@ -186,8 +197,8 @@ func TestPeakAfterAFailback(t *testing.T) {
 		}
 		in.Snapshot = a.View()
 		set(&in, "max_connections", "1000")
-		if rec, ok := run(t, in)["max_connections"]; ok != lowered {
-			t.Errorf("back for %dh: lowered %v to %q", back, ok, rec.Recommended)
+		if rec, ok := run(t, in)["max_connections"]; ok != c.lowered {
+			t.Errorf("back for %dh, peak %v before: lowered %v to %q", back, c.before, ok, rec.Recommended)
 		}
 		if got := rules.SourceWindows(Name, in)[flushSource]; got != time.Duration(back)*time.Hour {
 			t.Errorf("back for %dh: window %v", back, got)

@@ -53,8 +53,10 @@ FROM performance_schema.events_waits_summary_global_by_event_name`
 FROM performance_schema.innodb_redo_log_files`
 )
 
-const performanceSchemaOff = "performance_schema is OFF: statement digests, wait summaries and sys views were not read; " +
-	"set performance_schema=ON in my.cnf and restart to get them"
+const (
+	performanceSchemaUnread = "performance_schema is OFF: statement digests, wait summaries, redo log files and sys views were not read; "
+	performanceSchemaOff    = performanceSchemaUnread + selfManagedPerfSchema + " to get them"
+)
 
 type collector struct {
 	name       string
@@ -122,7 +124,8 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	} else if text(row["Value"]) != "ON" {
 		perfSchema = false
 		if !a.performanceSchemaReported {
-			snap.Warnings = append(snap.Warnings, performanceSchemaOff)
+			snap.Warnings = append(snap.Warnings, performanceSchemaUnread+
+				enablePerfSchema(detectManaged(vars, a.host), "to get them"))
 		}
 	}
 

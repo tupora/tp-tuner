@@ -240,6 +240,10 @@ func Analyze(s Series) (Analysis, error) {
 			switch s.Kinds[name] {
 			case engine.MetricGauge:
 				level, ok := a.Levels[name]
+				highest := value
+				if ok {
+					highest = max(level.Max, value)
+				}
 				switch {
 				case !ok:
 					// Another server's value is unknown, which is not the same.
@@ -247,7 +251,7 @@ func Analyze(s Series) (Analysis, error) {
 				case a.Totals[name] != value:
 					level = engine.Level{Since: sample.At, Other: level.Last}
 				}
-				level.Last = sample.At
+				level.Last, level.Max = sample.At, highest
 				a.Totals[name], a.Levels[name] = value, level
 			case engine.MetricCounter:
 				counters[name] = true

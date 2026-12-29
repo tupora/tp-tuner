@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/knobs"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 // fixture is a busy server with default settings on an 8 GB, 4 CPU SSD host.
@@ -26,6 +28,7 @@ func fixture(t *testing.T) rules.Input {
 	settings := map[string]engine.Setting{}
 	for name, value := range map[string]string{
 		"innodb_buffer_pool_size":         "134217728",
+		"innodb_page_size":                "16384",
 		"innodb_redo_log_capacity":        "104857600",
 		"innodb_log_file_size":            "50331648",
 		"innodb_log_files_in_group":       "2",
@@ -42,6 +45,17 @@ func fixture(t *testing.T) rules.Input {
 	} {
 		settings[name] = engine.Setting{Value: value}
 	}
+	for _, source := range []string{safety.MySQLSizeSource, safety.MySQLChunkSource, safety.MySQLInstancesSource} {
+		settings[source] = engine.Setting{Value: "COMPILED"}
+	}
+	// The thread counts of a server with up to 9 CPUs.
+	for name, source := range map[string]string{
+		"innodb_read_io_threads":       safety.MySQLReadIOSource,
+		"innodb_parallel_read_threads": safety.MySQLParallelSource,
+	} {
+		settings[name], settings[source] = engine.Setting{Value: "4"}, engine.Setting{Value: "COMPILED"}
+	}
+	settings[safety.MySQLPersistedRead] = engine.Setting{Value: "yes"}
 	for _, name := range byteVariables {
 		if s, ok := settings[name]; ok {
 			s.Unit = "B"
@@ -181,6 +195,13 @@ func TestBufferPoolRule(t *testing.T) {
 		{name: "above target", knob: knob, edit: settings(knob, "6442450944")}, // 6 GB, 75%
 		{name: "too large", knob: knob, want: "5120", conf: recommend.ConfidenceMedium,
 			edit: settings(knob, "7516192768")}, // 7 GB
+		// Free pages spare a raise only: the memory is still needed elsewhere.
+		{name: "too large with free pages", knob: knob, want: "5120", conf: recommend.ConfidenceMedium,
+			edit: func(in *rules.Input) {
+				settings(knob, "7516192768")(in)
+				metrics(map[string]float64{"status.Innodb_buffer_pool_pages_free": 4096,
+					"status.Innodb_buffer_pool_pages_total": 8192})(in)
+			}},
 		{name: "without RAM", knob: knob, edit: func(in *rules.Input) { in.HostInfo.RAMBytes = 0 }},
 	})
 
@@ -372,10 +393,60 @@ func TestIOCapacityRules(t *testing.T) {
 	}
 }
 
+// A lower capacity would slow flushing that is already behind.
+func TestIOCapacityNotLoweredWhileFlushingIsBehind(t *testing.T) {
+	const io = "innodb_io_capacity"
+	hdd := func(name string, value float64) func(*rules.Input) {
+		return func(in *rules.Input) {
+			in.HostInfo.Storage = hostinfo.StorageHDD
+			set(in, io, "10000")
+			setMetrics(in, map[string]float64{name: value})
+		}
+	}
+	unknown := func(name string) func(*rules.Input) {
+		return func(in *rules.Input) {
+			hdd("status.Innodb_buffer_pool_wait_free", 0)(in)
+			delete(in.Snapshot.Metrics, name)
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "keeping up", knob: io, want: "200", edit: hdd("status.Innodb_buffer_pool_wait_free", 0)},
+		{name: "waits", knob: io, edit: hdd("status.Innodb_buffer_pool_wait_free", 1)},
+		{name: "dirty pages", knob: io, edit: hdd("status.Innodb_buffer_pool_pages_dirty", 5000)},
+		{name: "waits unknown", knob: io, edit: unknown("status.Innodb_buffer_pool_wait_free")},
+		{name: "dirty pages unknown", knob: io, edit: unknown("status.Innodb_buffer_pool_pages_dirty")},
+		{name: "total pages unknown", knob: io, edit: unknown("status.Innodb_buffer_pool_pages_total")},
+	})
+}
+
+// Aurora's storage is not InnoDB's, which has no flushing to pace there.
+func TestIOCapacityNotOnAurora(t *testing.T) {
+	aurora := settings("aurora_version", "3.05.2")
+	checkRules(t, []ruleCase{
+		{name: "capacity", knob: "innodb_io_capacity", edit: aurora},
+		{name: "max", knob: "innodb_io_capacity_max", edit: aurora},
+	})
+}
+
 func TestRulesApplyFrom80(t *testing.T) {
 	in := fixture(t)
 	in.Version = "5.7.44"
 	if got := run(t, in); len(got) != 0 {
 		t.Fatalf("recommendations for 5.7: %+v", got)
+	}
+}
+
+// A size above the target is named in the note, as the guardrails may still
+// change the recommended one.
+func TestBufferPoolNoteNamesTheSizeAboveTarget(t *testing.T) {
+	in := fixture(t)
+	in.HostInfo.RAMBytes = 2560 * mib
+	set(&in, "innodb_buffer_pool_size", "3221225472")
+	set(&in, "innodb_buffer_pool_instances", "8")
+	set(&in, safety.MySQLInstancesSource, "COMMAND_LINE")
+	const want = "2048 MB is the smallest size the server keeps of at least half of RAM and 128 MB, above the 1664 MB target"
+	recs := bufferPoolSize(in)
+	if len(recs) != 1 || recs[0].Recommended != "2048" || !slices.Equal(recs[0].Notes, []string{want}) {
+		t.Errorf("recs = %+v", recs)
 	}
 }

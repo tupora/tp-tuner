@@ -558,21 +558,27 @@ func TestCurrentConfigChangeTimes(t *testing.T) {
 	const tmp = "tmp_table_size" + changedAtSuffix
 	for name, c := range map[string]struct {
 		age     any
+		uptime  string
 		want    time.Time
 		context string
 	}{
-		"set":         {"90.500000", serverNow.Add(-90500 * time.Millisecond), "1m31s"},
-		"option file": {nil, serverNow.Add(-72 * time.Hour), "72h0m0s"},
+		"set":         {"90.500000", "259200", serverNow.Add(-90500 * time.Millisecond), "1m31s"},
+		"option file": {nil, "259200", serverNow.Add(-72 * time.Hour), "72h0m0s"},
 		// SET PERSIST_ONLY takes effect at the start, whenever it was run.
-		"persisted before the start": {"864000.0", serverNow.Add(-72 * time.Hour), "72h0m0s"},
+		"persisted before the start": {"864000.0", "259200", serverNow.Add(-72 * time.Hour), "72h0m0s"},
+		// Uptime 0 is the first second, not an unknown start.
+		"just started": {nil, "0", serverNow.Add(-time.Second), "1s"},
 	} {
-		got := report(t, aged(c.age)).Config.Settings[tmp]
+		got := report(t, func(q *canned) {
+			aged(c.age)(q)
+			q.results[uptimeSQL] = rows{variable("Uptime", c.uptime)}
+		}).Config.Settings[tmp]
 		want := engine.Setting{Value: c.want.Format(time.RFC3339Nano), Context: c.context}
 		if got != want {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
 	}
-	unreadable := report(t, func(q *canned) { q.errs[variableAgesSQL] = errors.New("denied") })
+	unreadable := report(t, func(q *canned) { q.errs[variableAgesSQL] = errDenied })
 	if got, ok := unreadable.Config.Settings[tmp]; ok {
 		t.Errorf("unreadable: %+v", got)
 	}
@@ -659,7 +665,7 @@ func TestRedoCapacityIsReadLive(t *testing.T) {
 
 // The text for an unknown role must not speak of a group outside one.
 func TestInspectUnknownRoleText(t *testing.T) {
-	denied := errors.New("command denied")
+	denied := errDenied
 	for group, want := range map[string]bool{"": false, "g": true} {
 		q := server("8.4.3")
 		q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", group))

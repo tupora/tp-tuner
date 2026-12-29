@@ -24,6 +24,9 @@ import (
 
 type rows = []map[string]any
 
+// errDenied is how the server refuses a query for lack of a privilege.
+var errDenied error = &mysqldriver.MySQLError{Number: 1142, Message: "command denied"}
+
 // canned answers queries by their exact SQL.
 type canned struct {
 	results map[string]rows
@@ -82,7 +85,11 @@ func server(version string) *canned {
 		poolSourcesSQL: {
 			{"name": "innodb_buffer_pool_chunk_size", "source": "COMPILED"},
 			{"name": "innodb_buffer_pool_instances", "source": "COMPILED"},
+			{"name": "innodb_buffer_pool_size", "source": "COMPILED"},
+			{"name": "innodb_read_io_threads", "source": "COMPILED"},
+			{"name": "innodb_parallel_read_threads", "source": "COMPILED"},
 		},
+		poolPersistedSQL: {},
 		variableAgesSQL:  {},
 		persistedSQL:     {},
 		setStatementsSQL: {},
@@ -219,6 +226,9 @@ func TestCurrentConfig(t *testing.T) {
 		"max_heap_table_size":       {Value: "16777216", Unit: "B"},
 		safety.MySQLInstancesSource: {Value: "COMPILED"},
 		safety.MySQLChunkSource:     {Value: "COMPILED"},
+		safety.MySQLSizeSource:      {Value: "COMPILED"},
+		safety.MySQLReadIOSource:    {Value: "COMPILED"},
+		safety.MySQLParallelSource:  {Value: "COMPILED"},
 	} {
 		if c.Settings[name] != want {
 			t.Errorf("%s = %+v, want %+v", name, c.Settings[name], want)
@@ -228,7 +238,7 @@ func TestCurrentConfig(t *testing.T) {
 
 func TestCurrentConfigWithoutInstancesSource(t *testing.T) {
 	q := server("8.0.36")
-	q.errs[poolSourcesSQL] = errors.New("command denied")
+	q.errs[poolSourcesSQL] = errDenied
 	c, err := adapter(q).CurrentConfig(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -266,15 +276,15 @@ func TestInspectReplicaCountUnknown(t *testing.T) {
 	}
 	for name, edit := range map[string]func(*canned){
 		"performance_schema off": func(q *canned) { q.results[variablesSQL] = rows{variable("performance_schema", "OFF")} },
-		"query fails":            func(q *canned) { q.errs[replicasSQL] = errors.New("command denied") },
+		"query fails":            func(q *canned) { q.errs[replicasSQL] = errDenied },
 	} {
 		if got, _ := detail(edit); !strings.Contains(got, "replica count") || !strings.Contains(got, "unknown") {
 			t.Errorf("%s: details = %q", name, got)
 		}
 	}
 	_, names := detail(func(q *canned) {
-		q.errs[replicasSQL] = errors.New("command denied")
-		q.errs[digestsProbeSQL] = errors.New("command denied")
+		q.errs[replicasSQL] = errDenied
+		q.errs[digestsProbeSQL] = errDenied
 	})
 	if !slices.Equal(names, []string{"SELECT on performance_schema"}) {
 		t.Errorf("one line expected, got %v", names)
@@ -337,7 +347,7 @@ func TestInspect(t *testing.T) {
 }
 
 func TestInspectRole(t *testing.T) {
-	denied := errors.New("command denied")
+	denied := errDenied
 	cases := []struct {
 		name    string
 		version string
@@ -387,7 +397,7 @@ func TestInspectRole(t *testing.T) {
 }
 
 func TestInspectGroupReplication(t *testing.T) {
-	denied := errors.New("command denied")
+	denied := errDenied
 	member := func(role string) func(*canned) {
 		return func(q *canned) { q.results[memberRoleSQL] = rows{{"role": role}} }
 	}
@@ -452,7 +462,7 @@ func privilegeNames(res engine.InspectResult) []string {
 }
 
 func TestInspectMissingPrivileges(t *testing.T) {
-	denied := errors.New("access denied")
+	denied := errDenied
 	q := server("8.4.3")
 	q.errs[processProbeSQL] = denied
 	q.errs[waitsProbeSQL] = denied
@@ -473,6 +483,14 @@ func TestInspectMissingPrivileges(t *testing.T) {
 		}
 	}
 
+	// variables_info and persisted_variables need no grant, so the times
+	// settings were changed are still read. Only the statement digests, which
+	// tell a SET GLOBAL to the default from a SET SESSION, need it.
+	const unread = "statement digests, wait summaries, redo log files and sys views are not read without it, " +
+		"so a temporary table limit at its default counts as changed even after only a SET SESSION, "
+	if detail := got.MissingPrivileges[1].Detail; !strings.HasPrefix(detail, unread) {
+		t.Errorf("performance_schema detail = %q, want the prefix %q", detail, unread)
+	}
 	// With performance_schema off, its grants are not reported too.
 	q.results[variablesSQL] = rows{variable("performance_schema", "OFF")}
 	got, err = adapter(q).Inspect(context.Background())
@@ -806,7 +824,7 @@ func TestMissingGrantsReportedOnce(t *testing.T) {
 
 // S9: the sys view also needs performance_schema, which is not the sys grant.
 func TestInspectSysGrant(t *testing.T) {
-	denied := errors.New("denied")
+	denied := errDenied
 	q := server("8.4.3")
 	for _, query := range []string{digestsProbeSQL, sysProbeSQL} {
 		q.errs[query] = denied
@@ -857,7 +875,7 @@ func TestEndpoint(t *testing.T) {
 // Inspect and Collect must name the server alike, or every snapshot would be
 // left out as another server's.
 func TestIdentity(t *testing.T) {
-	denied := errors.New("command denied")
+	denied := errDenied
 	for name, c := range map[string]struct {
 		edit func(*canned)
 		role string
@@ -964,4 +982,122 @@ func TestOpenKeepsTheAddressAndTheConnection(t *testing.T) {
 		t.Error("the connection still works after abort")
 	}
 	_ = a.Close()
+}
+
+// A probe can fail for another reason than a privilege, such as a timeout: that
+// calls for no grant.
+func TestInspectFailedProbes(t *testing.T) {
+	timeout := errors.New("timeout\ndetail")
+	const role = "the role of this group replication member, which may be a secondary"
+	for _, c := range []struct {
+		name     string
+		failing  []string // with a timeout
+		denied   []string // for lack of a privilege
+		grouped  bool
+		warnings []string
+	}{
+		{name: "PROCESS", failing: []string{processProbeSQL}, warnings: []string{"InnoDB metrics"}},
+		{name: "digests", failing: []string{digestsProbeSQL}, warnings: []string{"statement digests and wait summaries"}},
+		{name: "waits", failing: []string{waitsProbeSQL}, warnings: []string{"statement digests and wait summaries"}},
+		{name: "sys", failing: []string{sysProbeSQL, sysGrantProbeSQL}, warnings: []string{"memory usage"}},
+		{name: "sys view alone", failing: []string{sysProbeSQL}, warnings: []string{"memory usage"}},
+		// The refused view alone calls for no grant: the check of the grant says.
+		{name: "sys view refused, grant unchecked", denied: []string{sysProbeSQL}, failing: []string{sysGrantProbeSQL},
+			warnings: []string{"memory usage"}},
+		{name: "replica count", failing: []string{replicasSQL}, warnings: []string{"the replica count (not zero)"}},
+		{name: "replication", failing: []string{replicationSQL, replicaStatusSQL},
+			warnings: []string{"the replication status"}},
+		{name: "replication in a group", failing: []string{replicationSQL, replicaStatusSQL}, grouped: true,
+			warnings: []string{"the replication status", role}},
+		{name: "members", failing: []string{memberRoleSQL}, grouped: true, warnings: []string{role}},
+	} {
+		q := server("8.4.3")
+		if c.grouped {
+			q.results[variablesSQL] = append(q.results[variablesSQL], variable("group_replication_group_name", "g"))
+		}
+		for _, query := range c.failing {
+			q.errs[query] = timeout
+		}
+		for _, query := range c.denied {
+			q.errs[query] = errDenied
+		}
+		var want []string
+		for _, source := range c.warnings {
+			want = append(want, "could not read "+source+": timeout")
+		}
+		res, err := adapter(q).Inspect(context.Background())
+		if err != nil || len(res.MissingPrivileges) != 0 || !slices.Equal(res.Warnings, want) {
+			t.Errorf("%s: %+v, %q, %v, want %q", c.name, res.MissingPrivileges, res.Warnings, err, want)
+		}
+	}
+}
+
+// The canned server answers a query whatever it asks for, so the names the
+// queries ask for are checked here.
+func TestQueriesNameTheirSettings(t *testing.T) {
+	limits := []string{"max_heap_table_size", "tmp_table_size"}
+	for _, c := range []struct {
+		query, format string
+		names         []string
+	}{
+		{poolSourcesSQL, "'%s'", []string{"innodb_buffer_pool_chunk_size", "innodb_buffer_pool_instances",
+			"innodb_buffer_pool_size", "innodb_read_io_threads", "innodb_parallel_read_threads"}},
+		{variableAgesSQL, "'%s'", judgedByRatios},
+		{persistedSQL, "'%s'", limits},
+		{setStatementsSQL, "'%%%s%%'", limits},
+		{memberRoleSQL, "%s AS state", []string{"MEMBER_STATE"}},
+	} {
+		for _, name := range c.names {
+			if !strings.Contains(c.query, fmt.Sprintf(c.format, name)) {
+				t.Errorf("%s is not asked for by %s", name, c.query)
+			}
+		}
+	}
+}
+
+// A member in state ERROR or OFFLINE has no role, and must not pass for the
+// primary. Before group replication starts, the server is not even listed.
+func TestInspectGroupMemberNotOnline(t *testing.T) {
+	const offline = "this server is not online in its replication group"
+	grouped := variable("group_replication_group_name", "g")
+	for name, c := range map[string]struct {
+		grouped bool
+		members rows
+		channel bool // a replication channel of its own
+		role    string
+		warning string
+	}{
+		"error": {true, rows{{"role": "", "state": "ERROR"}}, false, roleUnknown,
+			offline + " (MEMBER_STATE ERROR), so its role is unknown"},
+		"offline": {true, rows{{"role": "", "state": "OFFLINE"}}, false, roleUnknown,
+			offline + " (MEMBER_STATE OFFLINE), so its role is unknown"},
+		"not listed":                   {true, rows{}, false, roleUnknown, offline + ", so its role is unknown"},
+		"not listed, outside a group":  {false, rows{}, false, engine.RolePrimary, ""},
+		"offline with its own channel": {true, rows{{"role": "", "state": "OFFLINE"}}, true, engine.RoleReplica, ""},
+		"online primary":               {true, rows{{"role": "PRIMARY", "state": "ONLINE"}}, false, engine.RolePrimary, ""},
+		"recovering secondary":         {true, rows{{"role": "SECONDARY", "state": "RECOVERING"}}, false, engine.RoleReplica, ""},
+	} {
+		q := server("8.4.3")
+		if c.grouped {
+			q.results[variablesSQL] = append(q.results[variablesSQL], grouped)
+		}
+		q.results[memberRoleSQL] = c.members
+		if c.channel {
+			q.results[replicationSQL] = rows{{"ok": int64(1)}}
+		}
+		var want []string
+		if c.warning != "" {
+			want = []string{c.warning}
+		}
+		a := adapter(q)
+		res, err := a.Inspect(context.Background())
+		if err != nil || res.Server.Role != c.role || res.Topology.Role != c.role ||
+			len(res.MissingPrivileges) != 0 || !slices.Equal(res.Warnings, want) {
+			t.Errorf("%s: %+v, %q, %v", name, res, res.Warnings, err)
+		}
+		snap, err := a.Collect(context.Background())
+		if err != nil || snap.Server.Role != c.role {
+			t.Errorf("%s: Collect = %+v, %v", name, snap.Server, err)
+		}
+	}
 }

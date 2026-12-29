@@ -11,13 +11,19 @@ import (
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 const (
 	variablesSQL = `SHOW GLOBAL VARIABLES`
 
 	poolSourcesSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_SOURCE AS source FROM performance_schema.variables_info
-WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances')`
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances', 'innodb_buffer_pool_size',
+  'innodb_read_io_threads', 'innodb_parallel_read_threads')`
+
+	// poolPersistedSQL reads what the next start will use. No grant is needed.
+	poolPersistedSQL = `SELECT VARIABLE_NAME AS name, VARIABLE_VALUE AS value FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME IN ('innodb_buffer_pool_chunk_size', 'innodb_buffer_pool_instances', 'innodb_buffer_pool_size')`
 
 	redoCapacitySQL = `SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'`
 
@@ -113,11 +119,24 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 		c.Settings[name] = s
 	}
-	// Without them the buffer pool sizing assumes the defaults.
+	// The buffer pool sizing words its advice for a managed service.
+	if service := detectManaged(vars, a.host); service != "" {
+		c.Settings[safety.MySQLManagedService] = engine.Setting{Value: service}
+	}
+	// Without the sources or the persisted values, the buffer pool sizing gives
+	// no size and says so.
 	if rows, err := a.q.Query(ctx, poolSourcesSQL); err == nil {
 		for _, r := range rows {
 			if source := text(r["source"]); source != "" {
 				c.Settings[text(r["name"])+".source"] = engine.Setting{Value: source}
+			}
+		}
+	}
+	if rows, err := a.q.Query(ctx, poolPersistedSQL); err == nil {
+		c.Settings[safety.MySQLPersistedRead] = engine.Setting{Value: "yes"}
+		for _, r := range rows {
+			if value := text(r["value"]); value != "" {
+				c.Settings[text(r["name"])+safety.MySQLPersisted] = engine.Setting{Value: value}
 			}
 		}
 	}
@@ -189,11 +208,12 @@ func (a *Adapter) globalSets(ctx context.Context) (map[string]float64, error) {
 // The server computes the age, so its own clock and time zone do not matter;
 // Context keeps that age for messages. A default or a value from an option file
 // has no time of its own: it has been in effect since the server started, which
-// a history may reach back beyond. The same goes for a persisted value set before the
-// start: SET PERSIST_ONLY only takes effect there, and the server does not say
-// which of the two it was. A history that saw the value earlier knows better.
-// When the ages cannot be read, that is recorded instead, unless Inspect has
-// already named the grant; so is a failure to read how the limits were set.
+// a history may reach back beyond. The same goes for a persisted value set
+// before the start: SET PERSIST_ONLY only takes effect there, and the server
+// does not say which of the two it was. A history that saw the value earlier
+// knows better. When the ages cannot be read, that is recorded instead, unless
+// Inspect has already named the grant; so is a failure to read how the limits
+// were set.
 func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config) {
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {

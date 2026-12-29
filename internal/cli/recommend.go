@@ -158,6 +158,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	for _, p := range info.MissingPrivileges {
 		warnings = append(warnings, fmt.Sprintf("missing %s: %s", p.Name, p.Detail))
 	}
+	warnings = append(warnings, info.Warnings...)
 	if info.Topology.Role == engine.RoleReplica {
 		warnings = append(warnings, "target is a replica: these recommendations apply to this server only, "+
 			"statistics reflect its own read workload, and the primary needs its own run")

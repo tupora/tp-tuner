@@ -3,6 +3,8 @@
 package safety
 
 import (
+	"cmp"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -197,8 +199,19 @@ func mysqlContext(t *testing.T) Context {
 			"read_buffer_size":        {Value: "131072", Unit: "B"},
 			"read_rnd_buffer_size":    {Value: "262144", Unit: "B"},
 			"thread_stack":            {Value: "1048576", Unit: "B"},
+			MySQLSizeSource:           {Value: "COMMAND_LINE"},
+			MySQLChunkSource:          {Value: "COMPILED"},
+			MySQLInstancesSource:      {Value: "COMPILED"},
+			MySQLPersistedRead:        {Value: "yes"},
 		},
 	}
+}
+
+// oneInstance has one instance configured, so that the buffer pool is sized in
+// multiples of the chunk.
+func oneInstance(c Context) Context {
+	c.Current[instancesVariable+MySQLPersisted] = Setting{Value: "1"}
+	return c
 }
 
 func TestMySQLMemoryBudget(t *testing.T) {
@@ -211,7 +224,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	}
 
 	t.Run("fits", func(t *testing.T) {
-		out, warnings := guardMemory(recs("4096", "200"), mysqlContext(t))
+		out, warnings := guardMemory(recs("4096", "200"), oneInstance(mysqlContext(t)))
 		if len(warnings) != 0 || len(out) != 2 || out[0].Recommended != "4096" || len(out[0].Notes) != 0 {
 			t.Fatalf("out = %+v, warnings = %v", out, warnings)
 		}
@@ -220,7 +233,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	t.Run("scaled back", func(t *testing.T) {
 		// 6144 MB budget - 151 * 1.875 MB = 5860.875 MB for the buffer pool, rounded
 		// down to a multiple of the 128 MB chunk.
-		out, warnings := guardMemory(recs("6144", ""), mysqlContext(t))
+		out, warnings := guardMemory(recs("6144", ""), oneInstance(mysqlContext(t)))
 		if len(warnings) != 0 || len(out) != 1 || out[0].Recommended != "5760" ||
 			!contains(out[0].Notes, "reduced to keep memory within 0.75 of RAM") {
 			t.Fatalf("out = %+v, warnings = %v", out, warnings)
@@ -228,7 +241,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	})
 
 	t.Run("dropped", func(t *testing.T) {
-		c := mysqlContext(t)
+		c := oneInstance(mysqlContext(t))
 		c.RAMRatio = 0.05 // 409.6 MB, below 128 MB + 151 * 1.875 MB
 		out, warnings := guardMemory(recs("2048", "1000"), c)
 		if len(out) != 0 {
@@ -245,7 +258,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	})
 
 	t.Run("unknown current value", func(t *testing.T) {
-		c := mysqlContext(t)
+		c := oneInstance(mysqlContext(t))
 		delete(c.Current, "join_buffer_size")
 		out, warnings := guardMemory(recs("6144", ""), c)
 		if len(out) != 1 || len(warnings) != 1 ||
@@ -255,7 +268,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	})
 
 	t.Run("unknown RAM", func(t *testing.T) {
-		c := mysqlContext(t)
+		c := oneInstance(mysqlContext(t))
 		c.Host.RAMBytes = 0
 		if _, warnings := guardMemory(recs("6144", ""), c); !contains(warnings, "host RAM is unknown") {
 			t.Fatalf("warnings = %v", warnings)
@@ -266,7 +279,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 	})
 
 	t.Run("no PostgreSQL knobs", func(t *testing.T) {
-		out, warnings := Apply(recs("256", ""), mysqlContext(t))
+		out, warnings := Apply(recs("256", ""), oneInstance(mysqlContext(t)))
 		if len(out) != 1 || contains(warnings, "work_mem") || contains(warnings, "memory budget") {
 			t.Fatalf("out = %+v, warnings = %v", out, warnings)
 		}
@@ -275,7 +288,7 @@ func TestMySQLMemoryBudget(t *testing.T) {
 
 func TestMySQLMemoryBudgetTemporaryTables(t *testing.T) {
 	contextWith := func(engine string) Context {
-		c := mysqlContext(t)
+		c := oneInstance(mysqlContext(t))
 		if engine != "" {
 			c.Current["internal_tmp_mem_storage_engine"] = Setting{Value: engine}
 		}
@@ -334,23 +347,32 @@ func TestMySQLPool(t *testing.T) {
 	const mib = 1 << 20
 	cases := []struct {
 		name, version, instances, source string
-		cpus                             int
+		readers                          string  // the default thread count of the server
 		want, floor, ceil                float64 // MB
 	}{
 		{name: "8.0 below 1 GB", version: "8.0.46", instances: "1", want: 1000, floor: 896, ceil: 1024},
 		// From 1 GB, 8.0 starts with 8 instances: 1 GB multiples.
 		{name: "8.0 grows past 1 GB", version: "8.0.46", instances: "1", want: 1280, floor: 1024, ceil: 2048},
 		{name: "8.0 with 8 instances shrinks", version: "8.0.46", instances: "8", want: 900, floor: 0, ceil: 1024},
-		{name: "8.0 configured instances", version: "8.0.46", instances: "3", source: "PERSISTED", want: 1280, floor: 1152, ceil: 1536},
+		{name: "8.0 configured instances", version: "8.0.46", instances: "3", source: "COMMAND_LINE", want: 1280, floor: 1152, ceil: 1536},
 		// 8.4 takes a quarter of the CPUs, at most half the chunks.
-		{name: "8.4 with 8 CPUs", version: "8.4.13", instances: "1", source: "COMPILED", cpus: 8, want: 1152, floor: 1024, ceil: 1280},
-		{name: "8.4 with 4 CPUs", version: "8.4.13", instances: "1", cpus: 4, want: 1152, floor: 1152, ceil: 1152},
-		{name: "8.4 with unknown CPUs", version: "8.4.13", instances: "2", want: 1152, floor: 1024, ceil: 1280},
+		{name: "8.4 with 8 CPUs", version: "8.4.13", instances: "1", source: "COMPILED", readers: "4", want: 1152, floor: 1024, ceil: 1280},
+		{name: "8.4 with 4 CPUs", version: "8.4.13", instances: "1", readers: "4", want: 1152, floor: 1024, ceil: 1280},
+		// Without thread counts nothing tells the CPUs: no size from 1 GB up,
+		// and two instances refuse a smaller one.
+		{name: "8.4 with unknown CPUs", version: "8.4.13", instances: "2", want: 1152, floor: 0, ceil: 0},
 	}
 	for _, c := range cases {
-		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: c.source,
-			"innodb_buffer_pool_chunk_size": "134217728"}
-		pool := MySQLPool{Version: c.version, CPUs: c.cpus, Setting: func(n string) string { return settings[n] }}
+		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: cmp.Or(c.source, "COMPILED"),
+			"innodb_buffer_pool_chunk_size": "134217728",
+			MySQLSizeSource:                 "COMMAND_LINE", MySQLChunkSource: "COMPILED", MySQLPersistedRead: "yes"}
+		if c.readers != "" {
+			maps.Copy(settings, map[string]string{
+				"innodb_read_io_threads": c.readers, MySQLReadIOSource: "COMPILED",
+				"innodb_parallel_read_threads": "4", MySQLParallelSource: "COMPILED",
+			})
+		}
+		pool := MySQLPool{Version: c.version, Setting: func(n string) string { return settings[n] }}
 		if floor, ceil := pool.Floor(c.want*mib)/mib, pool.Ceil(c.want*mib)/mib; floor != c.floor || ceil != c.ceil {
 			t.Errorf("%s: %v MB: floor %v ceil %v, want %v and %v", c.name, c.want, floor, ceil, c.floor, c.ceil)
 		}
@@ -385,7 +407,7 @@ func TestMySQLPoolSizeAfterCap(t *testing.T) {
 	if out, warnings := run("1", "576", "5120"); len(out) != 1 || out[0].Recommended != "1024" {
 		t.Errorf("increase: %+v %v", out, warnings)
 	}
-	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, "no size it keeps improves") {
+	if out, warnings := run("8", "1024", "1536"); len(out) != 0 || !contains(warnings, persist(1024, 128, 8)) {
 		t.Errorf("nothing valid: %+v %v", out, warnings)
 	}
 }
@@ -457,12 +479,13 @@ func TestMySQLPoolTruncatedChunk(t *testing.T) {
 		want, floor, ceil float64
 	}{
 		// 96 MB chunks now, 128 MB at the next start: multiples of 384.
-		{instances: "1", chunk: 96, want: 192, floor: 0, ceil: 384},
+		// 96 MB itself is kept: startup cuts the chunk to fit it again.
+		{instances: "1", chunk: 96, want: 192, floor: 96, ceil: 384},
 		{instances: "1", chunk: 96, want: 800, floor: 768, ceil: 3072},
 		// 16 * 96 MB now and 16 * 128 MB at the next start.
-		{instances: "16", source: "COMMAND_LINE", chunk: 96, want: 3072, floor: 0, ceil: 6144},
+		{instances: "16", source: "COMMAND_LINE", chunk: 96, want: 3072, floor: 1536, ceil: 6144},
 	} {
-		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: c.source,
+		settings := map[string]string{"innodb_buffer_pool_instances": c.instances, MySQLInstancesSource: cmp.Or(c.source, "COMPILED"), MySQLSizeSource: "COMMAND_LINE", MySQLPersistedRead: "yes",
 			"innodb_buffer_pool_chunk_size": strconv.Itoa(c.chunk * mib), MySQLChunkSource: "COMPILED"}
 		pool := MySQLPool{Version: "8.0.46", Setting: func(n string) string { return settings[n] }}
 		if floor, ceil := pool.Floor(c.want*mib)/mib, pool.Ceil(c.want*mib)/mib; floor != c.floor || ceil != c.ceil {

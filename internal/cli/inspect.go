@@ -4,6 +4,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -43,11 +44,11 @@ func newInspectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			heading := "Missing privileges:"
 			if len(info.MissingPrivileges) == 0 {
-				_, err = fmt.Fprintln(out, "Missing privileges: none")
-				return err
+				heading += " none"
 			}
-			if _, err := fmt.Fprintln(out, "Missing privileges:"); err != nil {
+			if _, err := fmt.Fprintln(out, heading); err != nil {
 				return err
 			}
 			for _, p := range info.MissingPrivileges {
@@ -55,7 +56,10 @@ func newInspectCmd() *cobra.Command {
 					return err
 				}
 			}
-			return nil
+			if len(info.Warnings) > 0 {
+				_, err = fmt.Fprintf(out, "Warnings:\n  - %s\n", strings.Join(info.Warnings, "\n  - "))
+			}
+			return err
 		},
 	}
 }

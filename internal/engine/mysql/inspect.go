@@ -33,7 +33,7 @@ const (
 
 	replicationSQL = `SELECT 1 AS ok FROM performance_schema.replication_connection_configuration
 WHERE CHANNEL_NAME NOT IN ('group_replication_applier', 'group_replication_recovery') LIMIT 1`
-	memberRoleSQL = `SELECT MEMBER_ROLE AS role FROM performance_schema.replication_group_members
+	memberRoleSQL = `SELECT MEMBER_ROLE AS role, MEMBER_STATE AS state FROM performance_schema.replication_group_members
 WHERE MEMBER_ID = @@server_uuid`
 	// SHOW REPLICA STATUS exists from 8.0.22; 8.4 removed SHOW SLAVE STATUS.
 	replicaStatusSQL = `SHOW REPLICA STATUS`
@@ -77,14 +77,25 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 		a.missingGrants[name] = true
 		res.MissingPrivileges = append(res.MissingPrivileges, engine.Privilege{Name: name, Detail: detail})
 	}
-	// probe reports whether every query can be run.
-	probe := func(queries ...string) bool {
+	// probe returns the first failure to run the queries.
+	probe := func(queries ...string) error {
 		for _, q := range queries {
 			if _, err := a.q.Query(ctx, q); err != nil {
-				return false
+				return err
 			}
 		}
-		return true
+		return nil
+	}
+	// refused reports whether a grant would put err right. Any other failure
+	// is reported as it is.
+	refused := func(source string, err error) bool {
+		if accessDenied(err) {
+			return true
+		}
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not read %s: %s", source, firstLine(err)))
+		}
+		return false
 	}
 
 	var repl replication
@@ -95,7 +106,7 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if row, err := a.one(ctx, gtidSQL); err == nil {
 		res.Predecessors = predecessors(text(row["executed"]), res.Server.ID)
 	}
-	if !repl.statusRead {
+	if !repl.statusRead && refused("the replication status", repl.statusErr) {
 		missing("REPLICATION CLIENT", "needed to tell whether the server is a replica; "+
 			"GRANT REPLICATION CLIENT ON *.* TO the tuning user")
 	}
@@ -103,7 +114,23 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	var unknown []string
 	// Outside a group the missing REPLICATION CLIENT says it all.
 	if res.Server.Role == roleUnknown && repl.grouped {
-		unknown = append(unknown, "the role of this group replication member, which may be a secondary")
+		const role = "the role of this group replication member, which may be a secondary"
+		// Without the replication status the members were not asked.
+		err := repl.membersErr
+		if !repl.statusRead {
+			err = repl.statusErr
+		}
+		if refused(role, err) {
+			unknown = append(unknown, role)
+		}
+	}
+	if repl.offline {
+		state := ""
+		if repl.memberState != "" {
+			state = " (MEMBER_STATE " + repl.memberState + ")"
+		}
+		res.Warnings = append(res.Warnings, "this server is not online in its replication group"+state+
+			", so its role is unknown")
 	}
 	// The threads table is empty without performance_schema, and Replicas has
 	// no value for unknown, so say so beside the zero.
@@ -112,29 +139,31 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 	if countErr == nil && perfSchema {
 		replicas, _ := number(row["replicas"])
 		res.Topology.Replicas = int(replicas)
-	} else if perfSchema {
+	} else if perfSchema && refused("the replica count (not zero)", countErr) {
 		unknown = append(unknown, "the replica count (not zero)")
 	}
 
-	if !probe(processProbeSQL) {
+	if refused("InnoDB metrics", probe(processProbeSQL)) {
 		missing(grantProcess, "InnoDB metrics are not read without it; GRANT PROCESS ON *.* TO the tuning user")
 	}
 	if !perfSchema {
-		missing("performance_schema", "is OFF; set performance_schema=ON in my.cnf and restart "+
-			"to read statement and wait statistics; until then the replica count is unknown")
+		missing("performance_schema", "is OFF; "+enablePerfSchema(detectManaged(vars, a.host),
+			"to read statement and wait statistics")+"; until then the replica count is unknown")
 		// Collect on this adapter need not say it again.
 		a.performanceSchemaReported = true
 	} else {
-		if !probe(digestsProbeSQL, waitsProbeSQL) {
-			detail := "statement digests, wait summaries, redo log files, sys views and the times settings were changed " +
-				"are not read without it"
+		if refused("statement digests and wait summaries", probe(digestsProbeSQL, waitsProbeSQL)) {
+			detail := "statement digests, wait summaries, redo log files and sys views are not read without it, " +
+				"so a temporary table limit at its default counts as changed even after only a SET SESSION"
 			if len(unknown) > 0 {
 				detail += ", and these are unknown: " + strings.Join(unknown, "; ")
 				unknown = nil
 			}
 			missing(grantPerfSchema, detail+"; GRANT SELECT ON performance_schema.* TO the tuning user")
 		}
-		if !probe(sysProbeSQL) && !probe(sysGrantProbeSQL) {
+		// A refusal of the view may be for performance_schema, so the grant on
+		// sys is checked apart.
+		if refused("memory usage", probe(sysProbeSQL)) && refused("memory usage", probe(sysGrantProbeSQL)) {
 			missing(grantSys, "memory usage is not read without it; GRANT SELECT ON sys.* TO the tuning user")
 		}
 	}
@@ -159,15 +188,20 @@ func (a *Adapter) Inspect(ctx context.Context) (engine.InspectResult, error) {
 // time computed from it would wobble by a second and look like a restart in
 // every interval. History compares uptimes instead, with a tolerance.
 //
-// A role that cannot be read is unknown, never primary. An unknown role only matches an unknown role (see Identity.Mismatch). Its
-// samples may come from a secondary, so they are left out once the role can be
-// read, rather than mixed with those of a primary.
+// A role that cannot be read is unknown, never primary. An unknown role only
+// matches an unknown role (see Identity.Mismatch). Its samples may come from a
+// secondary, so they are left out once the role can be read, rather than mixed
+// with those of a primary.
 func (a *Adapter) identity(ctx context.Context, v serverVersion, vars map[string]string) (engine.Identity, replication) {
 	repl := a.role(ctx, v)
 	id := engine.Identity{ID: vars["server_uuid"], Endpoint: a.endpoint, Role: repl.role}
 	repl.grouped = repl.groupChannel || vars["group_replication_group_name"] != ""
-	if repl.grouped && !repl.membersRead && repl.role != engine.RoleReplica {
-		id.Role = roleUnknown
+	if repl.grouped && repl.role != engine.RoleReplica {
+		// Before group replication starts, the server's row has no MEMBER_ID.
+		repl.offline = repl.offline || repl.membersRead && !repl.listed
+		if !repl.membersRead || repl.offline {
+			id.Role = roleUnknown
+		}
 	}
 	return id, repl
 }
@@ -206,6 +240,11 @@ type replication struct {
 	groupChannel bool // a group replication channel was among them
 	grouped      bool // the server is in a replication group
 	membersRead  bool // the group's member table could be read
+	listed       bool // that table has a row for this server
+	offline      bool // the server is not online in its group
+	memberState  string
+	statusErr    error
+	membersErr   error
 }
 
 // role reports whether the server is a primary or a replica, or unknown when
@@ -214,7 +253,8 @@ type replication struct {
 // A replication channel other than group replication's own makes a replica.
 // Group replication has its channels on the primary too, so a group member
 // takes the role the group gives it. That needs SELECT on performance_schema;
-// Inspect says when a member's role is unknown for lack of it.
+// Inspect says when a member's role is unknown for lack of it. A member that
+// the group gives no role, as in state ERROR or OFFLINE, is unknown too.
 func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 	out := replication{role: engine.RolePrimary}
 	rows, err := a.q.Query(ctx, replicationSQL)
@@ -231,7 +271,7 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 		})
 	}
 	if err != nil {
-		out.role = roleUnknown
+		out.role, out.statusErr = roleUnknown, err
 		return out
 	}
 	out.statusRead = true
@@ -241,11 +281,39 @@ func (a *Adapter) role(ctx context.Context, v serverVersion) replication {
 	}
 	// Empty when this server is not in a group.
 	members, err := a.q.Query(ctx, memberRoleSQL)
-	out.membersRead = err == nil
-	if err == nil && len(members) > 0 && text(members[0]["role"]) == "SECONDARY" {
-		out.role = engine.RoleReplica
+	out.membersRead, out.membersErr = err == nil, err
+	if err == nil && len(members) > 0 {
+		out.listed, out.memberState = true, text(members[0]["state"])
+		switch text(members[0]["role"]) {
+		case "PRIMARY":
+		case "SECONDARY":
+			out.role = engine.RoleReplica
+		default:
+			out.role, out.offline = roleUnknown, true
+		}
 	}
 	return out
+}
+
+const selfManagedPerfSchema = "set performance_schema=ON in my.cnf and restart"
+
+// enablePerfSchema says how to turn performance_schema on and what for. A
+// managed service's customers have no my.cnf, and some providers limit which
+// instances should or can run it:
+// https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.BestPractices.Performance.html
+// https://docs.cloud.google.com/sql/docs/mysql/flags#tips-performance-schema
+func enablePerfSchema(service, purpose string) string {
+	if service == "" {
+		return selfManagedPerfSchema + " " + purpose
+	}
+	advice := "turn performance_schema on through the provider (" + service + ") and restart " + purpose
+	switch service {
+	case "Amazon Aurora":
+		advice += " (AWS advises against it on db.t2, db.t3 and db.t4g instances, which may run out of memory)"
+	case "Google Cloud SQL":
+		advice += " (not possible on shared-core instances)"
+	}
+	return advice
 }
 
 // detectManaged recognizes managed services from their variables and host

@@ -29,22 +29,22 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	if !ok || ram <= 0 {
 		return nil
 	}
-	target := max(math.Floor(0.65*ram/128)*128, 128)
-	pool := safety.MySQLPool{Version: in.Version, CPUs: in.HostInfo.CPUs,
+	target := safety.MySQLPoolTarget(ram)
+	pool := safety.MySQLPool{Version: in.Version,
 		Setting: func(name string) string { return in.Config.Settings[name].Value }}
 	// The server rounds the size up, so round down to one it keeps.
 	want := pool.Floor(target*mib) / mib
 	switch {
-	case current < target && pool.InstancesUnknown(target*mib):
-		// The guardrails fit it below 1 GB and say why.
+	case current < target && (pool.InstancesUnknown(target*mib) || want <= current || !differs(current, want)):
+		// The guardrails fit it to a size the server keeps, or say why none
+		// will do.
 		want = target
-	case want < 128 && current > 0.8*ram:
-		// Nothing is kept below the target; the smallest kept size still
-		// shrinks a pool that is too large.
-		want = pool.Ceil(128*mib) / mib
-	}
-	if want < 128 {
-		return nil
+	case current > 0.8*ram && want < max(0.5*ram, 128):
+		// Rather than below half of RAM, the next size above that. Without one
+		// the guardrails judge the change from the target.
+		if want = pool.Ceil(max(0.5*ram, 128)*mib) / mib; want <= 0 || want >= current {
+			want = target
+		}
 	}
 	tooSmall := current < 0.5*ram && want > current && differs(current, want)
 	tooLarge := current > 0.8*ram && want < current
@@ -70,7 +70,9 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		evidence:   []recommend.Evidence{ramFact(in)},
 	}
 	if want > target {
-		p.notes = []string{fmt.Sprintf("the server keeps no size up to %.0f MB; this is the smallest it keeps", target)}
+		p.notes = []string{fmt.Sprintf(
+			"%.0f MB is the smallest size the server keeps of at least half of RAM and 128 MB, above the %.0f MB target",
+			want, target)}
 	}
 	if want < target {
 		p.notes = []string{fmt.Sprintf("rounded down from %.0f MB to a size the server keeps: a multiple of "+
@@ -102,11 +104,17 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	return build(in, p)
 }
 
+// isAurora reports whether the server is Amazon Aurora, whose storage is not
+// InnoDB's: it has no redo log files to size and no flushing to pace.
+func isAurora(in rules.Input) bool {
+	_, ok := in.Config.Settings["aurora_version"]
+	return ok
+}
+
 // redoLogCapacity sizes the redo log to hold one hour of writes. It never
 // shrinks it.
 func redoLogCapacity(in rules.Input) []recommend.Recommendation {
-	// Aurora has no redo log files to size.
-	if _, aurora := in.Config.Settings["aurora_version"]; aurora {
+	if isAurora(in) {
 		return nil
 	}
 	written, ok := metric(in, "status.Innodb_os_log_written")
@@ -199,26 +207,36 @@ func ioProposal(in rules.Input, knob string, current, want float64) proposal {
 	}
 	p.evidence = append(p.evidence, stats...)
 	p.confidence = recommend.ConfidenceMedium
-	dirty, _ := metric(in, "status.Innodb_buffer_pool_pages_dirty")
-	total, _ := metric(in, "status.Innodb_buffer_pool_pages_total")
-	waitFree, _ := metric(in, "status.Innodb_buffer_pool_wait_free")
-	if waitFree > 0 || (total > 0 && dirty/total > 0.5) {
+	// Only a raise gets here with it: ioCapacity withholds a reduction.
+	if flushingBehind(in) {
 		p.confidence = recommend.ConfidenceHigh
 		p.reason += "; flushing is falling behind"
 	}
 	return p
 }
 
+// flushingBehind reports whether the buffer pool shows that flushing does not
+// keep up.
+func flushingBehind(in rules.Input) bool {
+	dirty, _ := metric(in, "status.Innodb_buffer_pool_pages_dirty")
+	total, _ := metric(in, "status.Innodb_buffer_pool_pages_total")
+	waitFree, _ := metric(in, "status.Innodb_buffer_pool_wait_free")
+	return waitFree > 0 || (total > 0 && dirty/total > 0.5)
+}
+
 // ioCapacity matches the background flushing rate to the storage.
 func ioCapacity(in rules.Input) []recommend.Recommendation {
 	want, known := ioTargets[in.HostInfo.Storage]
 	current, ok := setting(in, "innodb_io_capacity")
-	if !known || !ok {
+	if !known || !ok || isAurora(in) {
 		return nil
 	}
 	hdd := in.HostInfo.Storage == hostinfo.StorageHDD
 	raise := !hdd && current < want && differs(current, want)
-	lower := hdd && current > 2000
+	// A reduction needs every counter that could show flushing to be behind.
+	_, seen := values(in.Snapshot.Metrics, "status.Innodb_buffer_pool_wait_free",
+		"status.Innodb_buffer_pool_pages_dirty", "status.Innodb_buffer_pool_pages_total")
+	lower := hdd && current > 2000 && seen && !flushingBehind(in)
 	if !raise && !lower {
 		return nil
 	}
@@ -230,7 +248,7 @@ func ioCapacityMax(in rules.Input) []recommend.Recommendation {
 	target, known := ioTargets[in.HostInfo.Storage]
 	current, ok := setting(in, "innodb_io_capacity_max")
 	want := 2 * target
-	if !known || !ok || current >= want || !differs(current, want) {
+	if !known || !ok || current >= want || !differs(current, want) || isAurora(in) {
 		return nil
 	}
 	return build(in, ioProposal(in, "innodb_io_capacity_max", current, want))

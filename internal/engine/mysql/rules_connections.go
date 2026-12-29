@@ -5,10 +5,10 @@ package mysql
 import (
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -229,12 +229,18 @@ func values(m map[string]float64, names ...string) (v []float64, ok bool) {
 
 // threadRatio is the share of connections that needed a new thread. ok reports
 // that the measured values alone call for a larger cache.
-func threadRatio(s engine.Snapshot) (r ratio, ok bool) {
+func threadRatio(in rules.Input) (r ratio, ok bool) {
+	s := in.Snapshot
 	v, known := values(s.Metrics, "status.Threads_created", "status.Connections", "status.Max_used_connections")
 	created, connections, used := v[0], v[1], v[2]
 	// Counters that reach back to server start include the threads that first
 	// filled the server up to its peak, which no cache avoids. Counters over a
 	// shorter period do not, so the peak says nothing about them.
+	// FLUSH STATUS restarts the peak but not Threads_created. No server filled
+	// up beyond max_connections.
+	if limit, ok := setting(in, "max_connections"); ok && peakWindow(s) < s.Uptime {
+		used = limit
+	}
 	warmUp := s.CounterSpan() >= s.Uptime && created <= used
 	if !known || connections < minEvents || warmUp {
 		return r, false
@@ -273,7 +279,7 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	current, ok := setting(in, "thread_cache_size")
 	limit, okLimit := setting(in, "max_connections")
 	used, _ := metric(in, "status.Max_used_connections")
-	r, triggered := threadRatio(in.Snapshot)
+	r, triggered := threadRatio(in)
 	if !ok || !okLimit || !triggered {
 		return nil
 	}
@@ -325,6 +331,12 @@ func tableOpenCache(in rules.Input) []recommend.Recommendation {
 	// Each open table may need two file descriptors.
 	files, okFiles := setting(in, "open_files_limit")
 	connections, okConn := setting(in, "max_connections")
+	// The same run may raise max_connections.
+	for _, r := range maxConnections(in) {
+		if v, err := strconv.ParseFloat(r.Recommended, 64); err == nil {
+			connections = max(connections, v)
+		}
+	}
 	if okFiles && okConn && files > 0 {
 		if limit := math.Floor((files - 10 - connections) / 2); want > limit {
 			want = limit

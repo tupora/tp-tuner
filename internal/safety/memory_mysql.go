@@ -42,11 +42,16 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 	// Unbounded until the budget is checked. A restart names no size past room;
 	// later runs have more where a temporary table raise gives way to the pool.
 	room, later := math.Inf(1), math.Inf(1)
+	// What else uses the budget, told once it is worked out.
+	others := ""
+	poolDropped := func() string {
+		return fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", poolKnob, ratio) + others
+	}
 	if held != nil {
 		defer func() {
 			warning := held(room, later)
 			if warning == "" {
-				warning = fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", poolKnob, ratio)
+				warning = poolDropped()
 			}
 			warnings = slices.Insert(warnings, 0, warning)
 		}()
@@ -133,6 +138,7 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 	if memoryEngine {
 		later += proposed["max_connections"] * max(smaller(proposed)-smaller(current), 0)
 	}
+	cutAt := -1 // where the warning about the pool goes
 	for _, name := range mysqlScaled {
 		excess := total() - budget
 		if excess <= 0 {
@@ -157,7 +163,12 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		}
 		if fitted <= current[name] {
 			proposed[name] = current[name]
-			warnings = append(warnings, fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", name, ratio))
+			if name == poolKnob {
+				// Worded below, once max_connections has given way too.
+				cutAt = len(warnings)
+			} else {
+				warnings = append(warnings, fmt.Sprintf("%s: increase dropped to keep memory within %g of RAM", name, ratio))
+			}
 			recs = slices.Delete(recs, i, i+1)
 			continue
 		}
@@ -168,6 +179,20 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 			recs[i].Notes = slices.DeleteFunc(recs[i].Notes, func(n string) bool { return n == lossNote })
 		}
 		recs[i].Notes = append(recs[i].Notes, fmt.Sprintf("reduced to keep memory within %g of RAM", ratio))
+	}
+	sessions := proposed["max_connections"] * perConnection() / (1 << 20)
+	if memoryEngine {
+		others = fmt.Sprintf("; max_connections times the session buffers and in-memory temporary tables takes %.0f MB",
+			sessions)
+	} else {
+		others = fmt.Sprintf("; max_connections times the session buffers takes %.0f MB", sessions)
+		// Zero when it could not be read.
+		if all := proposed["temptable_max_ram"]; all > 0 {
+			others += fmt.Sprintf(" and temptable_max_ram %.0f MB", all/(1<<20))
+		}
+	}
+	if cutAt >= 0 {
+		warnings = slices.Insert(warnings, cutAt, poolDropped())
 	}
 	if total() > budget {
 		warnings = append(warnings, fmt.Sprintf(

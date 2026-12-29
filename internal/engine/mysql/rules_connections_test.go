@@ -88,8 +88,8 @@ func TestTableOpenCacheRule(t *testing.T) {
 		{name: "no overflows", knob: knob, edit: metrics(map[string]float64{"status.Table_open_cache_overflows": 0})},
 		{name: "not full", knob: knob, edit: metrics(map[string]float64{"status.Open_tables": 3000})},
 		{name: "few misses", knob: knob, edit: metrics(map[string]float64{"status.Table_open_cache_misses": 50})},
-		// (10161 - 10 - 151) / 2
-		{name: "file limit", knob: knob, want: "5000", edit: settings("open_files_limit", "10161")},
+		// (10161 - 10 - 190) / 2, rounded down: the same run raises max_connections.
+		{name: "file limit", knob: knob, want: "4980", edit: settings("open_files_limit", "10161")},
 		{name: "no room in the file limit", knob: knob, edit: settings("open_files_limit", "5000")},
 	})
 
@@ -413,4 +413,46 @@ func TestMaxConnectionsNotLoweredWithoutRefusedCount(t *testing.T) {
 		{name: "some refused", knob: knob, edit: large(4, true)},
 		{name: "unknown", knob: knob, edit: large(0, false)},
 	})
+}
+
+// FLUSH STATUS restarts the peak but not Threads_created, which still counts
+// the first filling of the server.
+func TestThreadCacheWarmUpAfterAFlush(t *testing.T) {
+	const knob = "thread_cache_size"
+	flushed := func(created float64) func(*rules.Input) {
+		return func(in *rules.Input) {
+			in.Snapshot.Windows = map[string]time.Duration{flushSource: time.Hour}
+			setMetrics(in, map[string]float64{"status.Max_used_connections": 20,
+				"status.Connections": 1000, "status.Threads_created": created})
+		}
+	}
+	checkRules(t, []ruleCase{
+		// Up to max_connections of 151.
+		{name: "may be the first filling", knob: knob, edit: flushed(140)},
+		{name: "more than ever fit", knob: knob, want: "18", edit: flushed(152)},
+		{name: "not flushed", knob: knob, want: "18", edit: metrics(map[string]float64{
+			"status.Max_used_connections": 20, "status.Connections": 1000, "status.Threads_created": 140})},
+	})
+}
+
+// The same run may raise max_connections, whose descriptors the table cache
+// then has to leave free.
+func TestTableOpenCacheCountsTheRaisedConnections(t *testing.T) {
+	const knob = "table_open_cache"
+	in := fixture(t)
+	set(&in, "open_files_limit", "10161")
+	set(&in, "max_connections", "1000")
+	setMetrics(&in, map[string]float64{"status.Max_used_connections": 900})
+	got := run(t, in)
+	// (10161 - 10 - 1250) / 2, rounded down.
+	if got["max_connections"].Recommended != "1250" || got[knob].Recommended != "4450" {
+		t.Errorf("max_connections = %+v, table_open_cache = %+v", got["max_connections"], got[knob])
+	}
+	// A reduction frees nothing until it is applied.
+	setMetrics(&in, map[string]float64{"status.Max_used_connections": 100})
+	got = run(t, in)
+	// (10161 - 10 - 1000) / 2, rounded down.
+	if got["max_connections"].Recommended != "200" || got[knob].Recommended != "4575" {
+		t.Errorf("max_connections = %+v, table_open_cache = %+v", got["max_connections"], got[knob])
+	}
 }

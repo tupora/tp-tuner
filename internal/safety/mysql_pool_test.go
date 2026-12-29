@@ -732,7 +732,8 @@ func TestMySQLPoolNoBudgetRoom(t *testing.T) {
 	}
 	out, warnings := raise(1536)
 	if len(out) != 0 || len(warnings) == 0 ||
-		warnings[0] != "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM" ||
+		warnings[0] != "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM"+
+			"; max_connections times the session buffers takes 283 MB" ||
 		strings.Count(strings.Join(warnings, "\n"), "innodb_buffer_pool_size:") != 1 {
 		t.Errorf("no room: %+v %q", out, warnings)
 	}
@@ -744,6 +745,42 @@ func TestMySQLPoolNoBudgetRoom(t *testing.T) {
 
 // A restart names no size past the room the memory budget leaves the pool, and
 // is not asked for where only the budget holds the raise back.
+func TestMySQLPoolDroppedNamesTheOtherParts(t *testing.T) {
+	const dropped = "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM"
+	// A default server: 151 connections of 1.875 MB and 1 GB of temptable_max_ram.
+	for name, c := range map[string]struct {
+		engine         string
+		maxConnections string // proposed
+		kept           int    // recommendations left
+		want           string
+	}{
+		"TempTable": {"TempTable", "151", 0,
+			dropped + "; max_connections times the session buffers takes 283 MB and temptable_max_ram 1024 MB"},
+		// The amounts are those left after max_connections gave way too.
+		"a connection raise": {"TempTable", "300", 1,
+			dropped + "; max_connections times the session buffers takes 382 MB and temptable_max_ram 1024 MB"},
+		"MEMORY": {"MEMORY", "151", 0,
+			dropped + "; max_connections times the session buffers and in-memory temporary tables takes 2699 MB"},
+	} {
+		ctx := poolContext(t, "8.0.46", 2048, 128, 128, 1, compiled, compiled, compiled)
+		for knob, v := range map[string]int{"sort_buffer_size": 256 << 10, "join_buffer_size": 256 << 10,
+			"read_buffer_size": 128 << 10, "read_rnd_buffer_size": 256 << 10, "thread_stack": 1 << 20,
+			"temptable_max_ram": 1 << 30, "tmp_table_size": 16 << 20, "max_heap_table_size": 16 << 20} {
+			ctx.Current[knob] = Setting{Value: strconv.Itoa(v), Unit: "B"}
+		}
+		ctx.Current["max_connections"] = Setting{Value: "151"}
+		ctx.Current["internal_tmp_mem_storage_engine"] = Setting{Value: c.engine}
+		recs := []recommend.Recommendation{rec("innodb_buffer_pool_size", "128", "1280", "MB")}
+		if c.maxConnections != "151" {
+			recs = append(recs, rec("max_connections", "151", c.maxConnections, ""))
+		}
+		out, warnings := guardMemoryMySQL(recs, ctx)
+		if len(out) != c.kept || len(warnings) == 0 || warnings[0] != c.want {
+			t.Errorf("%s: %+v %q, want %q", name, out, warnings, c.want)
+		}
+	}
+}
+
 func TestMySQLPoolSettingsWithinBudget(t *testing.T) {
 	const dropped = "innodb_buffer_pool_size: increase dropped to keep memory within 0.75 of RAM"
 	for _, c := range []struct {
@@ -1101,7 +1138,8 @@ func TestMySQLPoolNotLoadedNamesNoMoreThanRoom(t *testing.T) {
 			rec("innodb_buffer_pool_size", strconv.Itoa(c.size), strconv.Itoa(c.proposed), "MB")}, ctx)
 		all := strings.Join(warnings, "\n")
 		if c.named == 0 {
-			if want := fmt.Sprintf(dropped, c.ratio); len(out) != 0 || len(warnings) == 0 || warnings[0] != want ||
+			// One connection without session buffers.
+			if want := fmt.Sprintf(dropped, c.ratio) + "; max_connections times the session buffers takes 0 MB"; len(out) != 0 || len(warnings) == 0 || warnings[0] != want ||
 				strings.Contains(all, "SET PERSIST") {
 				t.Errorf("RAM %d MB: %+v %q, want %q", c.ramMB, out, warnings, want)
 			}

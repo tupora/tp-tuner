@@ -89,7 +89,7 @@ func heldBack(in rules.Input) []string {
 		// The server records GLOBAL and SESSION changes alike.
 		warn(latest, " (GLOBAL or SESSION)", r, ok && latest != "", limits...)
 	}
-	r, ok := threadRatio(in.Snapshot)
+	r, ok := threadRatio(in)
 	warn("thread_cache_size", "", r, ok, "thread_cache_size")
 	if size, known := setting(in, "table_open_cache"); known {
 		r, ok = tableRatio(in.Snapshot.Metrics, size)

@@ -68,6 +68,7 @@ Knob, current value, recommended value, unit, reason, evidence (metric, value, w
 - Read-only by default, with least-privilege roles documented per engine.
 - Memory budget check: summed memory knobs must fit within the RAM ratio.
 - A change is capped at 2x per run.
+- A MySQL redo log raise is marked caution and names the disk space the redo log takes after that step. Free disk space cannot be read over SQL, so tp-tuner does not check it.
 - Uptime or window under 24 hours lowers confidence to low and prints a warning. For history sources the covered span takes their place.
 - In a live read, a recommendation resting on a statistics view younger than 24 hours is low, and one resting on a view with an unknown start is at most medium, each with a warning. History reads carry no per-view ages, except that of MySQL's `Max_used_connections`.
 - Durability knobs (`innodb_flush_log_at_trx_commit`, `fsync`, `synchronous_commit`, translog durability) are never changed without `--allow-durability-tradeoffs`.

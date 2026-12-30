@@ -259,6 +259,11 @@ func TestMySQLRulesFire(t *testing.T) {
 			if !hasEvidence(redo, "redo_checkpoint_age") {
 				t.Errorf("no checkpoint age from the status variables: %+v", redo.Evidence)
 			}
+			if notes := strings.Join(redo.Notes, "\n"); redo.Risk != recommend.RiskCaution ||
+				!strings.Contains(notes, "this step puts the redo log at 16 MB on disk, 8 MB more than now") ||
+				!strings.Contains(notes, "has at least 8 MB free beyond what the data needs") {
+				t.Errorf("redo log disk space: risk %s, notes %q", redo.Risk, redo.Notes)
+			}
 
 			// Applied while running, the old counters must not raise them again.
 			execAll(ctx, t, conn, `SET GLOBAL thread_cache_size = 16`, `SET GLOBAL table_open_cache = 200`)

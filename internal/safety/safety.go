@@ -38,9 +38,10 @@ type Context struct {
 
 type guard func([]recommend.Recommendation, Context) ([]recommend.Recommendation, []string)
 
-// Apply runs the guardrails in a fixed order: durability, the 2x cap, the
-// memory budget, the observation window and managed services. The memory
-// budget runs after the cap because the cap can raise a value. recs is not
+// Apply runs the guardrails in a fixed order: durability, the 2x cap, the redo
+// log disk note, the memory budget, the observation window and managed
+// services. The disk note and the memory budget run after the cap because the
+// cap changes the value that is applied, and can raise it. recs is not
 // modified.
 func Apply(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
 	out := slices.Clone(recs)
@@ -48,7 +49,7 @@ func Apply(recs []recommend.Recommendation, c Context) ([]recommend.Recommendati
 		out[i].Notes = slices.Clone(out[i].Notes)
 	}
 	var warnings []string
-	for _, g := range []guard{guardDurability, guardCap, guardMemory, guardWindow, guardManaged} {
+	for _, g := range []guard{guardDurability, guardCap, guardRedoDisk, guardMemory, guardWindow, guardManaged} {
 		var w []string
 		out, w = g(out, c)
 		warnings = append(warnings, w...)

@@ -83,7 +83,8 @@ PostgreSQL and MySQL only. The README lists the files, the grants and the limits
 - The memory budget is checked again for the changes applied now, without the reductions that wait for a restart.
 - All states are read, and compared with those the advice rests on, before the first change; each is read again before its own change. The first failure stops the run, without an automatic rollback.
 - The rollback file is written before the first change, and each change is marked in it before it is made. `rollback` restores the running and the persisted value, and leaves alone a setting that has since changed to a third value.
-- PostgreSQL: nothing is changed while a configuration file has an error or an edit that was not loaded. `rollback` only warns about this.
+- PostgreSQL: `apply` changes nothing while a configuration file has an error or an edit that was not loaded. Because the reload after a restore would activate such an edit, `rollback` refuses too, before it changes anything, and also when it cannot check. Only `postgresql.auto.conf` may be newer than the last reload, with a warning, as an apply whose reload failed leaves it that way.
+- MySQL: what stops `apply` only warns in `rollback`, as a restore activates nothing else.
 
 ## Architecture choices
 - Go, single static binary, cobra CLI.

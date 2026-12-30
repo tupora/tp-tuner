@@ -114,6 +114,8 @@ They go to the directory named by `TP_TUNER_CHANGES`, else `$XDG_DATA_HOME/tp-tu
 
 It restores the running and the persisted value and checks both. A setting that had no persisted entry has none afterwards. A setting that someone else changed since is left alone and reported. If it fails part way, run it again.
 
+On PostgreSQL the restore ends in `pg_reload_conf()`, which would also activate edits that others made to the configuration files. So `rollback` refuses, before it changes anything, while a file other than `postgresql.auto.conf` is newer than the last reload or missing, while a file has an error, or while it cannot check either. Review the edits and run `SELECT pg_reload_conf()`, or fix the errors, then run the rollback again; the rollback file stays usable. A newer `postgresql.auto.conf` alone only warns, as an apply whose reload failed leaves it that way; other `ALTER SYSTEM` changes waiting in it are loaded too. When nothing is left to restore on the server, these checks are not made. On MySQL the same kind of finding only warns.
+
 ### Privileges
 
 MySQL needs, besides the grants for reading:

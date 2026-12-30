@@ -120,8 +120,8 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity, pred
 	snap := analysis.View()
 	// Without a covered span the view would be taken for a live read.
 	if snap.Covered <= 0 {
-		return engine.Snapshot{}, fmt.Errorf("no usable interval in the last %s: every one spans a server restart "+
-			"or a statistics reset, or lacks the counters; %s", h.text, h.hint)
+		return engine.Snapshot{}, fmt.Errorf("no usable interval in the last %s: every one spans a server restart, "+
+			"a statistics reset or a change of role, or lacks the counters; %s", h.text, h.hint)
 	}
 	if left != "" {
 		snap.Warnings = append(snap.Warnings, left)

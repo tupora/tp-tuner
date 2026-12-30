@@ -6,6 +6,9 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -100,6 +103,65 @@ func TestApplyPostgres(t *testing.T) {
 	for _, image := range []string{"postgres:13", "postgres:15", "postgres:17", "postgres:18"} {
 		t.Run(image, func(t *testing.T) { testApplyPostgres(t, image) })
 	}
+}
+
+// testRollbackUnloaded checks what rollback does while configuration files are
+// newer than the last reload. original is the state before any apply.
+func testRollbackUnloaded(t *testing.T, ctx context.Context, container *postgres.PostgresContainer,
+	admin pgAdmin, tp *applier, original string,
+) {
+	// The last edit counts as unloaded until a reload in a later second.
+	admin.exec(t, `SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
+	time.Sleep(time.Second)
+	record, _ := tp.yes(t)
+	applied := admin.state(t)
+	time.Sleep(2 * time.Second)
+	code, _, err := container.Exec(ctx, []string{"sh", "-c", `echo "log_temp_files = 4321" >> "$PGDATA/postgresql.conf"`})
+	if err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	out, err := tp.run(t, "rollback", record.ID)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed on the server") ||
+		!strings.Contains(err.Error(), "postgresql.conf") || !strings.Contains(err.Error(), "pg_reload_conf()") {
+		t.Errorf("rollback with an unloaded edit: %v\n%s", err, out)
+	}
+	same(t, "after the refused rollback", admin.state(t), applied)
+	same(t, "edit after the refused rollback", admin.value(t, "log_temp_files"), "-1")
+	admin.exec(t, `SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
+	time.Sleep(time.Second)
+	tp.rollback(t, record.ID)
+	same(t, "rollback after the reload", admin.state(t), original)
+	same(t, "edit after the reload", admin.value(t, "log_temp_files"), "4321")
+
+	// An apply whose reload failed: ALTER SYSTEM done, the running value old
+	// and the change still marked as started.
+	var half change.Entry
+	for _, c := range record.Changes {
+		if c.PreviousPersisted == nil {
+			half = c
+		}
+	}
+	if half.Knob == "" {
+		t.Fatalf("no change without an earlier entry: %+v", record.Changes)
+	}
+	half.Status = change.StatusStarted
+	record.Changes = []change.Entry{half}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tp.dir, record.ID+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	admin.exec(t, `ALTER SYSTEM SET `+half.Knob+` = '`+half.New+`'`)
+	same(t, "running value before the reload", admin.value(t, half.Knob), half.PreviousLive)
+
+	out, err = tp.run(t, "rollback", record.ID)
+	if err != nil || !strings.Contains(out, "other ALTER SYSTEM changes waiting") {
+		t.Fatalf("rollback after a failed reload: %v\n%s", err, out)
+	}
+	same(t, "after the rollback of a failed reload", admin.state(t), original)
 }
 
 func testApplyPostgres(t *testing.T, image string) {
@@ -242,6 +304,8 @@ func testApplyPostgres(t *testing.T, image string) {
 	same(t, "unloaded edit", admin.value(t, "log_min_duration_statement"), "-1")
 	same(t, "files", tp.files(t), files)
 	admin.exec(t, `SELECT pg_reload_conf()`)
+
+	testRollbackUnloaded(t, ctx, container, admin, tp, before)
 
 	// A role without the grants is told what it lacks.
 	tp.target.User, tp.password = "half", halfPassword

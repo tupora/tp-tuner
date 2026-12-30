@@ -66,7 +66,7 @@ Knob, current value, recommended value, unit, reason, evidence (metric, value, w
 
 ## Safety rules
 - Read-only by default, with least-privilege roles documented per engine.
-- Memory budget check: summed memory knobs must fit within the RAM ratio.
+- Memory budget check: summed memory knobs must fit within the RAM ratio. For MySQL the sum is `innodb_buffer_pool_size`, `max_connections` times the session buffers (`sort_buffer_size`, `join_buffer_size`, `read_buffer_size`, `read_rnd_buffer_size`, `thread_stack`), the temporary table memory (`temptable_max_ram` once, or with the MEMORY engine the smaller of `tmp_table_size` and `max_heap_table_size` for each connection) and `key_buffer_size`, which tp-tuner counts but does not change. A temporary table setting or key buffer that cannot be read counts as zero.
 - A change is capped at 2x per run.
 - A MySQL redo log raise is marked caution and names the disk space the redo log takes after that step. Free disk space cannot be read over SQL, so tp-tuner does not check it.
 - Uptime or window under 24 hours lowers confidence to low and prints a warning. For history sources the covered span takes their place.

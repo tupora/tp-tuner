@@ -739,3 +739,58 @@ func TestMemoryBudgetAutovacuumWorkMem(t *testing.T) {
 		t.Errorf("workers: out = %+v", out)
 	}
 }
+
+// The server allocates key_buffer_size once, whatever the temporary table
+// engine, so it takes from the room of the buffer pool.
+func TestMySQLMemoryBudgetKeyBuffer(t *testing.T) {
+	contextWith := func(engine, keyBuffer string) Context {
+		c := oneInstance(mysqlContext(t))
+		c.Current["internal_tmp_mem_storage_engine"] = Setting{Value: engine}
+		c.Current["temptable_max_ram"] = Setting{Value: "1073741824", Unit: "B"}
+		c.Current["tmp_table_size"] = Setting{Value: "16777216", Unit: "B"}
+		c.Current["max_heap_table_size"] = Setting{Value: "16777216", Unit: "B"}
+		if keyBuffer != "" {
+			c.Current["key_buffer_size"] = Setting{Value: keyBuffer, Unit: "B"}
+		}
+		return c
+	}
+	pool := func() []recommend.Recommendation {
+		return []recommend.Recommendation{rec("innodb_buffer_pool_size", "128", "6144", "MB")}
+	}
+	// 6144 MB - 283 MB of session buffers - 1024 MB or 151 * 16 MB of
+	// temporary tables, then less 512 MB of key buffer.
+	for engine, want := range map[string][2]string{"TempTable": {"4736", "4224"}, "MEMORY": {"3328", "2816"}} {
+		for keyBuffer, size := range map[string]string{"": want[0], "unreadable": want[0], "536870912": want[1]} {
+			out, warnings := guardMemory(pool(), contextWith(engine, keyBuffer))
+			if len(warnings) != 0 || len(out) != 1 || out[0].Recommended != size {
+				t.Errorf("%s, key buffer %q: %+v %q, want %s", engine, keyBuffer, out, warnings, size)
+			}
+		}
+	}
+
+	// A key buffer of 5 GB leaves the pool no raise, and both warnings name it.
+	for engine, others := range map[string]string{
+		"TempTable": "; max_connections times the session buffers takes 283 MB, temptable_max_ram 1024 MB " +
+			"and key_buffer_size 5120 MB",
+		"MEMORY": "; max_connections times the session buffers and in-memory temporary tables takes 2699 MB " +
+			"and key_buffer_size 5120 MB",
+	} {
+		c := contextWith(engine, "5368709120")
+		c.RAMRatio = 0.6
+		out, warnings := guardMemory(pool(), c)
+		dropped := "innodb_buffer_pool_size: increase dropped to keep memory within 0.6 of RAM" + others
+		if len(out) != 0 || len(warnings) != 2 || warnings[0] != dropped ||
+			!strings.HasSuffix(warnings[1], "), and key_buffer_size (5120 MB)") {
+			t.Errorf("%s: %+v %q, want %q", engine, out, warnings, dropped)
+		}
+	}
+
+	// A key buffer that is off or unread is not named.
+	for _, keyBuffer := range []string{"", "0"} {
+		c := contextWith("TempTable", keyBuffer)
+		c.RAMRatio = 0.05
+		if _, warnings := guardMemory(pool(), c); len(warnings) != 2 || contains(warnings, "key_buffer_size") {
+			t.Errorf("key buffer %q: %q", keyBuffer, warnings)
+		}
+	}
+}

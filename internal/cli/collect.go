@@ -113,7 +113,10 @@ func (c *collection) run(ctx context.Context) error {
 		select {
 		case <-running.Done():
 		case <-tick.C:
-			if running.Err() == nil {
+			// A tick due at the deadline can arrive before the context says it
+			// expired; the last snapshot covers that moment. The clock is the
+			// real one, not now, which tests replace.
+			if end, _ := running.Deadline(); running.Err() == nil && time.Now().Before(end) {
 				c.attempt(ctx, running)
 			}
 		}

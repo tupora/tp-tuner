@@ -127,6 +127,40 @@ func TestApplyDryRunChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	contains(t, out, "would change nothing: unloaded edits")
+	offersNothing(t, out)
+
+	// So is a value that moved, and a state that cannot be read.
+	a.PreflightErr = nil
+	before := a.Config.Settings["work_mem"]
+	a.StateErr = map[string]error{"work_mem": errors.New("denied")}
+	if out, err = apply(t); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "would change nothing: denied", "Refused:")
+	offersNothing(t, out)
+	a.StateErr = nil
+	// The value moves between the analysis and the check.
+	a.OnPreflight = func() {
+		s := before
+		s.Value = "5000"
+		a.Config.Settings["work_mem"] = s
+	}
+	if out, err = apply(t); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "would change nothing: settings changed while they were analyzed")
+	offersNothing(t, out)
+}
+
+// offersNothing checks that a dry run which --yes would not carry out promises
+// no change and no fragment.
+func offersNothing(t *testing.T, out string) {
+	t.Helper()
+	for _, not := range []string{"Would apply now", "Would write", "Run again with --yes", "Nothing to apply"} {
+		if strings.Contains(out, not) {
+			t.Errorf("offers %q:\n%s", not, out)
+		}
+	}
 }
 
 func TestApplyWithoutASnapshotStoreMakesNone(t *testing.T) {
@@ -233,6 +267,7 @@ func TestApplyManaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	contains(t, out, "would fail: managed service")
+	offersNothing(t, out)
 	if len(a.Calls) != 0 || len(files(t, dir, "*")) != 0 {
 		t.Errorf("calls %q, files %q", a.Calls, files(t, dir, "*"))
 	}

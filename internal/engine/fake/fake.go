@@ -24,6 +24,8 @@ type Adapter struct {
 	Persisted    map[string]string // stored values, as by ALTER SYSTEM
 	Problems     map[string]string // State reports these
 	PreflightErr error
+	// OnPreflight runs in Preflight, after the analysis has read the server.
+	OnPreflight func()
 	// What RestorePreflight returns.
 	RestoreWarning string
 	RestoreRefusal error
@@ -108,8 +110,13 @@ func (a *Adapter) CurrentConfig(context.Context) (engine.Config, error) {
 	return engine.Config{Settings: maps.Clone(a.Config.Settings)}, a.Err
 }
 
-// Preflight returns a.PreflightErr.
-func (a *Adapter) Preflight(context.Context) error { return a.PreflightErr }
+// Preflight calls a.OnPreflight and returns a.PreflightErr.
+func (a *Adapter) Preflight(context.Context) error {
+	if a.OnPreflight != nil {
+		a.OnPreflight()
+	}
+	return a.PreflightErr
+}
 
 // RestorePreflight returns a.RestoreWarning and a.RestoreRefusal.
 func (a *Adapter) RestorePreflight(context.Context) (string, error) {

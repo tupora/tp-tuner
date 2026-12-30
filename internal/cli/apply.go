@@ -135,17 +135,27 @@ func unitSuffix(unit string) string {
 	return " (unit " + unit + ")"
 }
 
-// dryRun runs the read-only checks and says what --yes would do.
+// dryRun runs the read-only checks and says what --yes would do. It makes the
+// checks of change.Apply, so that it offers nothing --yes would not do.
 func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir string) {
 	out.printf("Dry run for %s (%s %s): nothing is changed and no file is written.",
 		plain(an.report.Target), plain(an.report.Engine), plain(an.report.Version))
 	printWarnings(out, an.report.Warnings)
 
-	var preflight error
+	// Only settings that change online are checked: a plan of a fragment alone
+	// is written whatever the server's state.
+	var blocked error
 	if p := change.MakePlan(in); len(p.Apply) > 0 {
-		preflight = an.adapter.Preflight(ctx)
-		if preflight == nil && an.info.Server.ID == "" {
-			preflight = errors.New("the server gives no identifier, so a later rollback could not confirm it")
+		blocked = an.adapter.Preflight(ctx)
+		if blocked == nil && an.info.Server.ID == "" {
+			blocked = errors.New("the server gives no identifier, so a later rollback could not confirm it")
+		}
+		if blocked == nil {
+			checked, err := change.Check(ctx, an.adapter, in, true)
+			if err == nil {
+				err = checked.Drift()
+			}
+			blocked = err
 		}
 	}
 	// Without strict, a state that cannot be read is a refusal, not an error.
@@ -154,10 +164,12 @@ func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir 
 	switch {
 	case p.Managed != "":
 		out.printf("apply --yes would fail: managed service detected (%s).", plain(p.Managed))
-	case preflight != nil:
-		out.printf("apply --yes would change nothing: %s", plain(preflight.Error()))
-	case checked.Drift() != nil:
-		out.printf("apply --yes would change nothing: %s", plain(checked.Drift().Error()))
+		printRefused(out, p)
+		return
+	case blocked != nil:
+		out.printf("apply --yes would change nothing: %s", plain(blocked.Error()))
+		printRefused(out, p)
+		return
 	}
 	if len(p.Apply) > 0 {
 		out.printf("Would apply now, in this order:")
@@ -178,8 +190,12 @@ func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir 
 		out.printf("%s", strings.TrimRight(change.Fragment(an.report.Engine, "<change-id>", p.Static), "\n"))
 	}
 	printRefused(out, p)
-	if len(p.Apply)+len(p.Static) == 0 {
+	switch {
+	case len(p.Apply)+len(p.Static) == 0:
 		out.printf("Nothing to apply.")
+		return
+	case len(p.Apply) == 0:
+		out.printf("Run again with --yes to write the fragment; the server is not changed.")
 		return
 	}
 	if raisesMaxWAL(p.Apply) {

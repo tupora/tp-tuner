@@ -6,18 +6,32 @@ package fake
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
-	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
-// Adapter returns the values held in its fields.
+// Adapter returns the values held in its fields. Set and Restore change
+// Config and Persisted.
 type Adapter struct {
 	Info     engine.InspectResult
 	Snapshot engine.Snapshot
 	Config   engine.Config
-	Err      error // returned by every method when set
+	Err      error // returned by every reading method when set
+
+	Persisted    map[string]string // stored values, as by ALTER SYSTEM
+	Problems     map[string]string // State reports these
+	PreflightErr error
+	StateErr     map[string]error
+	// SetErr and RestoreErr make Set and Restore of a setting fail without
+	// changing it.
+	SetErr, RestoreErr map[string]error
+	// OnSet is called before Set changes anything.
+	OnSet func(ctx context.Context, name, value string)
+	// Calls records the Set and Restore calls, such as "set work_mem 8192".
+	Calls []string
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -85,12 +99,73 @@ func (a *Adapter) Collect(context.Context) (engine.Snapshot, error) {
 	return a.Snapshot, a.Err
 }
 
-// CurrentConfig returns a.Config.
+// CurrentConfig returns a copy of a.Config, so that later changes do not show
+// in it.
 func (a *Adapter) CurrentConfig(context.Context) (engine.Config, error) {
-	return a.Config, a.Err
+	return engine.Config{Settings: maps.Clone(a.Config.Settings)}, a.Err
 }
 
-// Apply reports that applying is not implemented.
-func (a *Adapter) Apply(context.Context, []recommend.Recommendation) error {
-	return engine.ErrNotImplemented
+// Preflight returns a.PreflightErr.
+func (a *Adapter) Preflight(context.Context) error { return a.PreflightErr }
+
+// State returns the running and the persisted value.
+func (a *Adapter) State(_ context.Context, name string) (engine.SettingState, error) {
+	if err := a.StateErr[name]; err != nil {
+		return engine.SettingState{}, err
+	}
+	s, ok := a.Config.Settings[name]
+	if !ok {
+		return engine.SettingState{}, fmt.Errorf("no setting %s", name)
+	}
+	state := engine.SettingState{Live: s.Value, Problem: a.Problems[name]}
+	if p, ok := a.Persisted[name]; ok {
+		state.Persisted = &p
+	}
+	return state, nil
+}
+
+// SetStatement renders like PostgreSQL.
+func (a *Adapter) SetStatement(name, value string) (string, error) {
+	return fmt.Sprintf("ALTER SYSTEM SET %q TO '%s'", name, value), nil
+}
+
+func (a *Adapter) put(name, live string) {
+	s := a.Config.Settings[name]
+	s.Value = live
+	a.Config.Settings[name] = s
+}
+
+// Set stores and applies value.
+func (a *Adapter) Set(ctx context.Context, name, value string) error {
+	if a.OnSet != nil {
+		a.OnSet(ctx, name, value)
+	}
+	a.Calls = append(a.Calls, "set "+name+" "+value)
+	if err := a.SetErr[name]; err != nil {
+		return err
+	}
+	if a.Persisted == nil {
+		a.Persisted = map[string]string{}
+	}
+	a.Persisted[name] = value
+	a.put(name, value)
+	return nil
+}
+
+// Restore brings back an earlier state.
+func (a *Adapter) Restore(_ context.Context, name string, to engine.SettingState) error {
+	a.Calls = append(a.Calls, "restore "+name+" "+to.Live)
+	if err := a.RestoreErr[name]; err != nil {
+		return err
+	}
+	if to.Persisted == nil {
+		delete(a.Persisted, name)
+	} else {
+		if a.Persisted == nil {
+			a.Persisted = map[string]string{}
+		}
+		a.Persisted[name] = *to.Persisted
+	}
+	a.put(name, to.Live)
+	return nil
 }

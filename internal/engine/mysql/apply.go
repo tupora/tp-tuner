@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package mysql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+)
+
+const (
+	// The name is checked before it is put in; SHOW takes no parameters.
+	liveSQLFormat = `SHOW GLOBAL VARIABLES WHERE Variable_name = '%s'`
+	// No grant is needed, and it is filled with performance_schema OFF too.
+	persistedValueSQL  = `SELECT VARIABLE_VALUE AS value FROM performance_schema.persisted_variables WHERE VARIABLE_NAME = ?`
+	persistedReadSQL   = `SELECT VARIABLE_NAME AS name FROM performance_schema.persisted_variables LIMIT 1`
+	persistedLoadSQL   = `SHOW GLOBAL VARIABLES WHERE Variable_name = 'persisted_globals_load'`
+	poolResizeStateSQL = `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_resize_status'`
+
+	bufferPool    = "innodb_buffer_pool_size"
+	ioCapacityKey = "innodb_io_capacity"
+	ioMaxKey      = "innodb_io_capacity_max"
+)
+
+// How long a change may take to show. Replaced in tests.
+var (
+	applyDeadline = 10 * time.Second
+	// A buffer pool is resized in the background.
+	resizeDeadline = 10 * time.Minute
+	pollInterval   = 500 * time.Millisecond
+)
+
+// Preflight refuses a server on which a persisted value would not survive a
+// restart, or on which the persisted values cannot be read.
+func (a *Adapter) Preflight(ctx context.Context) error {
+	rows, err := a.q.Query(ctx, persistedLoadSQL)
+	if err != nil {
+		return fmt.Errorf("read persisted_globals_load: %w", err)
+	}
+	if len(rows) != 1 || !strings.EqualFold(text(rows[0]["Value"]), "ON") {
+		return errors.New("persisted_globals_load is not ON: the server would not load a value stored by " +
+			"SET PERSIST at its next start")
+	}
+	if _, err := a.q.Query(ctx, persistedReadSQL); err != nil {
+		return fmt.Errorf("performance_schema.persisted_variables cannot be read, so earlier values "+
+			"could not be restored: %w", err)
+	}
+	return nil
+}
+
+func (a *Adapter) live(ctx context.Context, name string) (string, error) {
+	if err := engine.CheckName(name); err != nil {
+		return "", err
+	}
+	rows, err := a.q.Query(ctx, fmt.Sprintf(liveSQLFormat, name))
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", name, err)
+	}
+	if len(rows) != 1 {
+		return "", fmt.Errorf("read %s: the server has no such variable", name)
+	}
+	return text(rows[0]["Value"]), nil
+}
+
+// State reads the global and the persisted value of a variable.
+func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, error) {
+	var s engine.SettingState
+	live, err := a.live(ctx, name)
+	if err != nil {
+		return s, err
+	}
+	s.Live = live
+	rows, err := a.q.Query(ctx, persistedValueSQL, name)
+	if err != nil {
+		return s, fmt.Errorf("read the persisted value of %s: %w", name, err)
+	}
+	if len(rows) > 0 {
+		v := text(rows[0]["value"])
+		s.Persisted = &v
+	}
+	switch {
+	case engine.CheckValue(Name, s.Live) != nil:
+		s.Problem = fmt.Sprintf("the running value %q is not a number, so it could not be restored", s.Live)
+	case s.Persisted != nil && engine.CheckValue(Name, *s.Persisted) != nil:
+		s.Problem = fmt.Sprintf("the persisted value %q is not a number, so it could not be restored", *s.Persisted)
+	case s.Persisted != nil && !engine.SameValue(*s.Persisted, s.Live):
+		s.Problem = fmt.Sprintf("the persisted value %s differs from the running value %s (a change is pending "+
+			"or was overridden), and both could not be restored", *s.Persisted, s.Live)
+	case name == bufferPool:
+		done, status, err := a.resizeDone(ctx)
+		if err != nil {
+			return s, err
+		}
+		if !done {
+			s.Problem = fmt.Sprintf("a buffer pool resize is in progress (%q)", status)
+		}
+	}
+	return s, nil
+}
+
+// SetStatement is the statement Set runs.
+func (a *Adapter) SetStatement(name, value string) (string, error) {
+	return statement("PERSIST", name, value)
+}
+
+// statement builds "SET <scope> `name` = value". Values are unsigned integers,
+// which is all the knobs tp-tuner changes online take.
+func statement(scope, name, value string) (string, error) {
+	if err := errors.Join(engine.CheckName(name), engine.CheckValue(Name, value)); err != nil {
+		return "", err
+	}
+	return "SET " + scope + " `" + name + "` = " + value, nil
+}
+
+func (a *Adapter) set(ctx context.Context, scope, name, value string) error {
+	q, err := statement(scope, name, value)
+	if err != nil {
+		return err
+	}
+	if _, err := a.q.Query(ctx, q); err != nil {
+		return fmt.Errorf("%s: %w", q, err)
+	}
+	return nil
+}
+
+// checkIOPair refuses a value that would make the server change the other one
+// of innodb_io_capacity and innodb_io_capacity_max without saying so.
+func (a *Adapter) checkIOPair(ctx context.Context, name, value string) error {
+	other, above := "", false
+	switch name {
+	case ioCapacityKey:
+		other = ioMaxKey
+	case ioMaxKey:
+		other, above = ioCapacityKey, true
+	default:
+		return nil
+	}
+	live, err := a.live(ctx, other)
+	if err != nil {
+		return err
+	}
+	v, okV := number(value)
+	o, okO := number(live)
+	switch {
+	case !okV || !okO:
+		return fmt.Errorf("cannot compare %s %q with %s %q", name, value, other, live)
+	case above && v < o:
+		return fmt.Errorf("%s %s is below %s %s: the server would change it too", name, value, other, live)
+	case !above && v > o:
+		return fmt.Errorf("%s %s is above %s %s: the server would cap it", name, value, other, live)
+	}
+	return nil
+}
+
+// Set runs SET PERSIST and waits for the value to be in effect.
+func (a *Adapter) Set(ctx context.Context, name, value string) error {
+	if err := a.checkIOPair(ctx, name, value); err != nil {
+		return err
+	}
+	if err := a.set(ctx, "PERSIST", name, value); err != nil {
+		return err
+	}
+	return a.await(ctx, name, value)
+}
+
+// Restore brings back the earlier global value. A variable that was not
+// persisted is set for the running server only, and its persisted entry is
+// removed.
+func (a *Adapter) Restore(ctx context.Context, name string, to engine.SettingState) error {
+	if err := a.checkIOPair(ctx, name, to.Live); err != nil {
+		return err
+	}
+	if to.Persisted != nil {
+		if err := a.set(ctx, "PERSIST", name, *to.Persisted); err != nil {
+			return err
+		}
+		if !engine.SameValue(*to.Persisted, to.Live) {
+			if err := a.set(ctx, "GLOBAL", name, to.Live); err != nil {
+				return err
+			}
+		}
+		return a.await(ctx, name, to.Live)
+	}
+	if err := a.set(ctx, "GLOBAL", name, to.Live); err != nil {
+		return err
+	}
+	q := "RESET PERSIST IF EXISTS `" + name + "`"
+	if _, err := a.q.Query(ctx, q); err != nil {
+		return fmt.Errorf("%s: %w", q, err)
+	}
+	return a.await(ctx, name, to.Live)
+}
+
+// resizeDone reports whether no buffer pool resize is running.
+func (a *Adapter) resizeDone(ctx context.Context) (bool, string, error) {
+	rows, err := a.q.Query(ctx, poolResizeStateSQL)
+	if err != nil {
+		return false, "", fmt.Errorf("read the buffer pool resize status: %w", err)
+	}
+	status := ""
+	if len(rows) > 0 {
+		status = text(rows[0]["Value"])
+	}
+	done := status == "" || strings.HasPrefix(status, "Completed") || strings.HasPrefix(status, "Size did not change")
+	return done, status, nil
+}
+
+// await polls until the variable has the value. The buffer pool shows its new
+// size before it has it, so there the resize must have finished too, on two
+// reads in a row as it starts in the background.
+func (a *Adapter) await(ctx context.Context, name, value string) error {
+	limit := applyDeadline
+	if name == bufferPool {
+		limit = resizeDeadline
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	finished := 0
+	for {
+		live, err := a.live(ctx, name)
+		if err != nil {
+			return err
+		}
+		ok, status := engine.SameValue(live, value), ""
+		if ok && name == bufferPool {
+			if ok, status, err = a.resizeDone(ctx); err != nil {
+				return err
+			}
+			if ok {
+				finished++
+				ok = finished >= 2
+			} else {
+				finished = 0
+			}
+		}
+		if ok {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if status != "" {
+				return fmt.Errorf("%s: the resize did not finish within %s (%q)", name, limit, status)
+			}
+			return fmt.Errorf("%s: the server reports %q instead of %s after %s", name, live, value, limit)
+		case <-time.After(pollInterval):
+		}
+	}
+}

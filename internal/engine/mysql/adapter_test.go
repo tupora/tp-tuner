@@ -536,13 +536,6 @@ func TestDetectManaged(t *testing.T) {
 	}
 }
 
-func TestApplyNotImplemented(t *testing.T) {
-	err := adapter(server("8.4.3")).Apply(context.Background(), nil)
-	if !errors.Is(err, engine.ErrNotImplemented) || !strings.Contains(err.Error(), "not supported") {
-		t.Fatalf("Apply = %v", err)
-	}
-}
-
 func TestTLSMode(t *testing.T) {
 	cases := []struct {
 		host, sslmode, want string

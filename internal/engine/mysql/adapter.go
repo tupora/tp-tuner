@@ -8,6 +8,11 @@
 //	GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'tuner'@'%';
 //	GRANT SELECT ON performance_schema.* TO 'tuner'@'%';
 //	GRANT SELECT ON sys.* TO 'tuner'@'%';
+//
+// apply and rollback change global variables, which also work in a read-only
+// session, and need:
+//
+//	GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'tuner'@'%';
 package mysql
 
 import (
@@ -25,7 +30,6 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/hostinfo"
-	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
 // Name is the engine name used in target configuration.
@@ -84,7 +88,7 @@ func (q sqlQuerier) Query(ctx context.Context, query string, args ...any) ([]map
 	return out, rows.Err()
 }
 
-// Adapter reads one MySQL server.
+// Adapter reads and, for apply and rollback, changes one MySQL server.
 type Adapter struct {
 	q        querier
 	host     string
@@ -227,11 +231,6 @@ func (a *Adapter) Close() error {
 		defer timer.Stop()
 	}
 	return a.close()
-}
-
-// Apply is not supported yet.
-func (a *Adapter) Apply(context.Context, []recommend.Recommendation) error {
-	return fmt.Errorf("applying changes to MySQL is not supported in this release: %w", engine.ErrNotImplemented)
 }
 
 // one runs a query that must return exactly one row.

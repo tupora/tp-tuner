@@ -5,21 +5,16 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
-// ErrNotImplemented is returned for operations an adapter does not support yet.
-var ErrNotImplemented = errors.New("not implemented")
-
-// Adapter is one connection to one database server.
+// Adapter is one connection to one database server. Only the methods of
+// Changer change it.
 type Adapter interface {
 	// Inspect checks connectivity and describes the server.
 	Inspect(ctx context.Context) (InspectResult, error)
@@ -27,8 +22,7 @@ type Adapter interface {
 	Collect(ctx context.Context) (Snapshot, error)
 	// CurrentConfig reads the current settings.
 	CurrentConfig(ctx context.Context) (Config, error)
-	// Apply puts recommendations into effect.
-	Apply(ctx context.Context, recs []recommend.Recommendation) error
+	Changer
 }
 
 // Replication roles reported in Topology.Role.

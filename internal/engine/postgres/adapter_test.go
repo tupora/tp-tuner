@@ -348,13 +348,6 @@ func TestDetectManaged(t *testing.T) {
 	}
 }
 
-func TestApplyNotImplemented(t *testing.T) {
-	err := adapter(server(16)).Apply(context.Background(), nil)
-	if !errors.Is(err, engine.ErrNotImplemented) || !strings.Contains(err.Error(), "not supported") {
-		t.Fatalf("Apply = %v", err)
-	}
-}
-
 func TestConnStringOmitsPassword(t *testing.T) {
 	got := connString(engine.Params{Host: "h", Port: 5433, User: "o'brien", Database: "d", SSLMode: "require", Password: "hunter2"})
 	want := `host='h' port='5433' user='o\'brien' dbname='d' sslmode='require'`

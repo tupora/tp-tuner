@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package mysql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+)
+
+func fast(t *testing.T) {
+	t.Helper()
+	d, r, p := applyDeadline, resizeDeadline, pollInterval
+	applyDeadline, resizeDeadline, pollInterval = 50*time.Millisecond, 50*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { applyDeadline, resizeDeadline, pollInterval = d, r, p })
+}
+
+// variables is a stand-in for the global and persisted variables of a server.
+type variables struct {
+	global, persisted map[string]string
+	resize            []string // resize statuses, the last one stays
+	fail              map[string]error
+	stuck             bool // SET changes nothing that is running
+	ran               []string
+}
+
+var setRE = regexp.MustCompile("^SET (PERSIST|GLOBAL) `([a-z_]+)` = ([0-9]+)$")
+
+func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[string]any, error) {
+	if err := v.fail[q]; err != nil {
+		return nil, err
+	}
+	switch {
+	case strings.HasPrefix(q, "SHOW GLOBAL VARIABLES WHERE"):
+		name := strings.Split(q, "'")[1]
+		if value, ok := v.global[name]; ok {
+			return rows{variable(name, value)}, nil
+		}
+		return rows{}, nil
+	case q == persistedValueSQL:
+		if value, ok := v.persisted[args[0].(string)]; ok {
+			return rows{{"value": value}}, nil
+		}
+		return rows{}, nil
+	case q == persistedReadSQL:
+		return rows{}, nil
+	case q == poolResizeStateSQL:
+		status := ""
+		if len(v.resize) > 0 {
+			status = v.resize[0]
+			if len(v.resize) > 1 {
+				v.resize = v.resize[1:]
+			}
+		}
+		return rows{variable("Innodb_buffer_pool_resize_status", status)}, nil
+	}
+	v.ran = append(v.ran, q)
+	if m := setRE.FindStringSubmatch(q); m != nil {
+		if m[1] == "PERSIST" {
+			v.persisted[m[2]] = m[3]
+		}
+		if !v.stuck {
+			v.global[m[2]] = m[3]
+		}
+		return nil, nil
+	}
+	if name, ok := strings.CutPrefix(q, "RESET PERSIST IF EXISTS `"); ok {
+		delete(v.persisted, strings.TrimSuffix(name, "`"))
+		return nil, nil
+	}
+	return nil, fmt.Errorf("unexpected query: %s", q)
+}
+
+func vars() *variables {
+	return &variables{
+		global: map[string]string{
+			"thread_cache_size": "9", "innodb_io_capacity": "200", "innodb_io_capacity_max": "2000",
+			"innodb_buffer_pool_size": "134217728", "persisted_globals_load": "ON",
+		},
+		persisted: map[string]string{},
+		fail:      map[string]error{},
+	}
+}
+
+func TestStateAndProblems(t *testing.T) {
+	ctx := context.Background()
+	v := vars()
+	a := adapter(v)
+	s, err := a.State(ctx, "thread_cache_size")
+	if err != nil || s.Live != "9" || s.Persisted != nil || s.Problem != "" {
+		t.Fatalf("State = %+v, %v", s, err)
+	}
+	v.persisted["thread_cache_size"] = "20"
+	if s, _ = a.State(ctx, "thread_cache_size"); !strings.Contains(s.Problem, "differs") {
+		t.Errorf("Problem = %q", s.Problem)
+	}
+	v.persisted["thread_cache_size"] = "9"
+	if s, _ = a.State(ctx, "thread_cache_size"); s.Problem != "" || *s.Persisted != "9" {
+		t.Errorf("State = %+v", s)
+	}
+	v.persisted["thread_cache_size"] = "1; DROP"
+	if s, _ = a.State(ctx, "thread_cache_size"); s.Problem == "" {
+		t.Error("a persisted value that could not be restored is no problem")
+	}
+	v.global["thread_cache_size"], v.persisted = "ON", map[string]string{}
+	if s, _ = a.State(ctx, "thread_cache_size"); s.Problem == "" {
+		t.Error("a running value that could not be restored is no problem")
+	}
+	v.resize = []string{"Resizing also other hash tables."}
+	if s, _ = a.State(ctx, bufferPool); !strings.Contains(s.Problem, "resize is in progress") {
+		t.Errorf("Problem = %q", s.Problem)
+	}
+	if _, err := a.State(ctx, "x`; DROP"); err == nil {
+		t.Error("a bad name was read")
+	}
+	if _, err := a.State(ctx, "no_such"); err == nil {
+		t.Error("an unknown variable was read")
+	}
+}
+
+func TestSetAndRestore(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	v := vars()
+	a := adapter(v)
+	before, err := a.State(ctx, "thread_cache_size")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Set(ctx, "thread_cache_size", "20"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Restore(ctx, "thread_cache_size", before); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"SET PERSIST `thread_cache_size` = 20",
+		"SET GLOBAL `thread_cache_size` = 9",
+		"RESET PERSIST IF EXISTS `thread_cache_size`",
+	}
+	if !slices.Equal(v.ran, want) || len(v.persisted) != 0 || v.global["thread_cache_size"] != "9" {
+		t.Errorf("ran %q, persisted %v", v.ran, v.persisted)
+	}
+
+	v.ran = nil
+	old := "9"
+	if err := a.Restore(ctx, "thread_cache_size", engine.SettingState{Live: "9", Persisted: &old}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"SET PERSIST `thread_cache_size` = 9"}; !slices.Equal(v.ran, want) {
+		t.Errorf("ran %q", v.ran)
+	}
+
+	v.ran = nil
+	for _, value := range []string{"-1", "1 ", "ON", "1; DROP TABLE t", ""} {
+		if err := a.Set(ctx, "thread_cache_size", value); err == nil {
+			t.Errorf("Set took %q", value)
+		}
+	}
+	if len(v.ran) != 0 {
+		t.Errorf("ran %q", v.ran)
+	}
+
+	v.stuck = true
+	if err := a.Set(ctx, "thread_cache_size", "30"); err == nil || !strings.Contains(err.Error(), "instead of 30") {
+		t.Errorf("a value that did not take effect: %v", err)
+	}
+}
+
+func TestIOPairGuard(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	v := vars()
+	a := adapter(v)
+	if err := a.Set(ctx, ioCapacityKey, "4000"); err == nil || !strings.Contains(err.Error(), "would cap it") {
+		t.Errorf("capacity above the max: %v", err)
+	}
+	if err := a.Set(ctx, ioMaxKey, "100"); err == nil || !strings.Contains(err.Error(), "would change it") {
+		t.Errorf("max below the capacity: %v", err)
+	}
+	if err := a.Restore(ctx, ioMaxKey, engine.SettingState{Live: "100"}); err == nil {
+		t.Error("restore lowered the max below the capacity")
+	}
+	if len(v.ran) != 0 {
+		t.Fatalf("ran %q", v.ran)
+	}
+	if err := a.Set(ctx, ioMaxKey, "4000"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Set(ctx, ioCapacityKey, "4000"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBufferPoolWaitsForTheResize(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	v := vars()
+	v.resize = []string{"", "Resizing buffer pool from 134217728 to 268435456.", "Completed resizing buffer pool at x."}
+	a := adapter(v)
+	if err := a.Set(ctx, bufferPool, "268435456"); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.resize) != 1 {
+		t.Errorf("returned before the resize was done: %q left", v.resize)
+	}
+	v.resize = []string{"Resizing buffer pool from a to b."}
+	if err := a.Set(ctx, bufferPool, "134217728"); err == nil || !strings.Contains(err.Error(), "did not finish") {
+		t.Errorf("an unfinished resize: %v", err)
+	}
+}
+
+func TestPreflight(t *testing.T) {
+	ctx := context.Background()
+	v := vars()
+	if err := adapter(v).Preflight(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v.fail[persistedReadSQL] = errors.New("denied")
+	if err := adapter(v).Preflight(ctx); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		t.Errorf("Preflight = %v", err)
+	}
+	v.global["persisted_globals_load"] = "OFF"
+	if err := adapter(v).Preflight(ctx); err == nil || !strings.Contains(err.Error(), "persisted_globals_load") {
+		t.Errorf("Preflight = %v", err)
+	}
+}

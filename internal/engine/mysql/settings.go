@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +69,10 @@ var judgedByRatios = []string{"max_heap_table_size", "table_open_cache", "thread
 // variablePrefix keys the settings that Collect records as metrics.
 const variablePrefix = "variables."
 
+// liveUptime keys the uptime in seconds that CurrentConfig read, with the time
+// of that read as its Context.
+const liveUptime = "status.Uptime"
+
 // byteVariables are reported in bytes. MySQL does not say so itself.
 var byteVariables = []string{
 	"binlog_cache_size",
@@ -102,7 +107,8 @@ func (a *Adapter) variables(ctx context.Context) (map[string]string, error) {
 
 // CurrentConfig reads the global variables. It also reads what describes the
 // configuration as it is now and must not come from an old sample: the redo log
-// capacity in use, and when the settings judged by ratios were set.
+// capacity in use, the server uptime, and when the settings judged by ratios
+// were set.
 func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 	if _, err := a.version(ctx); err != nil {
 		return engine.Config{}, err
@@ -149,7 +155,17 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 	for _, r := range rows {
 		c.Settings["status.Innodb_redo_log_capacity_resized"] = engine.Setting{Value: text(r["Value"]), Unit: "B"}
 	}
-	a.changeTimes(ctx, vars, c)
+	// A history ends at its last sample, and the server may have run on, or
+	// restarted, since.
+	var uptime float64
+	if row, err := a.one(ctx, uptimeSQL); err == nil {
+		if n, ok := number(row["Value"]); ok {
+			uptime = max(n, 1) // zero is the first second, not unknown
+			c.Settings[liveUptime] = engine.Setting{Value: strconv.FormatFloat(uptime, 'f', -1, 64), Unit: "s",
+				Context: a.now().UTC().Format(time.RFC3339Nano)}
+		}
+	}
+	a.changeTimes(ctx, vars, c, uptime)
 	return c, nil
 }
 
@@ -214,7 +230,7 @@ func (a *Adapter) globalSets(ctx context.Context) (map[string]float64, error) {
 // knows better. When the ages cannot be read, that is recorded instead, unless
 // Inspect has already named the grant; so is a failure to read how the limits
 // were set.
-func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config) {
+func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c engine.Config, uptime float64) {
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {
 		if !accessDenied(err) || !a.named([]string{grantPerfSchema}) {
@@ -239,12 +255,6 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 	}
 	if keptErr != nil && (!accessDenied(keptErr) || !a.named([]string{grantPerfSchema})) {
 		c.Settings[persistedUnreadable] = engine.Setting{Value: firstLine(keptErr)}
-	}
-	var uptime float64
-	if row, err := a.one(ctx, uptimeSQL); err == nil {
-		if n, ok := number(row["Value"]); ok {
-			uptime = max(n, 1) // zero is the first second, not unknown
-		}
 	}
 	now := a.now().UTC()
 	for _, r := range rows {

@@ -139,20 +139,66 @@ func peakAge(s engine.Snapshot) time.Duration {
 	return s.Uptime
 }
 
+// startTolerance is how far the server start computed from two readings of the
+// uptime may differ without counting as a restart.
+const startTolerance = 5 * time.Second
+
+// liveRead is what CurrentConfig read of the uptime, for data that ends before
+// it: From is set by history sources only.
+func liveRead(in rules.Input) (uptime time.Duration, at time.Time, ok bool) {
+	live := in.Config.Settings[liveUptime]
+	n, err := strconv.ParseFloat(live.Value, 64)
+	at, errAt := time.Parse(time.RFC3339Nano, live.Context)
+	ok = err == nil && errAt == nil && !in.Snapshot.From.IsZero() && in.Snapshot.Uptime > 0
+	return seconds(n), at, ok
+}
+
+// restartedSince reports whether the server has restarted since the last
+// sample of a history.
+func restartedSince(in rules.Input) bool {
+	uptime, at, ok := liveRead(in)
+	s := in.Snapshot
+	return ok && at.Add(-uptime).Sub(s.CollectedAt.Add(-s.Uptime)) > startTolerance
+}
+
+// flushedWindow describes the period of a value that FLUSH STATUS resets. A
+// history read it at its last sample, so its age there is brought up to now,
+// unless the server has started again since.
+func flushedWindow(in rules.Input) string {
+	s := in.Snapshot
+	age := peakAge(s)
+	flushed := age < s.Uptime
+	uptime, at, ok := liveRead(in)
+	switch {
+	case !ok && flushed:
+		return "since statistics reset " + age.Round(time.Second).String() + " ago"
+	case !ok:
+		return s.SinceStartLabel()
+	}
+	last := "the last sample at " + s.CollectedAt.UTC().Format("2006-01-02 15:04 MST")
+	start := "since server start "
+	if flushed {
+		start, uptime = "since statistics reset ", age+at.Sub(s.CollectedAt)
+	}
+	if restartedSince(in) {
+		if !flushed {
+			start = "since an earlier server start, "
+		}
+		return start + age.Round(time.Second).String() + " before " + last
+	}
+	return start + uptime.Round(time.Second).String() + " ago, as of " + last
+}
+
 // statsWindow describes the period the named value covers. A level, and a sum
 // over a table that may have been truncated, claims none.
 func statsWindow(in rules.Input, name string) string {
-	s := in.Snapshot
 	switch {
 	case flushed[name]:
-		if age := peakAge(s); age < s.Uptime {
-			return "since statistics reset " + age.Round(time.Second).String() + " ago"
-		}
-		return s.SinceStartLabel()
+		return flushedWindow(in)
 	case metricKinds[name] == engine.MetricGauge:
 		return "current"
 	}
-	return s.WindowLabel()
+	return in.Snapshot.WindowLabel()
 }
 
 func counter(in rules.Input, name string, value float64) recommend.Evidence {

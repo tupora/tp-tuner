@@ -43,6 +43,9 @@ func (view) Warnings(in rules.Input) []string {
 		out = append(out, "could not read which settings were persisted or set globally: "+s.Value+
 			"; a temporary table limit at its default counts as changed even after only a SET SESSION")
 	}
+	if restartedSince(in) {
+		out = append(out, "the server restarted after the last snapshot, so the figures are from before it")
+	}
 	if w := openFilesWarning(in); w != "" {
 		out = append(out, w)
 	}

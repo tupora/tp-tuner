@@ -88,7 +88,7 @@ func TestApplyAndRollback(t *testing.T) {
 			t.Errorf("%s: %v, %v", path, info.Mode(), err)
 		}
 	}
-	if left, _ := filepath.Glob(filepath.Join(req.Dir, "*")); len(left) != 1 {
+	if left, _ := filepath.Glob(filepath.Join(req.Dir, "*")); len(left) != 2 { // the record and its lock
 		t.Errorf("files = %q", left)
 	}
 

@@ -4,6 +4,7 @@
 # A value stored by ALTER SYSTEM overrides the configuration file; remove it with ALTER SYSTEM RESET <name>.
 
 # previous value: 100
+# raise on every standby first, then the primary; lower on the primary first
 max_connections = '200'
 
 # previous value: 128MB

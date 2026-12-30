@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
@@ -18,6 +19,7 @@ import (
 )
 
 const (
+	bufferPool    = "innodb_buffer_pool_size"
 	redoCapacity  = "innodb_redo_log_capacity"
 	ioCapacity    = "innodb_io_capacity"
 	ioCapacityMax = "innodb_io_capacity_max"
@@ -59,6 +61,23 @@ type Input struct {
 	Settings map[string]engine.Setting
 	// Excluded says per knob why it cannot be changed right now.
 	Excluded map[string]string
+	// NoRAM and NoCPUs say that the host's value was not stated, only
+	// detected on the machine running tp-tuner, which may not be the server.
+	NoRAM, NoCPUs bool
+	// History is set when the evidence comes from stored samples, and
+	// Analyzed is when the server and the samples were read.
+	History  *History
+	Analyzed time.Time
+}
+
+// uses reports whether the advice rests on a fact.
+func uses(r recommend.Recommendation, metric string) bool {
+	return slices.ContainsFunc(r.Evidence, func(e recommend.Evidence) bool { return e.Metric == metric })
+}
+
+func unstated(flag, what string) string {
+	return fmt.Sprintf("it depends on the %s of the database host, and only this machine's could be detected; pass %s",
+		what, flag)
 }
 
 // MakePlan decides what happens to each recommendation. It changes nothing.
@@ -90,11 +109,17 @@ func MakePlan(in Input) Plan {
 			reason = excluded
 		case seen[r.Knob] > 1:
 			reason = "recommended more than once"
+		case in.NoRAM && uses(r, "host.ram_mb"):
+			reason = unstated("--ram", "RAM")
+		case in.NoCPUs && uses(r, "host.cpus"):
+			reason = unstated("--cpus", "CPUs")
 		default:
 			step, err := convert(r, in.Settings)
 			switch {
 			case err != nil:
 				reason = err.Error()
+			case k.Memory && step.Increase && in.NoRAM:
+				reason = unstated("--ram", "RAM")
 			case k.Memory && step.Increase && in.Guard.Host.RAMBytes <= 0:
 				reason = unknownRAM
 			default:

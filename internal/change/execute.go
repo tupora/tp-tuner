@@ -3,6 +3,7 @@
 package change
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,12 +35,12 @@ func Check(ctx context.Context, c engine.Changer, in Input, strict bool) (Checke
 	if excluded == nil {
 		excluded = map[string]string{}
 	}
-	states := map[string]engine.SettingState{}
+	states, unread := map[string]engine.SettingState{}, map[string]bool{}
 	for {
 		in.Excluded = excluded
 		p := MakePlan(in)
 		again := false
-		for _, s := range p.Apply {
+		for i, s := range slices.Concat(p.Apply, p.Static) {
 			state, read := states[s.Knob]
 			if !read {
 				var err error
@@ -49,12 +50,18 @@ func Check(ctx context.Context, c engine.Changer, in Input, strict bool) (Checke
 					return Checked{}, err
 				case err != nil:
 					state = engine.SettingState{Problem: "its state could not be read: " + err.Error()}
+					unread[s.Knob] = true
 				}
 				states[s.Knob] = state
 			}
+			// What stops a change now does not stop a fragment.
+			why := ""
+			if i < len(p.Apply) {
+				why = state.Problem
+			}
 			// Planned again without it, as the others were judged with it.
-			if state.Problem != "" {
-				excluded[s.Knob] = state.Problem
+			if why = cmp.Or(why, staleEvidence(in, s, state, unread[s.Knob])); why != "" {
+				excluded[s.Knob] = why
 				again = true
 			}
 		}
@@ -90,6 +97,25 @@ type Request struct {
 	Server  engine.Identity
 	Dir     string // of the rollback files and fragments
 	Now     time.Time
+	// AllowReplica lets a server that is not the primary be changed.
+	AllowReplica bool
+	// Begin is called once the rollback file is written, before the first
+	// change.
+	Begin func(Result)
+}
+
+// allowRole refuses a server that is a replica, or may be one.
+func (r Request) allowRole() error {
+	if r.AllowReplica || r.Server.Role == engine.RolePrimary {
+		return nil
+	}
+	return NotPrimary(r.Server.Role)
+}
+
+// NotPrimary is why a server of this role is not changed.
+func NotPrimary(role string) error {
+	return fmt.Errorf("the server's role is %q, not primary; pass --allow-replica to change it anyway",
+		cmp.Or(role, "unknown"))
 }
 
 // Result says what an apply did.
@@ -112,7 +138,9 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 		return res, fmt.Errorf("managed service detected (%s): tp-tuner does not change its settings; "+
 			"nothing was changed and no file was written", res.Plan.Managed)
 	}
-	var checked Checked
+	if err := r.allowRole(); err != nil {
+		return res, fmt.Errorf("nothing was changed: %w", err)
+	}
 	if len(res.Plan.Apply) > 0 {
 		if err := a.Preflight(ctx); err != nil {
 			return res, fmt.Errorf("nothing was changed: %w", err)
@@ -121,6 +149,10 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 			return res, errors.New("nothing was changed: the server gives no identifier, so a later rollback " +
 				"could not confirm that it is connected to the same server")
 		}
+	}
+	var checked Checked
+	// A fragment raises settings too, so it is checked against the server.
+	if len(res.Plan.Apply)+len(res.Plan.Static) > 0 {
 		var err error
 		if checked, err = Check(ctx, a, r.Input, true); err != nil {
 			return res, fmt.Errorf("nothing was changed: %w", err)
@@ -151,6 +183,15 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 		})
 	}
 	if len(record.Changes) > 0 {
+		// Held from before the file exists, so that no rollback gets in between.
+		if err := ensureDir(r.Dir); err != nil {
+			return res, fmt.Errorf("nothing was changed: the rollback file cannot be written: %w", err)
+		}
+		unlock, err := Lock(r.Dir, id)
+		if err != nil {
+			return res, fmt.Errorf("nothing was changed: %w", err)
+		}
+		defer unlock()
 		if res.Record, err = record.create(r.Dir); err != nil {
 			return res, fmt.Errorf("nothing was changed: the rollback file cannot be written: %w", err)
 		}
@@ -160,6 +201,9 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 		if res.Fragment, err = createFile(r.Dir, FragmentName(r.Engine, id), []byte(text)); err != nil {
 			return res, fmt.Errorf("nothing was changed: the config fragment cannot be written: %w", err)
 		}
+	}
+	if r.Begin != nil && res.Record != "" {
+		r.Begin(res)
 	}
 
 	for i, s := range res.Plan.Apply {
@@ -181,6 +225,10 @@ func applyOne(ctx context.Context, a engine.Adapter, record *Record, i int, dir 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeTimeout)
 	defer cancel()
 	c := &record.Changes[i]
+	// Before each change: the server may have been edited since the last.
+	if err := a.Preflight(ctx); err != nil {
+		return "", fmt.Errorf("not changed: %w", err)
+	}
 	before, err := a.State(ctx, c.Knob)
 	if err != nil {
 		return "", fmt.Errorf("not changed: %w", err)
@@ -203,7 +251,7 @@ func applyOne(ctx context.Context, a engine.Adapter, record *Record, i int, dir 
 		return "unknown: " + stateErr.Error(), errors.Join(setErr,
 			fmt.Errorf("the change could not be verified: %w", stateErr))
 	}
-	if setErr == nil && (!engine.SameValue(after.Live, c.New) || after.Persisted == nil ||
+	if setErr == nil && (!after.Is(c.New) || after.Persisted == nil ||
 		!engine.SameValue(*after.Persisted, c.New)) {
 		setErr = fmt.Errorf("the server does not report %s after the change", c.New)
 	}
@@ -281,6 +329,8 @@ type Restored struct {
 	LeftAlone []string
 	// Warnings are what a restore does besides bringing settings back.
 	Warnings []string
+	// unsaved are the restores the rollback file could not be told of.
+	unsaved []error
 }
 
 // unsafeRestore is a reason of the server not to restore anything now.
@@ -290,19 +340,33 @@ type unsafeRestore struct{ error }
 // that SameServer accepted. A setting that holds neither the value applied nor
 // the earlier one is left alone. It stops before a restore the server's
 // RestorePreflight refuses, and at the first failure; the rollback file then
-// allows another run.
+// allows another run. A file that cannot be updated does not stop it.
 func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Restored, error) {
 	var res Restored
 	dir = filepath.Clean(dir)
+	stopped := restoreAll(ctx, a, r, dir, &res)
+	errs := []error{stopped}
+	if len(res.LeftAlone) > 0 {
+		errs = append(errs, fmt.Errorf("not rolled back, because someone else changed them since: %s",
+			strings.Join(res.LeftAlone, "; ")))
+	}
+	if len(res.unsaved) > 0 {
+		errs = append(errs, fmt.Errorf("restored on the server, but the rollback file could not be updated: %w",
+			errors.Join(res.unsaved...)))
+	}
+	return res, errors.Join(errs...)
+}
+
+func restoreAll(ctx context.Context, a engine.Adapter, r *Record, dir string, res *Restored) error {
 	for i := len(r.Changes) - 1; i >= 0; i-- {
 		c := &r.Changes[i]
 		if c.Status != StatusStarted && c.Status != StatusApplied {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return res, fmt.Errorf("rollback interrupted before %s; run it again", c.Knob)
+			return fmt.Errorf("rollback interrupted before %s; run it again", c.Knob)
 		}
-		err := rollbackOne(ctx, a, r, c, dir, &res)
+		err := rollbackOne(ctx, a, r, c, dir, res)
 		var refused unsafeRestore
 		switch {
 		case errors.As(err, &refused):
@@ -310,16 +374,12 @@ func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Res
 			if len(res.Restored) > 0 {
 				done = "nothing more was changed after restoring " + strings.Join(res.Restored, ", ")
 			}
-			return res, fmt.Errorf("rollback refused at %s, %s: %w; then run the rollback again", c.Knob, done, err)
+			return fmt.Errorf("rollback refused at %s, %s: %w; then run the rollback again", c.Knob, done, err)
 		case err != nil:
-			return res, fmt.Errorf("rollback stopped at %s: %w; run it again when the cause is fixed", c.Knob, err)
+			return fmt.Errorf("rollback stopped at %s: %w; run it again when the cause is fixed", c.Knob, err)
 		}
 	}
-	if len(res.LeftAlone) > 0 {
-		return res, fmt.Errorf("not rolled back, because someone else changed them since: %s",
-			strings.Join(res.LeftAlone, "; "))
-	}
-	return res, nil
+	return nil
 }
 
 // owned is what of the server's persisted settings a change may have written.
@@ -341,25 +401,33 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	if err != nil {
 		return err
 	}
-	original := func(s engine.SettingState) bool {
-		return engine.SameValue(s.Live, c.PreviousLive) && samePersisted(s.Persisted, c.PreviousPersisted)
+	// A resize under way will change what is running.
+	if state.Busy != "" {
+		return fmt.Errorf("%s; run the rollback again once it has finished", state.Busy)
 	}
-	done := func(list *[]string) error {
+	original := func(s engine.SettingState) bool {
+		return s.Is(c.PreviousLive) && samePersisted(s.Persisted, c.PreviousPersisted)
+	}
+	done := func(list *[]string) {
+		*list = append(*list, c.Knob)
+		if r.KeepOpen {
+			return
+		}
 		c.Status = StatusRestored
 		if err := r.save(dir); err != nil {
-			return fmt.Errorf("restored, but the rollback file cannot be updated: %w", err)
+			res.unsaved = append(res.unsaved, fmt.Errorf("%s: %w", c.Knob, err))
 		}
-		*list = append(*list, c.Knob)
-		return nil
 	}
 	if original(state) {
-		return done(&res.Already)
+		done(&res.Already)
+		return nil
 	}
-	liveKnown := slices.ContainsFunc([]string{c.New, c.PreviousLive}, func(v string) bool {
-		return engine.SameValue(state.Live, v)
-	})
+	liveKnown := state.Is(c.New) || state.Is(c.PreviousLive)
 	persistedKnown := samePersisted(state.Persisted, c.PreviousPersisted) || samePersisted(state.Persisted, &c.New)
-	if !liveKnown || !persistedKnown {
+	// A buffer pool resize can end anywhere, or not at all, while the value
+	// it was asked for stays persisted. That value says the setting is ours.
+	ours := c.Knob == bufferPool && samePersisted(state.Persisted, &c.New)
+	if !ours && (!liveKnown || !persistedKnown) {
 		res.LeftAlone = append(res.LeftAlone, fmt.Sprintf("%s (%s; applied %q)", c.Knob, describe(state), c.New))
 		return nil
 	}
@@ -382,5 +450,6 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	case !original(after):
 		return fmt.Errorf("the server does not report the earlier state after restoring it: %s", describe(after))
 	}
-	return done(&res.Restored)
+	done(&res.Restored)
+	return nil
 }

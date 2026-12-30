@@ -13,6 +13,31 @@ import (
 
 const logFileSize = "innodb_log_file_size"
 
+// standbyOrdered are the PostgreSQL settings a standby must not hold lower than
+// its primary.
+var standbyOrdered = map[string]bool{
+	"max_connections": true, "max_worker_processes": true, "max_wal_senders": true,
+	"max_prepared_transactions": true, "max_locks_per_transaction": true,
+}
+
+const standbyOrder = "raise on every standby first, then the primary; lower on the primary first"
+
+// StandbyWarning tells the order to change the settings in when a server has
+// standbys; empty when it has none or none of them is concerned.
+func StandbyWarning(replicas int, knobs []string) string {
+	var concerned []string
+	for _, k := range knobs {
+		if standbyOrdered[k] {
+			concerned = append(concerned, k)
+		}
+	}
+	if replicas <= 0 || len(concerned) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("this server has %d standby(s); for %s, %s", replicas,
+		strings.Join(concerned, ", "), standbyOrder)
+}
+
 // FragmentName is the file a fragment is written to.
 func FragmentName(engineName, id string) string {
 	if engineName == "mysql" {
@@ -46,6 +71,9 @@ func Fragment(engineName, id string, steps []Step) string {
 			from = sized(engineName, s.From, s.Unit)
 		}
 		fmt.Fprintf(&b, "\n# previous value: %s\n", from)
+		if engineName != "mysql" && standbyOrdered[s.Knob] {
+			b.WriteString("# " + standbyOrder + "\n")
+		}
 		if s.Knob == logFileSize {
 			b.WriteString("# check the free disk space first: the server keeps " +
 				"innodb_log_files_in_group redo log files of this size\n")

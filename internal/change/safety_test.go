@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+package change
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/engine/fake"
+	"github.com/tupora/tp-tuner/internal/recommend"
+	"github.com/tupora/tp-tuner/internal/safety"
+)
+
+func because(r recommend.Recommendation, metric, window string) recommend.Recommendation {
+	r.Evidence = []recommend.Evidence{{Metric: metric, Value: "1", Window: window}}
+	return r
+}
+
+func TestUnstatedHostFacts(t *testing.T) {
+	settings := map[string]engine.Setting{
+		"shared_buffers": setting("16384", "8kB"), "work_mem": setting("4096", "kB"),
+		"maintenance_work_mem": setting("65536", "kB"), "max_parallel_workers": setting("8", ""),
+		"random_page_cost": setting("4", ""), "max_connections": setting("100", ""),
+		"autovacuum_max_workers": setting("3", ""),
+	}
+	in := input(t, "postgres", "16.4", settings,
+		restartRec("shared_buffers", "128", "256", "MB"), // a memory increase, in the fragment
+		rec("work_mem", "4096", "8192", "kB"),            // a memory increase without a fact
+		because(rec("maintenance_work_mem", "64", "32", "MB"), "host.ram_mb", "current"),
+		because(rec("max_parallel_workers", "8", "4", ""), "host.cpus", "current"),
+		rec("random_page_cost", "4", "2", ""),
+	)
+	if p := MakePlan(in); len(p.Refused) != 0 {
+		t.Fatalf("stated: %+v", p.Refused)
+	}
+	in.NoRAM, in.NoCPUs = true, true
+	p := MakePlan(in)
+	if !slices.Equal(steps(p.Apply), []string{"random_page_cost 4>2"}) || len(p.Static) != 0 {
+		t.Errorf("plan = %+v", p)
+	}
+	for knob, flag := range map[string]string{
+		"shared_buffers": "--ram", "work_mem": "--ram", "maintenance_work_mem": "--ram", "max_parallel_workers": "--cpus",
+	} {
+		if reason := refusal(p, knob); !strings.Contains(reason, flag) {
+			t.Errorf("%s: %q lacks %s", knob, reason, flag)
+		}
+	}
+}
+
+func TestReplicaRefusesEverything(t *testing.T) {
+	ctx := context.Background()
+	for _, role := range []string{engine.RoleReplica, "unknown", ""} {
+		for _, static := range []bool{false, true} {
+			a := fake.New()
+			req := request(t, a)
+			req.Server.Role = role
+			if static {
+				req.Input.Recs = []recommend.Recommendation{restartRec("shared_buffers", "128", "256", "MB")}
+			}
+			_, err := Apply(ctx, req)
+			if err == nil || !strings.Contains(err.Error(), "--allow-replica") || len(a.Calls) != 0 {
+				t.Errorf("%q, static %v: err = %v, calls %q", role, static, err, a.Calls)
+			}
+			if _, err := os.Stat(req.Dir); err == nil {
+				t.Errorf("%q: files were written", role)
+			}
+			req.AllowReplica = true
+			if res, err := Apply(ctx, req); err != nil || res.ID == "" {
+				t.Errorf("%q allowed: %v", role, err)
+			}
+		}
+	}
+}
+
+func TestStoredValueIsNotRaisedOnTheSameCounters(t *testing.T) {
+	counted := func() recommend.Recommendation {
+		return because(rec("max_wal_size", "1024", "2048", "MB"), "checkpoints", "since statistics reset")
+	}
+	old := "1024"
+	state := func(age time.Duration) engine.SettingState {
+		return engine.SettingState{Live: "1024", Persisted: &old, StoredAge: age}
+	}
+	step := Step{Knob: "max_wal_size", From: "1024", To: "2048", Increase: true}
+	in := Input{Recs: []recommend.Recommendation{counted()}}
+	in.Guard.Uptime = 72 * time.Hour
+	window := func(uptime, w time.Duration, history *History) Input {
+		in := in
+		in.Guard.Uptime, in.Guard.Window, in.History = uptime, w, history
+		return in
+	}
+	for name, c := range map[string]struct {
+		in      Input
+		state   engine.SettingState
+		refused bool
+	}{
+		"counted since before":     {in, state(time.Hour), true},
+		"counted since after":      {in, state(100 * time.Hour), false},
+		"unknown stored age":       {in, state(0), true},
+		"unknown counting":         {window(0, 0, nil), state(100 * time.Hour), true},
+		"window after":             {window(72*time.Hour, time.Hour, nil), state(2 * time.Hour), false},
+		"nothing stored":           {in, engine.SettingState{Live: "1024"}, false},
+		"history before":           {window(0, 0, &History{Age: 3 * time.Hour}), state(2 * time.Hour), true},
+		"history after":            {window(0, 0, &History{Age: time.Hour}), state(2 * time.Hour), false},
+		"history of unknown start": {window(72*time.Hour, 0, &History{}), state(2 * time.Hour), true},
+	} {
+		if why := staleEvidence(c.in, step, c.state, false); (why != "") != c.refused {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+
+	// The source's own window is the one that counts.
+	source := in
+	source.Recs = []recommend.Recommendation{counted()}
+	source.Recs[0].Evidence[0].Source = "checkpointer"
+	source.Guard.SourceWindows = map[string]time.Duration{"checkpointer": time.Hour}
+	if why := staleEvidence(source, step, state(2*time.Hour), false); why != "" {
+		t.Errorf("own window: %q", why)
+	}
+	// A decrease, a present value and a rule that judges it itself go on.
+	down := step
+	down.Increase = false
+	current := in
+	current.Recs = []recommend.Recommendation{because(rec("max_wal_size", "1024", "2048", "MB"), "x", "current")}
+	judged := Step{Knob: "thread_cache_size", Increase: true}
+	cache := in
+	cache.Recs = []recommend.Recommendation{because(rec("thread_cache_size", "9", "18", ""), "threads", "since x")}
+	for _, why := range []string{
+		staleEvidence(in, down, state(time.Hour), false),
+		staleEvidence(current, step, state(time.Hour), false),
+		staleEvidence(cache, judged, state(time.Hour), false),
+	} {
+		if why != "" {
+			t.Errorf("refused: %q", why)
+		}
+	}
+	if why := staleEvidence(in, step, engine.SettingState{}, true); why == "" {
+		t.Error("an unread state went on")
+	}
+}
+
+// A fragment raises a setting too.
+func TestStaleEvidenceHoldsTheFragment(t *testing.T) {
+	ctx := context.Background()
+	a := fake.New()
+	a.Persisted = map[string]string{"shared_buffers": "16384"}
+	a.StoredAges = map[string]time.Duration{"shared_buffers": time.Hour}
+	req := request(t, a)
+	req.Input.Recs = []recommend.Recommendation{
+		because(restartRec("shared_buffers", "128", "256", "MB"), "blks_read", "since statistics reset"),
+	}
+	res, err := Apply(ctx, req)
+	if err != nil || res.Fragment != "" || !strings.Contains(refusal(res.Plan, "shared_buffers"), "collect snapshots") {
+		t.Errorf("%v, %+v", err, res)
+	}
+}
+
+func TestPreflightBeforeEachChange(t *testing.T) {
+	a := fake.New()
+	a.OnSet = func(context.Context, string, string) { a.PreflightErr = errors.New("the file was edited") }
+	_, err := Apply(context.Background(), request(t, a))
+	if err == nil || !strings.Contains(err.Error(), "max_wal_size: not changed: the file was edited") ||
+		values(a) != "2 1024 4096" {
+		t.Errorf("values %s, err = %v", values(a), err)
+	}
+}
+
+func TestBeginComesBeforeTheFirstChange(t *testing.T) {
+	a := fake.New()
+	req := request(t, a)
+	var begun []string
+	req.Begin = func(res Result) {
+		begun = append(begun, res.ID)
+		if len(a.Calls) != 0 || statuses(t, req.Dir, res.ID) != "planned planned planned" {
+			t.Errorf("calls %q", a.Calls)
+		}
+	}
+	res, err := Apply(context.Background(), req)
+	if err != nil || !slices.Equal(begun, []string{res.ID}) {
+		t.Errorf("%v, begun %q", err, begun)
+	}
+}
+
+func TestOneHolderPerChange(t *testing.T) {
+	a := fake.New()
+	req := request(t, a)
+	var held error
+	req.Begin = func(res Result) {
+		_, held = Lock(req.Dir, res.ID)
+	}
+	res, err := Apply(context.Background(), req)
+	if err != nil || held == nil || !strings.Contains(held.Error(), "in use") {
+		t.Fatalf("%v, during the apply: %v", err, held)
+	}
+	unlock, err := Lock(req.Dir, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lock(req.Dir, res.ID); err == nil {
+		t.Error("locked twice")
+	}
+	unlock()
+	if unlock, err = Lock(req.Dir, res.ID); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+}
+
+// applied is a change of three settings and its record.
+func applied(t *testing.T, a *fake.Adapter) (Request, *Record, Result) {
+	t.Helper()
+	req := request(t, a)
+	res, err := Apply(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Load(req.Dir, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req, r, res
+}
+
+func TestLoadRefusesOthersWriting(t *testing.T) {
+	req, _, res := applied(t, fake.New())
+	for path, mode := range map[string]os.FileMode{req.Dir: 0o770, res.Record: 0o602} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(req.Dir, res.ID); err == nil || !strings.Contains(err.Error(), "writable by others") {
+			t.Errorf("mode %04o: %v", mode, err)
+		}
+		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRollbackGoesOnWhenTheFileCannotBeSaved(t *testing.T) {
+	a := fake.New()
+	req, r, _ := applied(t, a)
+	if err := os.Chmod(req.Dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(req.Dir, 0o700) })
+	res, err := Rollback(context.Background(), a, r, req.Dir)
+	if err == nil || !strings.Contains(err.Error(), "could not be updated") {
+		t.Errorf("err = %v", err)
+	}
+	if values(a) != "4 1024 4096" || len(res.Restored) != 3 {
+		t.Errorf("values %s, restored %q", values(a), res.Restored)
+	}
+}
+
+func TestKeepOpenLeavesTheRecord(t *testing.T) {
+	a := fake.New()
+	req, r, res := applied(t, a)
+	for run := range 2 {
+		r.KeepOpen = true
+		got, err := Rollback(context.Background(), a, r, req.Dir)
+		if err != nil || len(got.Restored)+len(got.Already) != 3 || values(a) != "4 1024 4096" {
+			t.Errorf("run %d: %v, %+v", run, err, got)
+		}
+		if s := statuses(t, req.Dir, res.ID); s != "applied applied applied" {
+			t.Errorf("run %d: %s", run, s)
+		}
+		if r, err = Load(req.Dir, res.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStoppedRollbackSaysWhatWasLeftAlone(t *testing.T) {
+	a := fake.New()
+	req, r, _ := applied(t, a)
+	s := a.Config.Settings["work_mem"]
+	s.Value = "12345"
+	a.Config.Settings["work_mem"] = s
+	a.RestoreErr = map[string]error{"max_wal_size": errors.New("boom")}
+	_, err := Rollback(context.Background(), a, r, req.Dir)
+	for _, want := range []string{"boom", "someone else changed them since: work_mem"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err lacks %q: %v", want, err)
+		}
+	}
+}
+
+const pool = "innodb_buffer_pool_size"
+
+// poolRecord is a pool raised from 1 GiB to 2 GiB, on a server that now holds
+// live and persisted.
+func poolRecord(t *testing.T, live, persisted string) (*fake.Adapter, *Record, string) {
+	t.Helper()
+	a := fake.New()
+	a.Config.Settings[pool] = setting(live, "B")
+	a.Persisted = map[string]string{pool: persisted}
+	a.Chunks = map[string]int64{pool: 1 << 20}
+	r := &Record{
+		Format: recordFormat, ID: "20260102T150405Z-0a1b2c3d4e5f", Engine: "mysql",
+		Changes: []Entry{{Knob: pool, PreviousLive: "1073741824", New: "2147483648", Status: StatusApplied}},
+	}
+	dir := t.TempDir() + "/changes"
+	if _, err := r.create(dir); err != nil {
+		t.Fatal(err)
+	}
+	return a, r, dir
+}
+
+func TestRollbackOfTheBufferPool(t *testing.T) {
+	ctx := context.Background()
+	// Its own persisted value makes it ours, whatever it runs at.
+	a, r, dir := poolRecord(t, "1610612736", "2147483648")
+	res, err := Rollback(ctx, a, r, dir)
+	if err != nil || !slices.Equal(res.Restored, []string{pool}) {
+		t.Errorf("third size: %v, %+v", err, res)
+	}
+	// Someone else's persisted value does not.
+	a, r, dir = poolRecord(t, "1610612736", "1610612736")
+	if res, err = Rollback(ctx, a, r, dir); err == nil || len(res.LeftAlone) != 1 {
+		t.Errorf("someone else: %v, %+v", err, res)
+	}
+	a, r, dir = poolRecord(t, "1610612736", "2147483648")
+	a.Busy = map[string]string{pool: "a buffer pool resize is in progress"}
+	if _, err = Rollback(ctx, a, r, dir); err == nil || !strings.Contains(err.Error(), "in progress") ||
+		strings.Contains(err.Error(), "someone else") || len(a.Calls) != 0 {
+		t.Errorf("resizing: %v, calls %q", err, a.Calls)
+	}
+}
+
+func TestPoolThatEndsSlightlyShort(t *testing.T) {
+	ctx := context.Background()
+	a := fake.New()
+	a.Config.Settings[pool] = setting("1073741824", "B")
+	a.Chunks = map[string]int64{pool: 1 << 20}
+	a.Short = map[string]int64{pool: 2 << 20}
+	req := request(t, a)
+	req.Engine = "mysql"
+	req.Input = input(t, "mysql", "8.4.3", map[string]engine.Setting{
+		pool: setting("1073741824", "B"), "max_connections": setting("100", ""),
+		"sort_buffer_size": setting("262144", "B"), "join_buffer_size": setting("262144", "B"),
+		"read_buffer_size": setting("131072", "B"), "read_rnd_buffer_size": setting("262144", "B"),
+		"thread_stack": setting("1048576", "B"), "tmp_table_size": setting("16777216", "B"),
+		"max_heap_table_size": setting("16777216", "B"), "binlog_cache_size": setting("32768", "B"),
+		"innodb_buffer_pool_chunk_size": setting("134217728", "B"), "innodb_buffer_pool_instances": setting("8", ""),
+		safety.MySQLPersistedRead: setting("yes", ""), safety.MySQLSizeSource: setting("COMMAND_LINE", ""),
+		safety.MySQLChunkSource: setting("COMMAND_LINE", ""), safety.MySQLInstancesSource: setting("COMMAND_LINE", ""),
+		"innodb_page_size": setting("16384", "B"),
+		"innodb_buffer_pool_instances" + safety.MySQLPersisted:  setting("8", ""),
+		"innodb_buffer_pool_chunk_size" + safety.MySQLPersisted: setting("134217728", "B"),
+	},
+		rec(pool, "1024", "2048", "MB"))
+	res, err := Apply(ctx, req)
+	if err != nil || len(res.Applied) != 1 {
+		t.Fatalf("apply: %v, %+v", err, res)
+	}
+	r, err := Load(req.Dir, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The way back ends short of the earlier size too.
+	got, err := Rollback(ctx, a, r, req.Dir)
+	if err != nil || len(got.Restored) != 1 || a.Config.Settings[pool].Value != "1071644672" {
+		t.Errorf("rollback: %v, %+v, %s", err, got, a.Config.Settings[pool].Value)
+	}
+}
+
+func TestStandbyWarning(t *testing.T) {
+	knobs := []string{"work_mem", "max_connections"}
+	got := StandbyWarning(1, knobs)
+	for _, want := range []string{"max_connections", "raise on every standby first", "lower on the primary first"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q lacks %q", got, want)
+		}
+	}
+	if StandbyWarning(0, knobs) != "" || StandbyWarning(1, []string{"work_mem"}) != "" {
+		t.Error("warned without need")
+	}
+}

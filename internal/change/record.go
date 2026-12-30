@@ -69,6 +69,9 @@ type Record struct {
 	Created       time.Time `json:"created"`
 	Server        Server    `json:"server"`
 	Changes       []Entry   `json:"changes"`
+	// KeepOpen makes Rollback leave the file as it is: the server process is
+	// not the one that was changed.
+	KeepOpen bool `json:"-"`
 }
 
 var changeID = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$`)
@@ -207,6 +210,9 @@ func Load(dir, id string) (*Record, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	if err := errors.Join(checkOwnerOnlyWrite(dir), checkOwnerOnlyWrite(path)); err != nil {
+		return nil, fmt.Errorf("not trusting the rollback file: %w", err)
+	}
 	b, err := io.ReadAll(io.LimitReader(f, maxRecord+1))
 	if err != nil {
 		return nil, err

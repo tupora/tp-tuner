@@ -29,7 +29,7 @@ WHERE f.error IS NOT NULL
 	// pg_stat_file cuts the time to whole seconds, so a file written in the
 	// second of the last reload counts as newer. A file that supplies a running
 	// value and is gone counts too.
-	unloadedSQL = `SELECT file FROM (
+	unloadedSQL = `SELECT file, file = current_setting('data_directory') || '/postgresql.auto.conf' AS auto FROM (
   SELECT sourcefile AS file FROM pg_file_settings WHERE sourcefile IS NOT NULL
   UNION SELECT sourcefile FROM pg_settings WHERE sourcefile IS NOT NULL
   UNION SELECT current_setting('config_file')
@@ -70,6 +70,47 @@ const applyGrants = "on PostgreSQL 15 and later grant the tuning role: pg_monito
 // only what was asked: pg_reload_conf() also activates edits that others made
 // to the configuration files and never loaded.
 func (a *Adapter) Preflight(ctx context.Context) error {
+	if err := a.mayAlterAndReload(ctx); err != nil {
+		return err
+	}
+	if err := a.fileErrors(ctx); err != nil {
+		return err
+	}
+	others, own, err := a.unloaded(ctx)
+	if err != nil {
+		return err
+	}
+	if own != "" {
+		others = append(others, own)
+	}
+	return unloadedError(others)
+}
+
+// RestorePreflight is Preflight before a restore. It lets postgresql.auto.conf
+// be newer than the last reload, as an apply whose reload failed leaves it, and
+// only warns: that file is what a restore writes.
+func (a *Adapter) RestorePreflight(ctx context.Context) (string, error) {
+	if err := a.mayAlterAndReload(ctx); err != nil {
+		return "", err
+	}
+	if err := a.fileErrors(ctx); err != nil {
+		return "", err
+	}
+	others, own, err := a.unloaded(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := unloadedError(others); err != nil {
+		return "", err
+	}
+	if own != "" {
+		return fmt.Sprintf("%q changed since the last reload: other ALTER SYSTEM changes waiting in it "+
+			"are loaded by the rollback too", own), nil
+	}
+	return "", nil
+}
+
+func (a *Adapter) mayAlterAndReload(ctx context.Context) error {
 	v, err := a.version(ctx)
 	if err != nil {
 		return err
@@ -88,6 +129,11 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 	case text(roles["allow_alter_system"]) == "off":
 		return errors.New("allow_alter_system is off on this server")
 	}
+	return nil
+}
+
+// fileErrors refuses configuration files a reload would not take.
+func (a *Adapter) fileErrors(ctx context.Context) error {
 	rows, err := a.q.Query(ctx, fileErrorsSQL)
 	if err != nil {
 		return fmt.Errorf("check the configuration files for errors: %w; %s", err, applyGrants)
@@ -97,19 +143,36 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 		return fmt.Errorf("the configuration files have %d error(s), first %q line %d: %q; fix them first",
 			len(rows), text(rows[0]["file"]), int(line), text(rows[0]["error"]))
 	}
-	rows, err = a.q.Query(ctx, unloadedSQL)
-	if err != nil {
-		return fmt.Errorf("check the configuration files for unloaded edits: %w; %s", err, applyGrants)
-	}
-	if len(rows) > 0 {
-		files := make([]string, len(rows))
-		for i, r := range rows {
-			files[i] = fmt.Sprintf("%q", text(r["file"]))
-		}
-		return fmt.Errorf("changed or missing since the last reload: %s; reloading would activate those edits "+
-			"too, so check them and run SELECT pg_reload_conf() first", strings.Join(files, ", "))
-	}
 	return nil
+}
+
+// unloaded names the configuration files that changed or went missing since
+// the last reload, postgresql.auto.conf apart from the others.
+func (a *Adapter) unloaded(ctx context.Context) (others []string, own string, err error) {
+	rows, err := a.q.Query(ctx, unloadedSQL)
+	if err != nil {
+		return nil, "", fmt.Errorf("check the configuration files for unloaded edits: %w; %s", err, applyGrants)
+	}
+	for _, r := range rows {
+		if auto, _ := r["auto"].(bool); auto {
+			own = text(r["file"])
+		} else {
+			others = append(others, text(r["file"]))
+		}
+	}
+	return others, own, nil
+}
+
+func unloadedError(files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	quoted := make([]string, len(files))
+	for i, f := range files {
+		quoted[i] = fmt.Sprintf("%q", f)
+	}
+	return fmt.Errorf("changed or missing since the last reload: %s; reloading would activate those edits "+
+		"too, so check them and run SELECT pg_reload_conf() first", strings.Join(quoted, ", "))
 }
 
 // State reads pg_settings and the entry in postgresql.auto.conf.

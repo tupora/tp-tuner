@@ -177,14 +177,23 @@ func TestApplyAndRollbackCommands(t *testing.T) {
 	}
 	a.Info.ManagedService = ""
 
-	// A restart since, and files newer than the last load, are only warnings.
+	// An edit that was never loaded refuses the rollback before any change.
+	a.RestoreRefusal = errors.New("unloaded edits")
+	out, err = run(t, "rollback", id)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed on the server: unloaded edits") ||
+		len(a.Calls) != 0 {
+		t.Fatalf("%v, calls %q\n%s", err, a.Calls, out)
+	}
+	a.RestoreRefusal = nil
+
+	// A restart since is only a warning, as is what the engine warns about.
 	a.Info.Server.Instance = "b"
-	a.PreflightErr = errors.New("unloaded edits")
+	a.RestoreWarning = "auto.conf changed"
 	out, err = run(t, "rollback", id)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	contains(t, out, "started again", "Warning: unloaded edits", "Restored and verified:", "work_mem")
+	contains(t, out, "started again", "Warning: auto.conf changed", "Restored and verified:", "work_mem")
 	if a.Config.Settings["work_mem"].Value != "4096" || len(a.Persisted) != 0 {
 		t.Errorf("settings = %v, persisted %v", a.Config.Settings["work_mem"], a.Persisted)
 	}

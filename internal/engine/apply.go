@@ -26,6 +26,10 @@ type SettingState struct {
 type Changer interface {
 	// Preflight returns a server-wide reason not to change any setting.
 	Preflight(ctx context.Context) error
+	// RestorePreflight returns a server-wide reason not to restore any setting
+	// now, or else a warning about what a restore would do besides; both may
+	// be empty.
+	RestorePreflight(ctx context.Context) (warning string, err error)
 	// State reads one setting.
 	State(ctx context.Context, name string) (SettingState, error)
 	// SetStatement is the statement Set runs, for a dry run.

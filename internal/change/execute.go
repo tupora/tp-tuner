@@ -279,12 +279,18 @@ type Restored struct {
 	Already  []string // found as they were
 	// LeftAlone names settings changed by someone else since, with their state.
 	LeftAlone []string
+	// Warnings are what a restore does besides bringing settings back.
+	Warnings []string
 }
+
+// unsafeRestore is a reason of the server not to restore anything now.
+type unsafeRestore struct{ error }
 
 // Rollback brings back the settings of a record, newest first, on a server
 // that SameServer accepted. A setting that holds neither the value applied nor
-// the earlier one is left alone. It stops at the first failure; the rollback
-// file then allows another run.
+// the earlier one is left alone. It stops before a restore the server's
+// RestorePreflight refuses, and at the first failure; the rollback file then
+// allows another run.
 func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Restored, error) {
 	var res Restored
 	dir = filepath.Clean(dir)
@@ -296,7 +302,16 @@ func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Res
 		if err := ctx.Err(); err != nil {
 			return res, fmt.Errorf("rollback interrupted before %s; run it again", c.Knob)
 		}
-		if err := rollbackOne(ctx, a, r, c, dir, &res); err != nil {
+		err := rollbackOne(ctx, a, r, c, dir, &res)
+		var refused unsafeRestore
+		switch {
+		case errors.As(err, &refused):
+			done := "nothing was changed on the server"
+			if len(res.Restored) > 0 {
+				done = "nothing more was changed after restoring " + strings.Join(res.Restored, ", ")
+			}
+			return res, fmt.Errorf("rollback refused at %s, %s: %w; then run the rollback again", c.Knob, done, err)
+		case err != nil:
 			return res, fmt.Errorf("rollback stopped at %s: %w; run it again when the cause is fixed", c.Knob, err)
 		}
 	}
@@ -335,6 +350,15 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	if !liveKnown || !persistedKnown {
 		res.LeftAlone = append(res.LeftAlone, fmt.Sprintf("%s (%s; applied %q)", c.Knob, describe(state), c.New))
 		return nil
+	}
+	// Asked only when something is about to be restored, and before each, as
+	// the server may have been edited meanwhile.
+	warning, err := a.RestorePreflight(ctx)
+	if err != nil {
+		return unsafeRestore{err}
+	}
+	if warning != "" && !slices.Contains(res.Warnings, warning) {
+		res.Warnings = append(res.Warnings, warning)
 	}
 	err = a.Restore(ctx, c.Knob, engine.SettingState{Live: c.PreviousLive, Persisted: c.PreviousPersisted})
 	after, stateErr := a.State(ctx, c.Knob)

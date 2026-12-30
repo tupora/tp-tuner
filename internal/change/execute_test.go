@@ -5,6 +5,7 @@ package change
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -311,6 +312,49 @@ func TestRollbackFailureCanBeRunAgain(t *testing.T) {
 	}
 	if _, err := Rollback(ctx, a, record, req.Dir); err != nil || values(a) != "4 1024 4096" {
 		t.Errorf("%v, values %s", err, values(a))
+	}
+}
+
+func TestRollbackRefusedByTheServer(t *testing.T) {
+	ctx := context.Background()
+	a := fake.New()
+	req := request(t, a)
+	res, err := Apply(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func() *Record {
+		record, err := Load(req.Dir, res.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	a.Calls = nil
+	a.RestoreRefusal = errors.New("unloaded edits")
+	_, err = Rollback(ctx, a, load(), req.Dir)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed on the server: unloaded edits") {
+		t.Errorf("err = %v", err)
+	}
+	if len(a.Calls) != 0 || statuses(t, req.Dir, res.ID) != "applied applied applied" {
+		t.Errorf("calls %q, %s", a.Calls, statuses(t, req.Dir, res.ID))
+	}
+	a.RestoreRefusal, a.RestoreWarning = nil, "also loads others"
+	restored, err := Rollback(ctx, a, load(), req.Dir)
+	if err != nil || values(a) != "4 1024 4096" || !slices.Equal(restored.Warnings, []string{"also loads others"}) {
+		t.Errorf("%+v, %v, values %s", restored, err, values(a))
+	}
+
+	// With nothing left to restore on the server, it is not asked.
+	record := load()
+	for i := range record.Changes {
+		record.Changes[i].Status = StatusApplied
+	}
+	a.Calls = nil
+	a.RestoreRefusal = errors.New("unloaded edits")
+	restored, err = Rollback(ctx, a, record, req.Dir)
+	if err != nil || len(restored.Already) != 3 || len(a.Calls) != 0 || len(restored.Warnings) != 0 {
+		t.Errorf("%+v, %v, calls %q", restored, err, a.Calls)
 	}
 }
 

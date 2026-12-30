@@ -63,12 +63,10 @@ func newRollbackCmd() *cobra.Command {
 			if r.Server.Instance != "" && r.Server.Instance != info.Server.Instance {
 				out.printf("Warning: the server process has started again since the change.")
 			}
-			// Only a warning: an apply whose reload failed leaves the files
-			// newer than the last load, which must not block undoing it.
-			if err := a.Preflight(ctx); err != nil {
-				out.printf("Warning: %s", plain(err.Error()))
-			}
 			res, err := change.Rollback(ctx, a, r, dir)
+			for _, w := range res.Warnings {
+				out.printf("Warning: %s", plain(w))
+			}
 			if len(res.Restored) > 0 {
 				out.printf("Restored and verified: %s", strings.Join(res.Restored, ", "))
 			}

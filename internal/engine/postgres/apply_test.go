@@ -96,6 +96,51 @@ func TestPreflight(t *testing.T) {
 	}
 }
 
+func TestRestorePreflight(t *testing.T) {
+	ctx := context.Background()
+	const auto = "/d/postgresql.auto.conf"
+	own := map[string]any{"file": auto, "auto": true}
+	hba := map[string]any{"file": "/d/pg_hba.conf", "auto": false}
+
+	q := healthy(16)
+	if warning, err := adapter(q).RestorePreflight(ctx); warning != "" || err != nil {
+		t.Errorf("healthy: %q, %v", warning, err)
+	}
+	// postgresql.auto.conf alone only warns; apply still refuses it.
+	q.results[unloadedSQL] = rows{own}
+	warning, err := adapter(q).RestorePreflight(ctx)
+	if err != nil || !strings.Contains(warning, auto) || !strings.Contains(warning, "other ALTER SYSTEM changes") {
+		t.Errorf("auto.conf: %q, %v", warning, err)
+	}
+	if err := adapter(q).Preflight(ctx); err == nil || !strings.Contains(err.Error(), auto) {
+		t.Errorf("Preflight = %v", err)
+	}
+	// Any other file refuses, and only those are named.
+	q.results[unloadedSQL] = rows{hba, own}
+	_, err = adapter(q).RestorePreflight(ctx)
+	if err == nil || !strings.Contains(err.Error(), "pg_hba.conf") || strings.Contains(err.Error(), "auto.conf") ||
+		!strings.Contains(err.Error(), "pg_reload_conf()") {
+		t.Errorf("other file: %v", err)
+	}
+
+	for want, change := range map[string]func(q *recorder){
+		"fix them first": func(q *recorder) {
+			q.results[fileErrorsSQL] = rows{{"file": "/d/postgresql.conf", "line": int64(3), "error": "syntax error"}}
+		},
+		"files for errors": func(q *recorder) { q.errs[fileErrorsSQL] = errors.New("permission denied") },
+		"unloaded edits":   func(q *recorder) { q.errs[unloadedSQL] = errors.New("permission denied") },
+		"pg_reload_conf": func(q *recorder) {
+			q.results[applyRolesSQL] = rows{{"superuser": false, "may_reload": false}}
+		},
+	} {
+		q := healthy(16)
+		change(q)
+		if _, err := adapter(q).RestorePreflight(ctx); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("RestorePreflight = %v, want %q", err, want)
+		}
+	}
+}
+
 func TestState(t *testing.T) {
 	ctx := context.Background()
 	query := fmt.Sprintf(stateSQLFormat, parameterPrivilege)

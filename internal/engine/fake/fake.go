@@ -24,7 +24,10 @@ type Adapter struct {
 	Persisted    map[string]string // stored values, as by ALTER SYSTEM
 	Problems     map[string]string // State reports these
 	PreflightErr error
-	StateErr     map[string]error
+	// What RestorePreflight returns.
+	RestoreWarning string
+	RestoreRefusal error
+	StateErr       map[string]error
 	// SetErr and RestoreErr make Set and Restore of a setting fail without
 	// changing it.
 	SetErr, RestoreErr map[string]error
@@ -107,6 +110,11 @@ func (a *Adapter) CurrentConfig(context.Context) (engine.Config, error) {
 
 // Preflight returns a.PreflightErr.
 func (a *Adapter) Preflight(context.Context) error { return a.PreflightErr }
+
+// RestorePreflight returns a.RestoreWarning and a.RestoreRefusal.
+func (a *Adapter) RestorePreflight(context.Context) (string, error) {
+	return a.RestoreWarning, a.RestoreRefusal
+}
 
 // State returns the running and the persisted value.
 func (a *Adapter) State(_ context.Context, name string) (engine.SettingState, error) {

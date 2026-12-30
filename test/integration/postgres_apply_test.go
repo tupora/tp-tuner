@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/tupora/tp-tuner/internal/change"
+	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/engine"
+	"github.com/tupora/tp-tuner/internal/recommend"
+)
+
+var postgresKnobs = []string{
+	"shared_buffers", "effective_cache_size", "work_mem", "maintenance_work_mem", "max_connections", "max_wal_size",
+	"checkpoint_completion_target", "random_page_cost", "effective_io_concurrency", "autovacuum_max_workers",
+	"autovacuum_vacuum_scale_factor", "autovacuum_analyze_scale_factor", "autovacuum_vacuum_cost_limit",
+	"max_worker_processes", "max_parallel_workers", "max_parallel_workers_per_gather",
+	"max_parallel_maintenance_workers", "fsync", "synchronous_commit", "full_page_writes",
+}
+
+// pgAdmin is an independent superuser session, one per query so that it
+// outlives restarts.
+type pgAdmin struct {
+	ctx    context.Context
+	config *pgx.ConnConfig
+}
+
+func (p pgAdmin) connect(t *testing.T) *pgx.Conn {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for {
+		conn, err := pgx.ConnectConfig(p.ctx, p.config.Copy())
+		if err == nil {
+			return conn
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func (p pgAdmin) exec(t *testing.T, queries ...string) {
+	t.Helper()
+	conn := p.connect(t)
+	defer func() { _ = conn.Close(p.ctx) }()
+	for _, q := range queries {
+		if _, err := conn.Exec(p.ctx, q); err != nil {
+			t.Fatalf("%s: %v", strings.SplitN(q, "PASSWORD", 2)[0], err)
+		}
+	}
+}
+
+func (p pgAdmin) text(t *testing.T, query string, args ...any) string {
+	t.Helper()
+	conn := p.connect(t)
+	defer func() { _ = conn.Close(p.ctx) }()
+	var v *string
+	if err := conn.QueryRow(p.ctx, query, args...).Scan(&v); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	if v == nil {
+		return ""
+	}
+	return *v
+}
+
+func (p pgAdmin) value(t *testing.T, knob string) string {
+	t.Helper()
+	return p.text(t, `SELECT setting FROM pg_settings WHERE name = $1`, knob)
+}
+
+// stored is the entries of postgresql.auto.conf, in name order.
+func (p pgAdmin) stored(t *testing.T) string {
+	t.Helper()
+	return p.text(t, `SELECT string_agg(line, '; ' ORDER BY line)
+		FROM regexp_split_to_table(pg_read_file('postgresql.auto.conf'), E'\n') AS line
+		WHERE line <> '' AND line NOT LIKE '#%'`)
+}
+
+// state is every catalog setting and every stored one.
+func (p pgAdmin) state(t *testing.T) string {
+	t.Helper()
+	return p.text(t, `SELECT string_agg(name || '=' || setting, ' ' ORDER BY name)
+		FROM pg_settings WHERE name = ANY($1)`, postgresKnobs) + " stored: " + p.stored(t)
+}
+
+func TestApplyPostgres(t *testing.T) {
+	for _, image := range []string{"postgres:13", "postgres:15", "postgres:17", "postgres:18"} {
+		t.Run(image, func(t *testing.T) { testApplyPostgres(t, image) })
+	}
+}
+
+func testApplyPostgres(t *testing.T, image string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	major, err := strconv.Atoi(strings.TrimPrefix(image, "postgres:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootPassword, password, halfPassword := testPassword(), testPassword(), testPassword()
+	container, err := postgres.Run(ctx, image, postgres.WithDatabase("app"), postgres.WithUsername("admin"),
+		postgres.WithPassword(rootPassword), postgres.BasicWaitStrategies())
+	testcontainers.CleanupContainer(t, container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The mapped port changes at a restart, which the relay hides.
+	mapped := func() *pgx.ConnConfig {
+		dsn, err := container.ConnectionString(ctx, "sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := pgx.ParseConfig(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	first := mapped()
+	port, local := newRelay(t, int(first.Port))
+	cfg := first.Copy()
+	cfg.Host, cfg.Port, cfg.Fallbacks = "127.0.0.1", uint16(local), nil
+	admin := pgAdmin{ctx, cfg}
+	restartServer := func() {
+		if err := container.Stop(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := container.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		port.to.Store(int64(mapped().Port))
+		admin.exec(t, `SELECT 1`)
+	}
+
+	admin.exec(t,
+		`CREATE ROLE half LOGIN PASSWORD '`+halfPassword+`'`,
+		`GRANT pg_monitor TO half`,
+		`CREATE ROLE tuner LOGIN PASSWORD '`+password+`'`,
+		`GRANT pg_monitor TO tuner`)
+	role := "tuner"
+	if major >= 15 {
+		// The documented least privileges, and nothing more.
+		admin.exec(t,
+			`GRANT ALTER SYSTEM ON PARAMETER `+strings.Join(postgresKnobs, ", ")+` TO tuner`,
+			`GRANT EXECUTE ON FUNCTION pg_reload_conf() TO tuner`,
+			`GRANT SELECT ON pg_file_settings TO tuner`,
+			`GRANT EXECUTE ON FUNCTION pg_show_all_file_settings() TO tuner`,
+			`GRANT EXECUTE ON FUNCTION pg_stat_file(text, boolean) TO tuner`)
+	} else {
+		// Before 15 ALTER SYSTEM takes a superuser.
+		admin.exec(t, `ALTER ROLE tuner SUPERUSER`)
+	}
+	target := config.Target{
+		Engine: "postgres", Host: "127.0.0.1", Port: local, User: role, Database: "app",
+		SSLMode: "disable", PasswordEnv: passwordEnv,
+	}
+	tp := newApplier(ctx, t, target, password)
+	propose(t, func(c engine.Config) []recommend.Recommendation {
+		return []recommend.Recommendation{
+			proposal("synchronous_commit", c.Settings["synchronous_commit"].Value, "off", ""),
+		}
+	})
+
+	// A stored entry from before, equal to the default.
+	// File times are compared by the second, so the reload comes a second later.
+	admin.exec(t, `ALTER SYSTEM SET random_page_cost = '4'`, `SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
+	time.Sleep(2 * time.Second)
+	before := admin.state(t)
+	loaded := admin.text(t, `SELECT pg_conf_load_time()::text`)
+
+	out := tp.dryRun(t, "--allow-durability-tradeoffs")
+	same(t, "after the dry run", admin.state(t), before)
+	same(t, "load time after the dry run", admin.text(t, `SELECT pg_conf_load_time()::text`), loaded)
+	if !strings.Contains(out, `ALTER SYSTEM SET "random_page_cost" TO '2'`) || strings.Contains(out, "change nothing") {
+		t.Errorf("dry run:\n%s", out)
+	}
+
+	// Without the flag the durability knob stays.
+	record, out := tp.yes(t)
+	if !strings.Contains(out, "trades durability") {
+		t.Errorf("durability knob not reported:\n%s", out)
+	}
+	same(t, "durability knob without the flag", admin.value(t, "synchronous_commit"), "on")
+	for _, c := range record.Changes {
+		same(t, c.Knob+" applied", admin.value(t, c.Knob), c.New)
+		if !strings.Contains(admin.stored(t), c.Knob+" = '"+c.New+"'") {
+			t.Errorf("%s is not stored: %s", c.Knob, admin.stored(t))
+		}
+		switch p := c.PreviousPersisted; {
+		case c.Knob == "random_page_cost" && (p == nil || *p != "4"):
+			t.Errorf("previous entry of %s = %v", c.Knob, p)
+		case c.Knob != "random_page_cost" && p != nil:
+			t.Errorf("%s had no entry: %q", c.Knob, *p)
+		}
+	}
+	entry(t, record, "random_page_cost")
+	tp.rollback(t, record.ID)
+	// Only the earlier entry remains, and every value is the original one.
+	same(t, "after rollback", admin.state(t), before)
+
+	// The change survives a restart, and so does the rollback.
+	record, _ = tp.yes(t, "--allow-durability-tradeoffs")
+	same(t, "durability knob", admin.value(t, "synchronous_commit"), "off")
+	restartServer()
+	for _, c := range record.Changes {
+		same(t, c.Knob+" after a restart", admin.value(t, c.Knob), c.New)
+	}
+	tp.rollback(t, record.ID)
+	same(t, "after rollback", admin.state(t), before)
+	restartServer()
+	same(t, "after rollback and a restart", admin.state(t), before)
+
+	// An edit that was never loaded would be activated by the reload.
+	time.Sleep(2 * time.Second)
+	code, _, err := container.Exec(ctx, []string{"sh", "-c", `echo "log_min_duration_statement = 1234" >> "$PGDATA/postgresql.conf"`})
+	if err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	files := tp.files(t)
+	out, err = tp.apply(t, "--yes")
+	if err == nil || !strings.Contains(err.Error(), "changed or missing since the last reload") ||
+		!strings.Contains(err.Error(), "postgresql.conf") {
+		t.Errorf("apply with an unloaded edit: %v\n%s", err, out)
+	}
+	if out = tp.dryRun(t); !strings.Contains(out, "change nothing") {
+		t.Errorf("dry run with an unloaded edit:\n%s", out)
+	}
+	same(t, "after the refused apply", admin.state(t), before)
+	same(t, "unloaded edit", admin.value(t, "log_min_duration_statement"), "-1")
+	same(t, "files", tp.files(t), files)
+	admin.exec(t, `SELECT pg_reload_conf()`)
+
+	// A role without the grants is told what it lacks.
+	tp.target.User, tp.password = "half", halfPassword
+	want := "pg_reload_conf"
+	if major < 15 {
+		want = "only a superuser"
+	}
+	out, err = tp.apply(t, "--yes")
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("apply without the grants: %v\n%s", err, out)
+	}
+	same(t, "after the refused apply", admin.state(t), before)
+	if r, err := change.Load(tp.dir, record.ID); err != nil || r.Engine != "postgres" {
+		t.Errorf("record: %v, %v", r, err)
+	}
+}

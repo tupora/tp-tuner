@@ -358,6 +358,41 @@ func TestRollbackRefusedByTheServer(t *testing.T) {
 	}
 }
 
+func TestRollbackSaysWhatIsItsOwn(t *testing.T) {
+	a := fake.New()
+	req := request(t, a)
+	res, err := Apply(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := Load(req.Dir, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := "1024"
+	record.Changes[0].Status = StatusPlanned
+	record.Changes[1].Status, record.Changes[1].PreviousPersisted = StatusRestored, &before
+	record.Changes[2].Status = StatusStarted
+	a.RestoreRefusal = errors.New("enough")
+	if _, err := Rollback(context.Background(), a, record, req.Dir); err == nil {
+		t.Fatal("not refused")
+	}
+	got := map[string]string{}
+	for knob, states := range a.RestoreOwned {
+		for _, s := range states {
+			if s == nil {
+				got[knob] += "none "
+			} else {
+				got[knob] += *s + " "
+			}
+		}
+	}
+	want := map[string]string{"max_wal_size": "2048 1024 ", "work_mem": "8192 none "}
+	if !maps.Equal(got, want) {
+		t.Errorf("own = %v, want %v", got, want)
+	}
+}
+
 // A crash between a change and the record of it leaves "started" on disk,
 // which a rollback must still undo.
 func TestRollbackAfterACrash(t *testing.T) {

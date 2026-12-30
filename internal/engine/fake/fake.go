@@ -26,9 +26,10 @@ type Adapter struct {
 	PreflightErr error
 	// OnPreflight runs in Preflight, after the analysis has read the server.
 	OnPreflight func()
-	// What RestorePreflight returns.
+	// What RestorePreflight returns, and what it was last given.
 	RestoreWarning string
 	RestoreRefusal error
+	RestoreOwned   engine.Owned
 	StateErr       map[string]error
 	// SetErr and RestoreErr make Set and Restore of a setting fail without
 	// changing it.
@@ -118,8 +119,10 @@ func (a *Adapter) Preflight(context.Context) error {
 	return a.PreflightErr
 }
 
-// RestorePreflight returns a.RestoreWarning and a.RestoreRefusal.
-func (a *Adapter) RestorePreflight(context.Context) (string, error) {
+// RestorePreflight keeps own in a.RestoreOwned and returns a.RestoreWarning
+// and a.RestoreRefusal.
+func (a *Adapter) RestorePreflight(_ context.Context, own engine.Owned) (string, error) {
+	a.RestoreOwned = own
 	return a.RestoreWarning, a.RestoreRefusal
 }
 

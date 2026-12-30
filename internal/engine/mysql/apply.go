@@ -58,7 +58,7 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 
 // RestorePreflight only warns: a restore sets one variable and activates
 // nothing else, so no reason of Preflight makes undoing a change unsafe.
-func (a *Adapter) RestorePreflight(ctx context.Context) (string, error) {
+func (a *Adapter) RestorePreflight(ctx context.Context, _ engine.Owned) (string, error) {
 	if err := a.Preflight(ctx); err != nil {
 		return err.Error(), nil
 	}

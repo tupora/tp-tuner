@@ -322,6 +322,18 @@ func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Res
 	return res, nil
 }
 
+// owned is what of the server's persisted settings a change may have written.
+// A planned setting was never touched.
+func owned(r *Record) engine.Owned {
+	own := engine.Owned{}
+	for _, c := range r.Changes {
+		if c.Status != StatusPlanned {
+			own[c.Knob] = []*string{&c.New, c.PreviousPersisted}
+		}
+	}
+	return own
+}
+
 func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir string, res *Restored) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeTimeout)
 	defer cancel()
@@ -353,7 +365,7 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	}
 	// Asked only when something is about to be restored, and before each, as
 	// the server may have been edited meanwhile.
-	warning, err := a.RestorePreflight(ctx)
+	warning, err := a.RestorePreflight(ctx, owned(r))
 	if err != nil {
 		return unsafeRestore{err}
 	}

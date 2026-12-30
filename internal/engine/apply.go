@@ -22,14 +22,19 @@ type SettingState struct {
 	Problem string
 }
 
+// Owned names the settings of a change that may have touched the server and,
+// for each, the persisted values that are the change's own; nil stands for no
+// persisted entry.
+type Owned map[string][]*string
+
 // Changer changes settings of a server. Nothing else an adapter does writes.
 type Changer interface {
 	// Preflight returns a server-wide reason not to change any setting.
 	Preflight(ctx context.Context) error
 	// RestorePreflight returns a server-wide reason not to restore any setting
-	// now, or else a warning about what a restore would do besides; both may
-	// be empty.
-	RestorePreflight(ctx context.Context) (warning string, err error)
+	// of the change own now, or else a warning about what a restore would do
+	// besides; both may be empty.
+	RestorePreflight(ctx context.Context, own Owned) (warning string, err error)
 	// State reads one setting.
 	State(ctx context.Context, name string) (SettingState, error)
 	// SetStatement is the statement Set runs, for a dry run.

@@ -37,6 +37,10 @@ WHERE f.error IS NOT NULL
   UNION SELECT current_setting('hba_file')
   UNION SELECT current_setting('ident_file')) AS files
 WHERE coalesce((pg_stat_file(file, true)).modification >= date_trunc('second', pg_conf_load_time()), true)
+  -- No postgresql.auto.conf at all, and no value from one, is not an edit.
+  AND NOT (file = current_setting('data_directory') || '/postgresql.auto.conf'
+    AND (pg_stat_file(file, true)).modification IS NULL
+    AND NOT EXISTS (SELECT 1 FROM pg_settings s WHERE s.sourcefile = files.file))
 ORDER BY file`
 
 	// %s is the check for the right to run ALTER SYSTEM on the setting.
@@ -86,26 +90,25 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 	return unloadedError(others)
 }
 
-// RestorePreflight is Preflight before a restore. It lets postgresql.auto.conf
-// be newer than the last reload, as an apply whose reload failed leaves it, and
-// only warns: that file is what a restore writes.
-func (a *Adapter) RestorePreflight(ctx context.Context) (string, error) {
+// RestorePreflight is Preflight before a restore. postgresql.auto.conf may be
+// newer than the last reload, as an apply whose reload failed leaves it, when
+// all that waits in it belongs to own. It never warns.
+func (a *Adapter) RestorePreflight(ctx context.Context, own engine.Owned) (string, error) {
 	if err := a.mayAlterAndReload(ctx); err != nil {
 		return "", err
 	}
 	if err := a.fileErrors(ctx); err != nil {
 		return "", err
 	}
-	others, own, err := a.unloaded(ctx)
+	others, auto, err := a.unloaded(ctx)
 	if err != nil {
 		return "", err
 	}
 	if err := unloadedError(others); err != nil {
 		return "", err
 	}
-	if own != "" {
-		return fmt.Sprintf("%q changed since the last reload: other ALTER SYSTEM changes waiting in it "+
-			"are loaded by the rollback too", own), nil
+	if auto != "" {
+		return "", a.waiting(ctx, own)
 	}
 	return "", nil
 }

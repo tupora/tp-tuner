@@ -249,6 +249,18 @@ func TestMySQLFailover(t *testing.T) {
 				!warned(report, "different server ID") || warned(report, "earlier primary") {
 				t.Errorf("back on the old primary: warnings = %q", report.Warnings)
 			}
+
+			// A replica for a while and then a primary again. A source set
+			// but never started is enough for the role to change.
+			changed := newFrontend(ctx, t, second)
+			changed.collect(ctx, t, second.password)
+			execAll(ctx, t, newConn, `CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1'`)
+			changed.collect(ctx, t, second.password)
+			execAll(ctx, t, newConn, `RESET REPLICA ALL`)
+			changed.collect(ctx, t, second.password)
+			if report := changed.recommend(ctx, t, second.password); !warned(report, "1 with a role change") {
+				t.Errorf("across a role change: warnings = %q", report.Warnings)
+			}
 		})
 	}
 }

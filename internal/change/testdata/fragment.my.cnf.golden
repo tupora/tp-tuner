@@ -1,0 +1,13 @@
+# tp-tuner change 20260102T150405Z-0a1b2c3d4e5f
+# These settings take effect only after a server RESTART.
+# tp-tuner did not install this file: add the settings to the server's configuration yourself.
+# A value stored by SET PERSIST overrides the configuration file; remove it with RESET PERSIST <name>.
+
+[mysqld]
+
+# previous value: ON
+innodb_doublewrite = OFF
+
+# previous value: 48M
+# check the free disk space first: the server keeps innodb_log_files_in_group redo log files of this size
+innodb_log_file_size = 96M

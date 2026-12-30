@@ -1,0 +1,16 @@
+Target: prod (postgres 16.4)
+Generated: 2026-01-01T00:00:00Z
+
+KNOB                             CURRENT  RECOMMENDED  UNIT  APPLIES
+autovacuum_analyze_scale_factor  0.1      0.05         -     now
+autovacuum_vacuum_cost_limit     200      400          -     now
+autovacuum_vacuum_scale_factor   0.2      0.1          -     now
+effective_cache_size             4096     6144         MB    now
+maintenance_work_mem             64       128          MB    now
+shared_buffers                   128      256          MB    needs a restart
+work_mem                         4096     8192         kB    now
+max_parallel_workers             8        4            -     now
+effective_io_concurrency         1        2            -     now
+random_page_cost                 4        2            -     now
+checkpoint_completion_target     0.5      0.9          -     now
+max_wal_size                     1024     2048         MB    now

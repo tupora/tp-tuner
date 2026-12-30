@@ -46,20 +46,8 @@ func newRecommendCmd() *cobra.Command {
 			if err := report.ValidFormat(o.format); err != nil {
 				return err
 			}
-			profiles := []string{rules.ProfileAuto, rules.ProfileOLTP, rules.ProfileOLAP, rules.ProfileMixed}
-			if !slices.Contains(profiles, o.profile) {
-				return fmt.Errorf("unknown profile %q (want %s)", o.profile, strings.Join(profiles, ", "))
-			}
-			sources := []string{sourceLive, sourceSnapshots, sourcePrometheus}
-			if !slices.Contains(sources, o.source) {
-				return fmt.Errorf("unknown source %q (want %s)", o.source, strings.Join(sources, ", "))
-			}
-			switch {
-			case o.source == sourceLive && cmd.Flags().Changed("window"):
-				return fmt.Errorf("--window applies to history only: --source %s reads the counters as they are now; "+
-					"use --source %s or %s", sourceLive, sourceSnapshots, sourcePrometheus)
-			case o.source != sourceLive && !cmd.Flags().Changed("window"):
-				o.window = defaultWindow
+			if err := o.validate(cmd); err != nil {
+				return err
 			}
 			t, err := loadTarget(args[0])
 			if err != nil {
@@ -72,8 +60,15 @@ func newRecommendCmd() *cobra.Command {
 			return report.Render(cmd.OutOrStdout(), o.format, r)
 		},
 	}
+	cmd.Flags().StringVar(&o.format, "format", report.FormatTable, "output format: table, json or md")
+	o.addFlags(cmd)
+	return cmd
+}
+
+// addFlags registers the analysis flags, which recommend, diff and apply
+// share.
+func (o *recommendOptions) addFlags(cmd *cobra.Command) {
 	f := cmd.Flags()
-	f.StringVar(&o.format, "format", report.FormatTable, "output format: table, json or md")
 	f.StringVar(&o.profile, "profile", rules.ProfileAuto, "workload profile: auto, oltp, olap or mixed")
 	f.StringVar(&o.host.RAM, "ram", "", "RAM of the database host, for example 16GB")
 	f.IntVar(&o.host.CPUs, "cpus", 0, "CPU count of the database host")
@@ -82,7 +77,26 @@ func newRecommendCmd() *cobra.Command {
 	f.StringVar(&o.source, "source", sourceLive,
 		"where metrics come from: live, snapshots or prometheus (PostgreSQL only for now)")
 	f.StringVar(&o.window, "window", "", "history to analyze with --source snapshots or prometheus (default "+defaultWindow+")")
-	return cmd
+}
+
+// validate checks the analysis flags and fills in the default window.
+func (o *recommendOptions) validate(cmd *cobra.Command) error {
+	profiles := []string{rules.ProfileAuto, rules.ProfileOLTP, rules.ProfileOLAP, rules.ProfileMixed}
+	if !slices.Contains(profiles, o.profile) {
+		return fmt.Errorf("unknown profile %q (want %s)", o.profile, strings.Join(profiles, ", "))
+	}
+	sources := []string{sourceLive, sourceSnapshots, sourcePrometheus}
+	if !slices.Contains(sources, o.source) {
+		return fmt.Errorf("unknown source %q (want %s)", o.source, strings.Join(sources, ", "))
+	}
+	switch {
+	case o.source == sourceLive && cmd.Flags().Changed("window"):
+		return fmt.Errorf("--window applies to history only: --source %s reads the counters as they are now; "+
+			"use --source %s or %s", sourceLive, sourceSnapshots, sourcePrometheus)
+	case o.source != sourceLive && !cmd.Flags().Changed("window"):
+		o.window = defaultWindow
+	}
+	return nil
 }
 
 // maxAllowance limits how much of a sampling interval guardSpan adds.
@@ -99,12 +113,31 @@ func guardSpan(snap engine.Snapshot) time.Duration {
 	return snap.Covered
 }
 
+// analysis is a report together with what apply needs to carry it out.
+type analysis struct {
+	report  recommend.Report
+	adapter engine.Adapter // still connected
+	close   func()
+	info    engine.InspectResult
+	conf    engine.Config  // the raw settings the advice is based on
+	guard   safety.Context // what the guardrails judged by
+}
+
 // analyze runs adapter, host info, rules and safety guardrails for a target.
 func analyze(ctx context.Context, name string, t config.Target, o recommendOptions) (recommend.Report, error) {
-	var r recommend.Report
+	a, err := analyzeOpen(ctx, name, t, o)
+	if err != nil {
+		return recommend.Report{}, err
+	}
+	a.close()
+	return a.report, nil
+}
+
+// analyzeOpen is analyze that stays connected. The caller closes the result.
+func analyzeOpen(ctx context.Context, name string, t config.Target, o recommendOptions) (result *analysis, err error) {
 	catalog, err := knobs.Load(t.Engine)
 	if err != nil {
-		return r, err
+		return nil, err
 	}
 	// An empty PostgreSQL host falls back to PGHOST or a service file, which
 	// may name a remote server.
@@ -114,35 +147,40 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 			Host: t.Host, Port: t.Port, User: t.User, Database: t.Database, SSLMode: t.SSLMode,
 		})
 		if err != nil {
-			return r, err
+			return nil, err
 		}
 	}
 	// Resolved before connecting so that missing flags fail fast.
 	host, warnings, err := hostinfo.Resolve(hostinfo.Target{Engine: t.Engine, Host: address}, o.host, hostinfo.Info{})
 	if err != nil {
-		return r, err
+		return nil, err
 	}
 	// Opened before connecting so that a bad source fails fast.
 	var hist *historyInput
 	if o.source != sourceLive {
 		if hist, err = openHistory(o.source, name, t, o.window); err != nil {
-			return r, err
+			return nil, err
 		}
 		defer hist.close()
 	}
 	a, done, err := connect(ctx, t)
 	if err != nil {
-		return r, err
+		return nil, err
 	}
-	defer done()
+	// The caller closes a successful analysis.
+	defer func() {
+		if result == nil {
+			done()
+		}
+	}()
 
 	info, err := a.Inspect(ctx)
 	if err != nil {
-		return r, err
+		return nil, err
 	}
 	conf, err := a.CurrentConfig(ctx)
 	if err != nil {
-		return r, err
+		return nil, err
 	}
 	// The settings are always read live; the metrics may come from history.
 	read := a.Collect
@@ -153,7 +191,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	}
 	snap, err := read(ctx)
 	if err != nil {
-		return r, err
+		return nil, err
 	}
 	for _, p := range info.MissingPrivileges {
 		warnings = append(warnings, fmt.Sprintf("missing %s: %s", p.Name, p.Detail))
@@ -184,17 +222,21 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	if snap.Covered > 0 {
 		uptime, window = max(snap.Uptime, safety.MinWindow), guardSpan(snap)
 	}
-	recs, guardWarnings := safety.Apply(recs, safety.Context{
+	guard := safety.Context{
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
 		RAMRatio: t.RAMRatio, Uptime: uptime, Window: window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
 		SourceWindows: rules.SourceWindows(t.Engine, in),
-	})
+	}
+	recs, guardWarnings := safety.Apply(recs, guard)
 
-	return recommend.Report{
-		Target: name, Engine: t.Engine, Version: info.Version,
-		GeneratedAt:     now().UTC().Truncate(time.Second),
-		Warnings:        append(warnings, guardWarnings...),
-		Recommendations: recs,
+	return &analysis{
+		report: recommend.Report{
+			Target: name, Engine: t.Engine, Version: info.Version,
+			GeneratedAt:     now().UTC().Truncate(time.Second),
+			Warnings:        append(warnings, guardWarnings...),
+			Recommendations: recs,
+		},
+		adapter: a, close: done, info: info, conf: conf, guard: guard,
 	}, nil
 }

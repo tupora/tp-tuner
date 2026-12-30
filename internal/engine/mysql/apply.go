@@ -136,8 +136,12 @@ func (a *Adapter) granted(ctx context.Context, privilege string) (bool, error) {
 	for _, row := range rows {
 		for _, v := range row {
 			privileges, on, found := strings.Cut(text(v), " ON ")
-			if found && strings.HasPrefix(on, "*.* ") &&
-				slices.Contains(strings.Split(strings.TrimPrefix(privileges, "GRANT "), ","), privilege) {
+			if !found || !strings.HasPrefix(on, "*.* ") {
+				continue
+			}
+			// The list may be written "A,B" or "A, B".
+			listed := strings.Split(strings.TrimPrefix(privileges, "GRANT "), ",")
+			if slices.ContainsFunc(listed, func(p string) bool { return strings.TrimSpace(p) == privilege }) {
 				return true, nil
 			}
 		}

@@ -123,10 +123,12 @@ func TestStateAndProblems(t *testing.T) {
 	// Removing a persisted buffer pool entry takes a second privilege.
 	v.resize = nil
 	for grants, ok := range map[string]bool{
-		"GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `t`@`%`":                                   false,
-		"GRANT PERSIST_RO_VARIABLES_ADMIN_X ON *.* TO `t`@`%`":                             false,
-		"GRANT PERSIST_RO_VARIABLES_ADMIN,SYSTEM_VARIABLES_ADMIN ON *.* TO `t`@`%`":        true,
-		"GRANT AUDIT_ADMIN,PERSIST_RO_VARIABLES_ADMIN ON *.* TO `t`@`%` WITH GRANT OPTION": true,
+		"GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `t`@`%`":                                    false,
+		"GRANT PERSIST_RO_VARIABLES_ADMIN_X ON *.* TO `t`@`%`":                              false,
+		"GRANT PERSIST_RO_VARIABLES_ADMIN,SYSTEM_VARIABLES_ADMIN ON *.* TO `t`@`%`":         true,
+		"GRANT AUDIT_ADMIN,PERSIST_RO_VARIABLES_ADMIN ON *.* TO `t`@`%` WITH GRANT OPTION":  true,
+		"GRANT AUDIT_ADMIN, PERSIST_RO_VARIABLES_ADMIN, XA_RECOVER_ADMIN ON *.* TO `t`@`%`": true,
+		"GRANT PERSIST_RO_VARIABLES_ADMIN ON `app`.* TO `t`@`%`":                            false,
 	} {
 		v.grants = grants
 		s, err := a.State(ctx, bufferPool)

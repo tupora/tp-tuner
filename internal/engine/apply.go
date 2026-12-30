@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"time"
 )
 
 // SettingState is one setting as the server holds it now.
@@ -20,6 +21,39 @@ type SettingState struct {
 	// Problem says why this setting cannot safely be changed right now; empty
 	// when it can.
 	Problem string
+	// StoredAge is how long ago Persisted may last have been stored, by the
+	// server's clock: it was stored no later than that. Zero is unknown.
+	StoredAge time.Duration
+	// Chunk is set for a setting the server may leave short of the value asked
+	// for by whole chunks of this size.
+	Chunk int64
+	// Busy says that the server is still putting a value into effect.
+	Busy string
+}
+
+// Is reports whether the running value is value, as far as the server can make
+// it so.
+func (s SettingState) Is(value string) bool { return Reached(s.Live, value, s.Chunk) }
+
+// maxShortfall is the inverse of the largest share of a value the server may
+// stay below it: 200 is 0.5%.
+const maxShortfall = 200
+
+// Reached reports whether live is value, or, with a chunk, short of it by
+// whole chunks that are at most 0.5% of it.
+func Reached(live, value string, chunk int64) bool {
+	if SameValue(live, value) {
+		return true
+	}
+	have, okHave := new(big.Int).SetString(live, 10)
+	want, okWant := new(big.Int).SetString(value, 10)
+	if chunk <= 0 || !okHave || !okWant {
+		return false
+	}
+	short := new(big.Int).Sub(want, have)
+	return short.Sign() > 0 &&
+		new(big.Int).Rem(short, big.NewInt(chunk)).Sign() == 0 &&
+		new(big.Int).Mul(short, big.NewInt(maxShortfall)).Cmp(want) <= 0
 }
 
 // Owned names the settings of a change that may have touched the server and,

@@ -52,6 +52,10 @@ FROM pg_settings WHERE name = $1`
 
 	parameterPrivilege = `current_setting('is_superuser') = 'on' OR has_parameter_privilege($1, 'ALTER SYSTEM')`
 
+	// The time of the file is no earlier than that of any entry in it.
+	storedAgeSQL = `SELECT EXTRACT(EPOCH FROM clock_timestamp() - (pg_stat_file(
+       current_setting('data_directory') || '/postgresql.auto.conf', true)).modification)::float8 AS age`
+
 	liveSQL   = `SELECT setting FROM pg_settings WHERE name = $1`
 	reloadSQL = `SELECT pg_reload_conf() AS ok`
 )
@@ -205,6 +209,7 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	s.Live = text(r["setting"])
 	if p, ok := r["persisted"].(string); ok {
 		s.Persisted = &p
+		s.StoredAge = a.storedAge(ctx)
 	}
 	source, settingContext := text(r["source"]), text(r["context"])
 	mayAlter, _ := r["may_alter"].(bool)
@@ -222,6 +227,20 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 			"TO the tuning role", name)
 	}
 	return s, nil
+}
+
+// storedAge is the age of postgresql.auto.conf, zero when it cannot be read.
+func (a *Adapter) storedAge(ctx context.Context) time.Duration {
+	row, err := a.one(ctx, storedAgeSQL)
+	if err != nil {
+		return 0
+	}
+	age, ok := number(row["age"])
+	if !ok {
+		return 0
+	}
+	// pg_stat_file cuts the time to whole seconds, which adds up to one.
+	return max(time.Duration(age*float64(time.Second))-time.Second, time.Nanosecond)
 }
 
 // SetStatement is the statement Set runs, before it reloads the configuration.

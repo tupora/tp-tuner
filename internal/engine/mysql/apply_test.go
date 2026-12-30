@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,8 @@ type variables struct {
 	stuck             bool // SET changes nothing that is running
 	ran               []string
 	grants            string // what SHOW GRANTS returns
+	age               any    // seconds since SET PERSIST
+	short             int    // what SET leaves the running value below the one asked for
 }
 
 var setRE = regexp.MustCompile("^SET (PERSIST|GLOBAL) `([a-z_]+)` = ([0-9]+)$")
@@ -50,6 +53,8 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 			return rows{{"value": value}}, nil
 		}
 		return rows{}, nil
+	case q == storedAgeSQL:
+		return rows{{"age": v.age}}, nil
 	case q == persistedReadSQL:
 		return rows{}, nil
 	case q == grantsSQL:
@@ -70,7 +75,8 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 			v.persisted[m[2]] = m[3]
 		}
 		if !v.stuck {
-			v.global[m[2]] = m[3]
+			n, _ := strconv.Atoi(m[3])
+			v.global[m[2]] = strconv.Itoa(n - v.short)
 		}
 		return nil, nil
 	}

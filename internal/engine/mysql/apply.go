@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,10 +23,14 @@ const (
 	persistedLoadSQL   = `SHOW GLOBAL VARIABLES WHERE Variable_name = 'persisted_globals_load'`
 	poolResizeStateSQL = `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_resize_status'`
 	grantsSQL          = `SHOW GRANTS`
+	// Computed by the server, free of its time zone.
+	storedAgeSQL = `SELECT UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP(SET_TIME) AS age
+FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
 
 	poolResetPrivilege = "PERSIST_RO_VARIABLES_ADMIN"
 
 	bufferPool    = "innodb_buffer_pool_size"
+	poolChunkKey  = "innodb_buffer_pool_chunk_size"
 	ioCapacityKey = "innodb_io_capacity"
 	ioMaxKey      = "innodb_io_capacity_max"
 )
@@ -94,13 +99,24 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	if len(rows) > 0 {
 		v := text(rows[0]["value"])
 		s.Persisted = &v
+		s.StoredAge = a.storedAge(ctx, name)
+	}
+	if name == bufferPool {
+		s.Chunk = a.poolChunk(ctx)
+		done, status, err := a.resizeDone(ctx)
+		if err != nil {
+			return s, err
+		}
+		if !done {
+			s.Busy = fmt.Sprintf("a buffer pool resize is in progress (%q)", status)
+		}
 	}
 	switch {
 	case engine.CheckValue(Name, s.Live) != nil:
 		s.Problem = fmt.Sprintf("the running value %q is not a number, so it could not be restored", s.Live)
 	case s.Persisted != nil && engine.CheckValue(Name, *s.Persisted) != nil:
 		s.Problem = fmt.Sprintf("the persisted value %q is not a number, so it could not be restored", *s.Persisted)
-	case s.Persisted != nil && !engine.SameValue(*s.Persisted, s.Live):
+	case s.Persisted != nil && !s.Is(*s.Persisted):
 		s.Problem = fmt.Sprintf("the persisted value %s differs from the running value %s (a change is pending "+
 			"or was overridden), and both could not be restored", *s.Persisted, s.Live)
 	case name == bufferPool:
@@ -109,6 +125,33 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 		}
 	}
 	return s, nil
+}
+
+// storedAge is how long ago a persisted variable was set, zero when the server
+// does not say.
+func (a *Adapter) storedAge(ctx context.Context, name string) time.Duration {
+	rows, err := a.q.Query(ctx, storedAgeSQL, name)
+	if err != nil || len(rows) != 1 {
+		return 0
+	}
+	age, ok := number(rows[0]["age"])
+	if !ok || age < 0 {
+		return 0
+	}
+	return max(time.Duration(age*float64(time.Second)), time.Nanosecond)
+}
+
+// poolChunk is the step the buffer pool is sized in, zero when unknown.
+func (a *Adapter) poolChunk(ctx context.Context) int64 {
+	v, err := a.live(ctx, poolChunkKey)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // poolProblem says why the buffer pool cannot safely be changed right now.
@@ -234,7 +277,12 @@ func (a *Adapter) Restore(ctx context.Context, name string, to engine.SettingSta
 		if err := a.set(ctx, "PERSIST", name, *to.Persisted); err != nil {
 			return err
 		}
-		if !engine.SameValue(*to.Persisted, to.Live) {
+		// A pool the server left short is not set again while it is resizing.
+		var chunk int64
+		if name == bufferPool {
+			chunk = a.poolChunk(ctx)
+		}
+		if !engine.Reached(to.Live, *to.Persisted, chunk) {
 			if err := a.set(ctx, "GLOBAL", name, to.Live); err != nil {
 				return err
 			}
@@ -276,12 +324,17 @@ func (a *Adapter) await(ctx context.Context, name, value string) error {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	finished := 0
+	var chunk int64
+	if name == bufferPool {
+		chunk = a.poolChunk(ctx)
+	}
 	for {
 		live, err := a.live(ctx, name)
 		if err != nil {
 			return err
 		}
-		ok, status := engine.SameValue(live, value), ""
+		// The server may leave the pool a few chunks short.
+		ok, status := engine.Reached(live, value, chunk), ""
 		if ok && name == bufferPool {
 			if ok, status, err = a.resizeDone(ctx); err != nil {
 				return err

@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
@@ -38,6 +39,13 @@ type Adapter struct {
 	OnSet func(ctx context.Context, name, value string)
 	// Calls records the Set and Restore calls, such as "set work_mem 8192".
 	Calls []string
+	// StoredAges is the age State reports for a persisted value. Set stores
+	// one as just written.
+	StoredAges map[string]time.Duration
+	// Chunks and Busy are reported by State. Short makes Set and Restore leave
+	// the running value that much below the one asked for.
+	Chunks, Short map[string]int64
+	Busy          map[string]string
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -135,9 +143,9 @@ func (a *Adapter) State(_ context.Context, name string) (engine.SettingState, er
 	if !ok {
 		return engine.SettingState{}, fmt.Errorf("no setting %s", name)
 	}
-	state := engine.SettingState{Live: s.Value, Problem: a.Problems[name]}
+	state := engine.SettingState{Live: s.Value, Problem: a.Problems[name], Chunk: a.Chunks[name], Busy: a.Busy[name]}
 	if p, ok := a.Persisted[name]; ok {
-		state.Persisted = &p
+		state.Persisted, state.StoredAge = &p, a.StoredAges[name]
 	}
 	return state, nil
 }
@@ -148,6 +156,11 @@ func (a *Adapter) SetStatement(name, value string) (string, error) {
 }
 
 func (a *Adapter) put(name, live string) {
+	if short := a.Short[name]; short != 0 {
+		if n, err := strconv.ParseInt(live, 10, 64); err == nil {
+			live = strconv.FormatInt(n-short, 10)
+		}
+	}
 	s := a.Config.Settings[name]
 	s.Value = live
 	a.Config.Settings[name] = s
@@ -166,6 +179,10 @@ func (a *Adapter) Set(ctx context.Context, name, value string) error {
 		a.Persisted = map[string]string{}
 	}
 	a.Persisted[name] = value
+	if a.StoredAges == nil {
+		a.StoredAges = map[string]time.Duration{}
+	}
+	a.StoredAges[name] = time.Nanosecond
 	a.put(name, value)
 	return nil
 }

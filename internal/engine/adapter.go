@@ -107,6 +107,11 @@ type Snapshot struct {
 	// Handover is set by history sources when the samples are of more than one
 	// server: the first of the unbroken run of the last server's.
 	Handover time.Time
+	// PrimarySince is set by history sources when another primary was seen at
+	// the address: the first sample since the server last took it over. Unlike
+	// Handover it is set too when that other one's samples were left out, as
+	// after a failback, so it says nothing about the samples behind Covered.
+	PrimarySince time.Time
 	// Windows holds, per counter source such as "pg_stat_wal", how long its
 	// counters had been accumulating at collection. Zero means the start is
 	// unknown, which caps confidence at medium. A source without an entry is

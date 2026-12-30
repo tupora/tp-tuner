@@ -74,6 +74,17 @@ Knob, current value, recommended value, unit, reason, evidence (metric, value, w
 - Every apply writes a rollback file first.
 - MySQL and PostgreSQL do not expose host RAM or CPU over SQL, so `--ram` and `--cpus` are required for remote targets.
 
+## Apply and rollback
+PostgreSQL and MySQL only. The README lists the files, the grants and the limits.
+
+- `apply` without `--yes` reads only: no statement that changes the server, and no local file.
+- Online changes use `ALTER SYSTEM` with `pg_reload_conf()`, or `SET PERSIST`. Each is verified by reading the running and the persisted value back. Restart settings go into a fragment that is not installed.
+- Refused: managed services; `innodb_redo_log_capacity`, because free disk space cannot be verified over SQL; durability knobs without the flag; increases of memory knobs with unknown RAM; settings whose running and persisted state could not both be restored.
+- The memory budget is checked again for the changes applied now, without the reductions that wait for a restart.
+- All states are read, and compared with those the advice rests on, before the first change; each is read again before its own change. The first failure stops the run, without an automatic rollback.
+- The rollback file is written before the first change, and each change is marked in it before it is made. `rollback` restores the running and the persisted value, and leaves alone a setting that has since changed to a third value.
+- PostgreSQL: nothing is changed while a configuration file has an error or an edit that was not loaded. `rollback` only warns about this.
+
 ## Architecture choices
 - Go, single static binary, cobra CLI.
 - Rules as typed Go code with an embedded YAML knob catalog; no rule DSL in v1.

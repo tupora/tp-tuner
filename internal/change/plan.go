@@ -97,6 +97,12 @@ func MakePlan(in Input) Plan {
 				reason = err.Error()
 			case k.Memory && step.Increase && in.Guard.Host.RAMBytes <= 0:
 				reason = unknownRAM
+			default:
+				// Before the budget: a change that will not happen must not
+				// count in it.
+				if err := checkStep(in, step, r.RequiresRestart); err != nil {
+					reason = err.Error()
+				}
 			}
 		}
 		if reason != "" {

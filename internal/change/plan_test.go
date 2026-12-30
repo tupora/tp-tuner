@@ -276,6 +276,26 @@ func TestMemoryBudgetOfWhatIsAppliedNow(t *testing.T) {
 	}
 }
 
+// A decrease the server would not take frees no memory for an increase.
+func TestRefusedDecreaseMakesNoRoom(t *testing.T) {
+	settings := map[string]engine.Setting{
+		"shared_buffers": setting("65536", "8kB"), "max_connections": setting("100", ""),
+		"work_mem": setting("2048", "kB"), "autovacuum_max_workers": setting("3", ""),
+		"maintenance_work_mem": {Value: "16384", Unit: "kB", Min: "12000"},
+	}
+	in := input(t, "postgres", "16.4", settings, rec("maintenance_work_mem", "16", "8", "MB"),
+		rec("work_mem", "2048", "4096", "kB"))
+	in.Guard.Host.RAMBytes = 1 << 30
+	p := MakePlan(in)
+	// With the 48 MB of autovacuum kept, the budget leaves 2129 kB.
+	if !slices.Equal(steps(p.Apply), []string{"work_mem 2048>2129"}) {
+		t.Errorf("apply = %q", steps(p.Apply))
+	}
+	if !strings.Contains(refusal(p, "maintenance_work_mem"), "minimum") {
+		t.Errorf("refused = %+v", p.Refused)
+	}
+}
+
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join("testdata", name)

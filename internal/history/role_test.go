@@ -80,6 +80,17 @@ func TestRoleChangeAndBack(t *testing.T) {
 				{minute: 3, id: "8", role: r, start: -60, count: 9000}, m(4, p, 120)},
 			total: 120, covered: 4,
 		},
+		// A PostgreSQL standby is promoted in the process it already runs in.
+		"a promoted standby": {
+			samples: []taken{
+				{minute: 0, id: "7", role: r, instance: "a", start: -60, count: 5000},
+				{minute: 1, id: "7", role: r, instance: "a", start: -60, count: 9000},
+				{minute: 2, id: "7", role: p, instance: "a", start: -60, count: 9000},
+				{minute: 3, id: "7", role: p, instance: "a", start: -60, count: 9060},
+				{minute: 4, id: "7", role: p, instance: "a", start: -60, count: 9120},
+			},
+			total: 120, covered: 2,
+		},
 	} {
 		s := Series{Kinds: kinds}
 		for _, x := range tc.before {

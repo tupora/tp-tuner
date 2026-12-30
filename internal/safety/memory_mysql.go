@@ -27,8 +27,8 @@ var mysqlScaled = []string{"innodb_buffer_pool_size", "max_connections"}
 // guardMemoryMySQL scales back increases until the MySQL memory budget fits:
 // innodb_buffer_pool_size + max_connections * the session buffers + the memory
 // for temporary tables + key_buffer_size, which the server allocates once for
-// MyISAM indexes and which is never changed here. A buffer pool raise that no size is given for is
-// explained with the room the other settings leave it.
+// MyISAM indexes and which is never changed here. A buffer pool raise that no
+// size is given for is explained with the room the other settings leave it.
 func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend.Recommendation, warnings []string) {
 	// The TempTable engine, the default, shares one cap. With the MEMORY
 	// engine every connection has its own.
@@ -194,10 +194,8 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 	if all := proposed["temptable_max_ram"]; all > 0 {
 		parts = append(parts, fmt.Sprintf("temptable_max_ram %.0f MB", all/(1<<20)))
 	}
-	keys := ""
 	if size := proposed[keyBuffer]; size > 0 {
-		keys = fmt.Sprintf("%s %.0f MB", keyBuffer, size/(1<<20))
-		parts = append(parts, keys)
+		parts = append(parts, fmt.Sprintf("%s %.0f MB", keyBuffer, size/(1<<20)))
 	}
 	others = "; " + parts[0]
 	if last := len(parts) - 1; last > 0 {
@@ -207,14 +205,15 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		warnings = slices.Insert(warnings, cutAt, poolDropped())
 	}
 	if total() > budget {
-		alsoKeys := ""
-		if keys != "" {
-			alsoKeys = fmt.Sprintf(", and %s (%.0f MB)", keyBuffer, proposed[keyBuffer]/(1<<20))
+		// What to review, ahead of the temporary table memory.
+		review := "max_connections and innodb_buffer_pool_size, and"
+		if size := proposed[keyBuffer]; size > 0 {
+			review = fmt.Sprintf("max_connections, innodb_buffer_pool_size, %s (%.0f MB) and", keyBuffer, size/(1<<20))
 		}
 		warnings = append(warnings, fmt.Sprintf(
 			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM); "+
-				"review max_connections and innodb_buffer_pool_size, and the temporary table memory (%s)%s",
-			total()/(1<<20), budget/(1<<20), ratio, strings.Join(tempKnobs, ", "), alsoKeys))
+				"review %s the temporary table memory (%s)",
+			total()/(1<<20), budget/(1<<20), ratio, review, strings.Join(tempKnobs, ", ")))
 	}
 	return recs, warnings
 }

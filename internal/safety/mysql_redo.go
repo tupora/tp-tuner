@@ -19,7 +19,7 @@ func guardRedoDisk(recs []recommend.Recommendation, c Context) ([]recommend.Reco
 	}
 	const (
 		check = "tp-tuner cannot see free disk space: before applying, check that the volume holding the redo log " +
-			"has at least %s free beyond what the data needs; without it MySQL can crash and may not start again"
+			"has at least %s free%s beyond what the data needs; without it MySQL can crash and may not start again"
 		filesKnob = "innodb_log_files_in_group"
 	)
 	mb := func(bytes float64) string { return fmt.Sprintf("%.0f MB", math.Ceil(bytes/(1<<20))) }
@@ -37,15 +37,15 @@ func guardRedoDisk(recs []recommend.Recommendation, c Context) ([]recommend.Reco
 			n, ok := amount(c.Current[filesKnob].Value, c.Current[filesKnob].Unit)
 			if !ok || n < 1 {
 				recs[i].Notes = append(recs[i].Notes, fmt.Sprintf(
-					"this step makes each redo log file %s, %s more than now, and the server keeps %s of them; "+check,
-					mb(want), mb(want-current), filesKnob, filesKnob+" times "+mb(want-current)))
+					"this step makes each redo log file %s, %s more than now; "+check,
+					mb(want), mb(want-current), mb(want-current), " for each file"))
 				continue
 			}
 			files = n
 		}
 		more := mb(files * (want - current))
 		recs[i].Notes = append(recs[i].Notes, fmt.Sprintf(
-			"this step puts the redo log at %s on disk, %s more than now; "+check, mb(files*want), more, more))
+			"this step puts the redo log at %s on disk, %s more than now; "+check, mb(files*want), more, more, ""))
 	}
 	return recs, nil
 }

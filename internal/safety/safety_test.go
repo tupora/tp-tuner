@@ -769,6 +769,7 @@ func TestMySQLMemoryBudgetKeyBuffer(t *testing.T) {
 	}
 
 	// A key buffer of 5 GB leaves the pool no raise, and both warnings name it.
+	tempKnobs := map[string]string{"TempTable": "temptable_max_ram", "MEMORY": "tmp_table_size, max_heap_table_size"}
 	for engine, others := range map[string]string{
 		"TempTable": "; max_connections times the session buffers takes 283 MB, temptable_max_ram 1024 MB " +
 			"and key_buffer_size 5120 MB",
@@ -779,9 +780,11 @@ func TestMySQLMemoryBudgetKeyBuffer(t *testing.T) {
 		c.RAMRatio = 0.6
 		out, warnings := guardMemory(pool(), c)
 		dropped := "innodb_buffer_pool_size: increase dropped to keep memory within 0.6 of RAM" + others
+		review := "; review max_connections, innodb_buffer_pool_size, key_buffer_size (5120 MB) and " +
+			"the temporary table memory (" + tempKnobs[engine] + ")"
 		if len(out) != 0 || len(warnings) != 2 || warnings[0] != dropped ||
-			!strings.HasSuffix(warnings[1], "), and key_buffer_size (5120 MB)") {
-			t.Errorf("%s: %+v %q, want %q", engine, out, warnings, dropped)
+			!strings.HasSuffix(warnings[1], review) {
+			t.Errorf("%s: %+v %q, want %q and a warning ending %q", engine, out, warnings, dropped, review)
 		}
 	}
 

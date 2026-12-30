@@ -36,8 +36,8 @@ func TestMySQLRedoDiskNote(t *testing.T) {
 		"catalog maximum": {capacity, "100000", "131072", "", "131072", step("131072 MB", "31072 MB")},
 		"two files":       {fileSize, "48", "512", "2", "96", step("192 MB", "96 MB")},
 		"unknown file count": {fileSize, "48", "512", "", "96",
-			"this step makes each redo log file 96 MB, 48 MB more than now, and the server keeps " +
-				"innodb_log_files_in_group of them; " + diskCheck + "innodb_log_files_in_group times 48 MB" + diskRisk},
+			"this step makes each redo log file 96 MB, 48 MB more than now; " + diskCheck +
+				"48 MB free for each file beyond what the data needs; without it MySQL can crash and may not start again"},
 		"reduction":  {capacity, "1024", "512", "", "512", ""},
 		"other knob": {"innodb_io_capacity", "200", "2000", "", "400", ""},
 	} {

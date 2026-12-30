@@ -9,7 +9,8 @@ import (
 
 func TestSourceHelpNamesPrometheusEngines(t *testing.T) {
 	usage := newRecommendCmd().Flags().Lookup("source").Usage
-	if !strings.Contains(usage, "PostgreSQL only") {
+	// Both engines have a mapping, so the help names no exception.
+	if !strings.Contains(usage, "prometheus") || strings.Contains(usage, "only") {
 		t.Errorf("--source help = %q", usage)
 	}
 }

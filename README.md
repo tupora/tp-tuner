@@ -85,7 +85,7 @@ Otherwise tp-tuner gives a warning instead. The warning says why and, where it c
 
 ## Metrics history
 
-Engine counters are cumulative: a live read says what happened since the statistics were last reset, which can be much longer than the period of interest or, for PostgreSQL, unknown. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server. Local snapshots work for PostgreSQL and MySQL. Prometheus works for PostgreSQL only.
+Engine counters are cumulative: a live read says what happened since the statistics were last reset, which can be much longer than the period of interest or, for PostgreSQL, unknown. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server. Local snapshots and Prometheus work for PostgreSQL and MySQL.
 
 ### Local snapshots
 
@@ -140,17 +140,48 @@ Then select the source:
 tp-tuner recommend prod --source prometheus --window 7d --ram 16GB --cpus 4 --storage ssd
 ```
 
-The Prometheus source supports PostgreSQL only for now.
-
 A `*_env` setting that names a variable which is unset or empty is an error, here and for the target's own `password_env`. The selector must match one server. The URL must not contain a user name or password. Without `step`, the larger of 60s and a 500th of the window is used. The queries run on a grid that starts at or before the start of the window, spans at least the window and ends at most one step before now.
 
 Prometheus history is not checked against the identity of the connected server: the selector alone says which server it is.
 
-Only the `datid` and `datname` labels of `pg_stat_database` metrics are added up. If series still differ in any other label, such as `job`, `instance`, `replica` or `cluster`, the command fails and names those labels and their values. This also happens when a label of the one server changed within the window.
+Only the `datid` and `datname` labels of `pg_stat_database` metrics are added up, and the `state` label of the MySQL buffer pool pages for their total. If series still differ in any other label, such as `job`, `instance`, `replica` or `cluster`, the command fails and names those labels and their values. This also happens when a label of the one server changed within the window.
 
 With a bearer token or basic authentication configured, a redirect to another scheme, host or port is refused, so set the final URL in `url`. Redirects within the same origin are followed, at most 10.
 
 PostgreSQL metrics are read from [postgres_exporter](https://github.com/prometheus-community/postgres_exporter). Start it with `--collector.postmaster` so that restarts can be detected, and on PostgreSQL 17 or later with `--collector.stat_checkpointer` for the checkpoint counters. `pg_stat_wal`, `pg_stat_io` and `pg_stat_statements` are not read from Prometheus.
+
+MySQL metrics are read from [mysqld_exporter](https://github.com/prometheus/mysqld_exporter); the metric names were checked against v0.21.0 with MySQL 8.0 and 8.4. Its `global_status` and `global_variables` collectors, both on by default, are needed. Without `global_status`, `recommend` fails; without `global_variables`, only the server's own record says when the settings judged by ratios changed. Two more collectors are off by default:
+
+| Flag | If it is off |
+|---|---|
+| `--collect.info_schema.innodb_metrics` | The redo log advice loses the checkpoint age against the point where flushing is forced, one of the two signs that raise it to `high` confidence. Before 8.0.30 it is the only one. |
+| `--collect.perf_schema.eventsstatementssum` | The temporary table advice loses the statement digest sum from its evidence. The advice itself does not change. |
+
+In either case the report warns about the missing series and names the flag. The checkpoint age values are also disabled in MySQL by default. Enable both in one option, because of a repeated `innodb_monitor_enable` only the last one counts:
+
+```ini
+[mysqld]
+innodb_monitor_enable = log_lsn_checkpoint_age,log_max_modified_age_async
+```
+
+On a running server, use one `SET GLOBAL innodb_monitor_enable = '<name>'` for each.
+
+The exporter's user needs these grants, which differ from those of the tuning user above:
+
+```sql
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'%';
+GRANT SELECT ON performance_schema.events_statements_summary_by_digest TO 'exporter'@'%';
+```
+
+`PROCESS` is for the InnoDB metrics and the `SELECT` for the statement sums. `REPLICATION CLIENT` is only for the `slave_status` collector, which is on by default and which tp-tuner does not read: without the grant, leave it out and start the exporter with `--no-collect.slave_status`.
+
+The exporter does not export `Innodb_buffer_pool_pages_total`, so tp-tuner adds up the data, free and misc pages.
+
+A restart is detected from `Uptime`, which every MySQL history needs. Three things can go unseen or look different from a live read:
+
+- A peak of `Max_used_connections` that rises and is cleared by a restart or `FLUSH STATUS` between two grid points of the query is not seen.
+- Prometheus samples carry no server identity, so a failover behind the selector shows only as a restart.
+- The start time is the time of the scrape minus `Uptime`, but the exporter reads `Uptime` some time after the scrape starts. By default its collectors share two database connections, so slow ones can delay that read. A delay that changes by more than 5 seconds from one sample to the next is reported as a restart that did not happen, and those intervals are skipped: there is less data, never a wrong delta.
 
 ### Source and window
 

@@ -63,7 +63,7 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 
 	out := history.Series{Kinds: map[string]engine.MetricKind{}}
 	samples := map[int64]history.Sample{}
-	var missing []string
+	var missing, hints []string
 	for _, q := range s.mapping.Queries() {
 		points, err := s.query(ctx, q, start, end, step)
 		if err != nil {
@@ -71,12 +71,12 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 		}
 		if len(points) == 0 {
 			if q.Required {
-				return history.Series{}, fmt.Errorf("no Prometheus series for required metric %s (exporter metric %s) "+
-					"with selector {%s} between %s and %s: check the selector and window",
-					q.Metric, strings.Join(q.Series, " or "), s.selector,
-					from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+				return history.Series{}, s.missingRequired(q, from, to)
 			}
 			missing = append(missing, q.Metric)
+			if q.Hint != "" && !slices.Contains(hints, q.Hint) {
+				hints = append(hints, q.Hint)
+			}
 			continue
 		}
 		out.Kinds[q.Metric] = q.Kind
@@ -91,7 +91,11 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 		}
 	}
 	if len(missing) > 0 {
-		s.warnings = append(s.warnings, "no Prometheus series for optional metrics: "+strings.Join(missing, ", "))
+		w := "no Prometheus series for optional metrics: " + strings.Join(missing, ", ")
+		if len(hints) > 0 {
+			w += " (" + strings.Join(hints, "; ") + ")"
+		}
+		s.warnings = append(s.warnings, w)
 	}
 
 	uptime := s.mapping.Uptime()
@@ -100,8 +104,15 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 		return history.Series{}, err
 	}
 	if len(started) == 0 {
-		s.warnings = append(s.warnings, fmt.Sprintf("no Prometheus series for %s, so server restarts cannot be "+
-			"detected (postgres_exporter needs --collector.postmaster)", strings.Join(uptime.Series, " or ")))
+		if uptime.Required {
+			return history.Series{}, s.missingRequired(uptime, from, to)
+		}
+		w := fmt.Sprintf("no Prometheus series for %s, so server restarts cannot be detected",
+			strings.Join(uptime.Series, " or "))
+		if uptime.Hint != "" {
+			w += " (" + uptime.Hint + ")"
+		}
+		s.warnings = append(s.warnings, w)
 	}
 	for _, p := range started {
 		if sample, ok := samples[p.At.UnixMilli()]; ok {
@@ -117,14 +128,26 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 	return out, nil
 }
 
+// missingRequired is the error for a metric the history cannot do without.
+func (s *Source) missingRequired(q Query, from, to time.Time) error {
+	return fmt.Errorf("no Prometheus series for required metric %s (exporter metric %s) "+
+		"with selector {%s} between %s and %s: check the selector and window",
+		q.Metric, strings.Join(q.Series, " or "), s.selector,
+		from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+}
+
 // query returns the points of the first exporter metric that has data.
 func (s *Source) query(ctx context.Context, q Query, start, end time.Time, step time.Duration) ([]Point, error) {
 	for _, name := range q.Series {
+		inner := name + "{" + s.selector + "}"
+		if q.Expr != nil {
+			inner = q.Expr(name, s.selector)
+		}
 		// Only the labels the mapping names are aggregated away. Series that
 		// differ in any other, such as job or instance, stay apart and reveal a
 		// selector that matches several servers, whose values must not be added
 		// up.
-		expr := fmt.Sprintf("%s without (%s) (%s{%s})", q.Aggregate, strings.Join(q.Drop, ", "), name, s.selector)
+		expr := fmt.Sprintf("%s without (%s) (%s)", q.Aggregate, strings.Join(q.Drop, ", "), inner)
 		series, err := s.client.QueryRange(ctx, expr, start, end, step)
 		if err != nil {
 			return nil, fmt.Errorf("query %s: %w", name, err)

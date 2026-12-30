@@ -39,7 +39,7 @@ Targets live in `~/.config/tp-tuner/config.yaml`. Secrets come from an environme
 ## Metrics history
 Engine counters are cumulative since their last reset, so history comes from three sources behind one interface:
 - Local snapshots: `collect` writes to SQLite (`TP_TUNER_STORE`, default `~/.local/share/tp-tuner/snapshots.db`), and analysis uses deltas between snapshots.
-- Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (PostgreSQL so far).
+- Prometheus: range queries against the standard exporters for each engine, configured in the `prometheus` block of a target (postgres_exporter and mysqld_exporter so far).
 - Native logs: ClickHouse `*_log` tables are already time series.
 
 Every source yields samples with a declared kind per metric (counter or gauge). An interval with a server restart or a counter reset is skipped entirely, and the span that remains drives the 24-hour rule.
@@ -49,10 +49,11 @@ Every source yields samples with a declared kind per metric (counter or gauge). 
 - 24-hour boundary: `collect` measures `--duration` from its first stored snapshot and takes a last one at the end. Local snapshots may use the last sample before the window, and the Prometheus query grid spans at least the window. A span that misses 24 hours by at most one usual sampling interval (known from three samples or more), capped at 15 minutes, passes the guardrail; reports show the true span.
 - Timeouts: `--timeout` bounds each connect and collect. A collection still running when the duration ends is abandoned, and the last one is bounded by `--timeout`, so `collect` ends no later than the duration plus `--timeout` after its first snapshot, apart from the bounded waits to close a connection (2s) and for a locked store (5s per write). An interrupt takes no last snapshot and is not an error.
 - Redirects: with a Prometheus token or basic authentication configured, a redirect to another scheme, host or port is refused.
-- Duplicate series: only labels the metric mapping declares (`datid` and `datname` for `pg_stat_database`) are aggregated away. Series that differ in any other label are an error that names it.
+- Duplicate series: only labels the metric mapping declares (`datid` and `datname` for `pg_stat_database`, `state` for the sum of the MySQL buffer pool pages) are aggregated away. Series that differ in any other label are an error that names it.
+- MySQL restarts from Prometheus: the server start time is the time of the scrape minus `Uptime`, and it is required, because MySQL zeroes its counters on restart. A sample of `Uptime` taken against the grid time would move by up to a scrape interval.
 
 ## MySQL
-MySQL 8.0 and later is read live or from `collect` snapshots; Prometheus history is PostgreSQL only. The documented grants are `PROCESS`, `REPLICATION CLIENT`, and `SELECT` on `performance_schema` and `sys`.
+MySQL 8.0 and later is read live, from `collect` snapshots or from Prometheus. The documented grants are `PROCESS`, `REPLICATION CLIENT`, and `SELECT` on `performance_schema` and `sys`.
 
 - Snapshots: only the metrics listed with a kind in the MySQL adapter are kept. High-water marks, levels and sums over `performance_schema` summary tables are gauges, so a `TRUNCATE` of those tables does not drop an interval. From history, counters are deltas over the covered span and gauges are the last value, except that a `max_connections` reduction goes by the highest sampled peak and needs a known, zero count of refused connections. Settings, the redo log capacity in use and the times settings were changed are always read live. Snapshots also record the four settings judged by ratios, to tell how long the current value was in effect.
 - Identity: the server ID is `server_uuid`, the endpoint is the dialled address without credentials, and the role is primary, replica or unknown. A role that cannot be read is unknown, never primary, and only matches unknown. A group replication member that its group gives no role, as in state `OFFLINE` or `ERROR`, has an unknown role, unless a replication channel of its own makes it a replica. MySQL reports uptime in whole seconds, so no process start is recorded: a restart is detected from uptime with a tolerance, and history is matched by server ID, role and endpoint.

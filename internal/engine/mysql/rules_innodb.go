@@ -55,11 +55,12 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 	requests, _ := metric(in, "status.Innodb_buffer_pool_read_requests")
 	reads, okReads := metric(in, "status.Innodb_buffer_pool_reads")
 	free, okFree := metric(in, "status.Innodb_buffer_pool_pages_free")
-	total, _ := metric(in, "status.Innodb_buffer_pool_pages_total")
+	total, okTotal := metric(in, "status.Innodb_buffer_pool_pages_total")
 	waitFree, _ := metric(in, "status.Innodb_buffer_pool_wait_free")
 	// Free pages and no waits mean the data already fits. Waits that history
 	// left out are unknown; keeping the current size is then the safe choice.
-	if tooSmall && okFree && total > 0 && free/total > 0.2 && waitFree == 0 {
+	// So it is without a total, which may hide that many pages are free.
+	if tooSmall && okFree && (!okTotal || total > 0 && free/total > 0.2) && waitFree == 0 {
 		return nil
 	}
 

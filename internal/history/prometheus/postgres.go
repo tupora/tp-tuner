@@ -20,9 +20,11 @@ func (postgresMapping) Engine() string { return "postgres" }
 func (postgresMapping) Uptime() Query {
 	return Query{
 		Metric: "server.start_time", Series: []string{"pg_postmaster_start_time_seconds"},
-		Aggregate: Max, Kind: engine.MetricGauge,
+		Aggregate: Max, Kind: engine.MetricGauge, Hint: "postgres_exporter needs --collector.postmaster",
 	}
 }
+
+func (postgresMapping) ServerID() (Query, bool) { return Query{}, false }
 
 func (postgresMapping) Queries() []Query {
 	counter := func(metric string, required bool, series ...string) Query {

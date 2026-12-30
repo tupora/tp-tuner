@@ -153,15 +153,68 @@ func testRollbackUnloaded(t *testing.T, ctx context.Context, container *postgres
 	if err := os.WriteFile(filepath.Join(tp.dir, record.ID+".json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Another's entry, written with a unit and already loaded, is no reason to
+	// refuse.
+	admin.exec(t, `ALTER SYSTEM SET temp_buffers = '64MB'`, `SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
 	time.Sleep(2 * time.Second)
+	expected := admin.state(t)
 	admin.exec(t, `ALTER SYSTEM SET `+half.Knob+` = '`+half.New+`'`)
 	same(t, "running value before the reload", admin.value(t, half.Knob), half.PreviousLive)
+	tp.rollback(t, record.ID)
+	same(t, "after the rollback of a failed reload", admin.state(t), expected)
 
-	out, err = tp.run(t, "rollback", record.ID)
-	if err != nil || !strings.Contains(out, "other ALTER SYSTEM changes waiting") {
-		t.Fatalf("rollback after a failed reload: %v\n%s", err, out)
+	testRollbackForeignWaiting(t, admin, tp, original)
+}
+
+// testRollbackForeignWaiting checks that a rollback does not load the changes
+// others left waiting in postgresql.auto.conf. temp_buffers = '64MB' is loaded.
+func testRollbackForeignWaiting(t *testing.T, admin pgAdmin, tp *applier, original string) {
+	time.Sleep(2 * time.Second)
+	record, _ := tp.yes(t)
+	time.Sleep(2 * time.Second)
+	secret := testPassword()
+	admin.exec(t,
+		`ALTER SYSTEM SET log_min_duration_statement = '7s'`,
+		`ALTER SYSTEM SET primary_conninfo = 'host=elsewhere password=`+secret+`'`,
+		`ALTER SYSTEM RESET temp_buffers`)
+	stored := admin.stored(t)
+	unchanged := func(when string) {
+		for _, c := range record.Changes {
+			same(t, c.Knob+" "+when, admin.value(t, c.Knob), c.New)
+		}
+		same(t, "log_min_duration_statement "+when, admin.value(t, "log_min_duration_statement"), "1234")
+		same(t, "temp_buffers "+when, admin.value(t, "temp_buffers"), "8192")
+		same(t, "stored "+when, admin.stored(t), stored)
 	}
-	same(t, "after the rollback of a failed reload", admin.state(t), original)
+
+	out, err := tp.run(t, "rollback", record.ID)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed on the server") {
+		t.Fatalf("rollback with waiting changes of others: %v\n%s", err, out)
+	}
+	for _, name := range []string{"log_min_duration_statement", "primary_conninfo", "temp_buffers"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("%s is not named: %v", name, err)
+		}
+	}
+	if strings.Contains(out+err.Error(), secret) || strings.Contains(out+err.Error(), "elsewhere") {
+		t.Error("the refusal holds a stored value")
+	}
+	unchanged("after the refused rollback")
+
+	admin.exec(t, `SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
+	time.Sleep(time.Second)
+	tp.rollback(t, record.ID)
+	same(t, "the waiting change after the rollback", admin.value(t, "log_min_duration_statement"), "7000")
+	for _, name := range []string{"log_min_duration_statement = '7s'", "primary_conninfo"} {
+		if !strings.Contains(admin.stored(t), name) {
+			t.Errorf("the entry %s did not survive", name)
+		}
+	}
+
+	admin.exec(t, `ALTER SYSTEM RESET log_min_duration_statement`, `ALTER SYSTEM RESET primary_conninfo`,
+		`SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
+	time.Sleep(time.Second)
+	same(t, "after the rollback beside others' changes", admin.state(t), original)
 }
 
 func testApplyPostgres(t *testing.T, image string) {
@@ -320,5 +373,16 @@ func testApplyPostgres(t *testing.T, image string) {
 	same(t, "after the refused apply", admin.state(t), before)
 	if r, err := change.Load(tp.dir, record.ID); err != nil || r.Engine != "postgres" {
 		t.Errorf("record: %v, %v", r, err)
+	}
+
+	// A server without a postgresql.auto.conf has no unloaded edit in it.
+	tp.target.User, tp.password = role, password
+	admin.exec(t, `ALTER SYSTEM RESET ALL`, `SELECT pg_sleep(1.5)`, `SELECT pg_reload_conf()`)
+	code, _, err = container.Exec(ctx, []string{"sh", "-c", `rm "$PGDATA/postgresql.auto.conf"`})
+	if err != nil || code != 0 {
+		t.Fatal(code, err)
+	}
+	if out = tp.dryRun(t); !strings.Contains(out, "Would apply now") {
+		t.Errorf("dry run without postgresql.auto.conf:\n%s", out)
 	}
 }

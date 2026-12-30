@@ -108,7 +108,7 @@ MySQL: `apply` changes nothing while `persisted_globals_load` is not `ON`, as th
 
 ### Rollback files
 
-They go to the directory named by `TP_TUNER_CHANGES`, else `$XDG_DATA_HOME/tp-tuner/changes`, else `~/.local/share/tp-tuner/changes`, with mode `0600` in a `0700` directory. A directory that others may write is refused. Each file holds the target name, the server's identity, the knobs, their earlier running and persisted values, the new values and how far each got, never user names or passwords. Keep it: without it `rollback` cannot run, and it lives only on the machine that ran `apply`.
+They go to the directory named by `TP_TUNER_CHANGES`, else `$XDG_DATA_HOME/tp-tuner/changes`, else `~/.local/share/tp-tuner/changes`. The files have mode `0600`. A directory that tp-tuner creates has mode `0700`; an existing one keeps its mode, and one that others may write is refused. Each file holds the target name, the server's identity, the knobs, their earlier running and persisted values, the new values and how far each got, never user names or passwords. Keep it: without it `rollback` cannot run, and it lives only on the machine that ran `apply`.
 
 `rollback` connects to the target of that name and refuses another server. MySQL needs the same `server_uuid` and the same host and port; the role may have changed, so a rollback works after a failover. PostgreSQL needs the same system identifier and role, and the same host and port or server process.
 

@@ -44,6 +44,15 @@ func (mysqlMapping) Uptime() Query {
 	}
 }
 
+// ServerID is server_id, from the global_variables collector. It tells apart
+// servers that were started too close together for the start time to.
+func (mysqlMapping) ServerID() (Query, bool) {
+	return Query{
+		Metric: "server.id", Series: []string{"mysql_global_variables_server_id"},
+		Aggregate: Max, Kind: engine.MetricGauge,
+	}, true
+}
+
 func (mysqlMapping) Queries() []Query {
 	query := func(metric, series string, kind engine.MetricKind) Query {
 		aggregate := Max

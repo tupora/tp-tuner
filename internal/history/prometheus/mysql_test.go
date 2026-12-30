@@ -54,7 +54,8 @@ func (e *exporter) eval(expr string, i int, at float64) (value float64, key stri
 	}
 	get := func(key string) (float64, bool) {
 		values := e.data[key]
-		if i >= len(values) {
+		// NaN is a grid point without a value.
+		if i >= len(values) || math.IsNaN(values[i]) {
 			return 0, false
 		}
 		return values[i], true
@@ -290,6 +291,7 @@ func TestMySQLQueries(t *testing.T) {
 				`mysql_global_status_buffer_pool_pages{state="free",} + ignoring(state) ` +
 				`mysql_global_status_buffer_pool_pages{state="misc",}) < 9007199254740992)`,
 			`sum without () (mysql_global_status_connections{})`,
+			`max without () (mysql_global_variables_server_id{})`,
 		},
 		`instance="db1"`: {
 			`max without () (timestamp(mysql_global_status_uptime{instance="db1"}) - ` +
@@ -302,6 +304,7 @@ func TestMySQLQueries(t *testing.T) {
 				`mysql_global_status_buffer_pool_pages{state="free",instance="db1"} + ignoring(state) ` +
 				`mysql_global_status_buffer_pool_pages{state="misc",instance="db1"}) < 9007199254740992)`,
 			`sum without () (mysql_global_status_connections{instance="db1"})`,
+			`max without () (mysql_global_variables_server_id{instance="db1"})`,
 		},
 	} {
 		e := &exporter{data: mysqlRequired(4)}
@@ -339,6 +342,151 @@ func TestPostgresStartTimeWarningUnchanged(t *testing.T) {
 		"detected (postgres_exporter needs --collector.postmaster)"
 	if !slices.Contains(s.Warnings(), want) {
 		t.Errorf("warnings = %q", s.Warnings())
+	}
+}
+
+const serverID = "mysql_global_variables_server_id"
+
+// gone marks a grid point without a value.
+var gone = math.NaN()
+
+// failover is the data of a server that another one replaced, which started 3
+// seconds later and has every counter higher.
+func failover() map[string][]float64 {
+	data := mysqlRequired(4)
+	data["mysql_global_status_connections"] = []float64{100, 160, 5000, 5060}
+	data["mysql_global_status_innodb_buffer_pool_read_requests"] = []float64{100, 160, 9000, 9060}
+	data["mysql_global_status_innodb_buffer_pool_reads"] = []float64{1, 2, 90, 91}
+	data["mysql_global_status_uptime"] = []float64{1000, 1060, 1117, 1177}
+	return data
+}
+
+func TestMySQLServerIDChangeDropsTheInterval(t *testing.T) {
+	data := failover()
+	data[serverID] = []float64{1, 1, 2, 2}
+	a := analyze(t, mysqlSource(t, config.Prometheus{URL: (&exporter{data: data}).serve(t)}))
+	if a.Restarts != 1 || a.Resets != 0 || a.Totals["status.Connections"] != 120 || a.Covered != 2*time.Minute {
+		t.Errorf("analysis = %+v", a)
+	}
+	if want := from.Add(2 * time.Minute); !a.Handover.Equal(want) {
+		t.Errorf("handover = %v, want %v", a.Handover, want)
+	}
+	if _, ok := a.Totals["server.id"]; ok {
+		t.Error("the server ID is among the metrics")
+	}
+}
+
+// Without the series, the history is read as before.
+func TestMySQLWithoutServerID(t *testing.T) {
+	s := mysqlSource(t, config.Prometheus{URL: (&exporter{data: failover()}).serve(t)})
+	a := analyze(t, s)
+	if a.Restarts != 0 || a.Totals["status.Connections"] != 4960 || !a.Handover.IsZero() {
+		t.Errorf("analysis = %+v", a)
+	}
+	if w := s.Warnings(); len(w) != 1 || strings.Contains(w[0], "server") {
+		t.Errorf("warnings = %q", w)
+	}
+}
+
+func TestMySQLServerIDGaps(t *testing.T) {
+	for name, c := range map[string]struct {
+		ids      []float64
+		dropped  int
+		handover int // grid point, or 0 for none
+	}{
+		"between two servers":        {[]float64{1, 1, gone, 2, 2, 2}, 2, 3},
+		"two between two servers":    {[]float64{1, 1, gone, gone, 2, 2}, 3, 4},
+		"within one server":          {[]float64{1, 1, gone, gone, 1, 1}, 0, 0},
+		"at the edges of the window": {[]float64{gone, gone, 2, 2, gone, gone}, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := mysqlRequired(6)
+			data[serverID] = c.ids
+			s := mysqlSource(t, config.Prometheus{URL: (&exporter{data: data}).serve(t)})
+			series, err := s.Series(context.Background(), from, from.Add(5*time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := history.Analyze(series)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Restarts != c.dropped || a.Totals["status.Connections"] != float64(60*(5-c.dropped)) {
+				t.Errorf("restarts = %d, connections = %v", a.Restarts, a.Totals["status.Connections"])
+			}
+			var want time.Time
+			if c.handover > 0 {
+				want = from.Add(time.Duration(c.handover) * time.Minute)
+			}
+			if !a.Handover.Equal(want) {
+				t.Errorf("handover = %v, want %v", a.Handover, want)
+			}
+		})
+	}
+}
+
+// After a change of server ID the rules judge the peak of connections by the
+// time since, and so a setting that the new server has at another value. One at
+// the same value was in effect all along.
+func TestMySQLRulesAfterAServerIDChange(t *testing.T) {
+	const points = 27
+	start, end := from, from.Add((points-1)*time.Hour)
+	before, after := ramp(points-2, 1, 0), ramp(2, 2, 0)
+	same := ramp(points, 16<<20, 0)
+	raised := slices.Concat(ramp(points-2, 8<<20, 0), ramp(2, 16<<20, 0))
+	for name, c := range map[string]struct {
+		ids, tmpTableSize []float64
+		lowered, held     bool
+	}{
+		"one server":                 {ramp(points, 1, 0), same, true, false},
+		"another with the setting":   {slices.Concat(before, after), same, false, false},
+		"another with another value": {slices.Concat(before, after), raised, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := mysqlRequired(points)
+			data["mysql_global_status_uptime"] = ramp(points, 100*3600, 3600)
+			data["mysql_global_status_max_used_connections"] = ramp(points, 40, 0)
+			data["mysql_global_status_connection_errors_total{max_connections}"] = ramp(points, 0, 0)
+			data["mysql_global_status_created_tmp_tables"] = ramp(points, 0, 1000)
+			data["mysql_global_status_created_tmp_disk_tables"] = ramp(points, 0, 150)
+			data["mysql_global_variables_tmp_table_size"] = c.tmpTableSize
+			data[serverID] = c.ids
+			s := mysqlSource(t, config.Prometheus{URL: (&exporter{data: data}).serve(t), Step: time.Hour})
+			series, err := s.Series(context.Background(), start, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := history.Analyze(series)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap := a.View()
+			lowered := len(maxConnectionsAdvice(t, snap)) > 0
+			warnings := rules.Warnings("mysql", rules.Input{Version: "8.4.3", Snapshot: snap,
+				Config: engine.Config{Settings: map[string]engine.Setting{
+					"tmp_table_size": {Value: "16777216", Unit: "B"}}}})
+			held := slices.ContainsFunc(warnings, func(w string) bool {
+				return strings.HasPrefix(w, "tmp_table_size: in effect since around ")
+			})
+			if lowered != c.lowered || held != c.held {
+				t.Errorf("max_connections lowered = %v, tmp_table_size held back = %v, warnings %q",
+					lowered, held, warnings)
+			}
+		})
+	}
+}
+
+func TestPostgresHasNoServerIDQuery(t *testing.T) {
+	if _, ok := (postgresMapping{}).ServerID(); ok {
+		t.Error("postgres has a server ID query")
+	}
+	var queries []string
+	server := fakeServer(t, required(), func(r *http.Request) {
+		queries = append(queries, r.URL.Query().Get("query"))
+	})
+	analyze(t, newSource(t, config.Prometheus{URL: server.URL}))
+	if last := queries[len(queries)-1]; !strings.Contains(last, "pg_postmaster_start_time_seconds") {
+		t.Errorf("a query follows the start time: %s", last)
 	}
 }
 

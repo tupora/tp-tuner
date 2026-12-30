@@ -24,6 +24,8 @@ func (postgresMapping) Uptime() Query {
 	}
 }
 
+func (postgresMapping) ServerID() (Query, bool) { return Query{}, false }
+
 func (postgresMapping) Queries() []Query {
 	counter := func(metric string, required bool, series ...string) Query {
 		return Query{Metric: metric, Series: series, Aggregate: Sum, Kind: engine.MetricCounter, Required: required}

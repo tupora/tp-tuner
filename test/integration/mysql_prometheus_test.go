@@ -159,6 +159,14 @@ func TestMySQLPrometheus(t *testing.T) {
 		statusValue(ctx, t, conn, "Innodb_buffer_pool_pages_total"); got != want {
 		t.Errorf("pages total = %v, want %v", got, want)
 	}
+	// Proves the name of the server_id series.
+	serverID := queryString(ctx, t, conn, `SELECT @@server_id`)
+	for _, sample := range series.Samples {
+		if sample.Server.ID != serverID {
+			t.Errorf("at %v the server ID is %q, want %q", sample.At, sample.Server.ID, serverID)
+			break
+		}
+	}
 	var first, latest time.Time
 	for _, sample := range series.Samples {
 		if sample.Uptime <= 0 {

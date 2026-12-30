@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,10 +123,42 @@ func (s *Source) Series(ctx context.Context, from, to time.Time) (history.Series
 		}
 	}
 
+	if q, ok := s.mapping.ServerID(); ok {
+		ids, err := s.query(ctx, q, start, end, step)
+		if err != nil {
+			return history.Series{}, err
+		}
+		for _, p := range ids {
+			if sample, ok := samples[p.At.UnixMilli()]; ok {
+				sample.Server.ID = strconv.FormatFloat(p.Value, 'f', -1, 64)
+				samples[p.At.UnixMilli()] = sample
+			}
+		}
+	}
+
 	for _, key := range slices.Sorted(maps.Keys(samples)) {
 		out.Samples = append(out.Samples, samples[key])
 	}
+	separate(out.Samples)
 	return out, nil
+}
+
+// separate gives each sample without a server ID that lies between two
+// different ones an ID of its own. History compares neighbours only, so it would
+// otherwise keep the change. Which interval holds it is unknown: all are dropped.
+func separate(samples []history.Sample) {
+	last := -1 // the newest sample with an ID of the server
+	for i, sample := range samples {
+		if sample.Server.ID == "" {
+			continue
+		}
+		if last >= 0 && samples[last].Server.ID != sample.Server.ID {
+			for j := last + 1; j < i; j++ {
+				samples[j].Server.ID = "unknown at " + samples[j].At.Format(time.RFC3339Nano)
+			}
+		}
+		last = i
+	}
 }
 
 // missingRequired is the error for a metric the history cannot do without.

@@ -37,6 +37,9 @@ type Mapping interface {
 	Queries() []Query
 	// Uptime reads the server start time in Unix seconds.
 	Uptime() Query
+	// ServerID reads a number that tells the servers behind the selector
+	// apart. False when the exporter has none.
+	ServerID() (Query, bool)
 }
 
 var mappings = map[string]Mapping{}

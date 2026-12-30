@@ -150,7 +150,7 @@ With a bearer token or basic authentication configured, a redirect to another sc
 
 PostgreSQL metrics are read from [postgres_exporter](https://github.com/prometheus-community/postgres_exporter). Start it with `--collector.postmaster` so that restarts can be detected, and on PostgreSQL 17 or later with `--collector.stat_checkpointer` for the checkpoint counters. `pg_stat_wal`, `pg_stat_io` and `pg_stat_statements` are not read from Prometheus.
 
-MySQL metrics are read from [mysqld_exporter](https://github.com/prometheus/mysqld_exporter); the metric names were checked against v0.21.0 with MySQL 8.0 and 8.4. Its `global_status` and `global_variables` collectors, both on by default, are needed. Without `global_status`, `recommend` fails; without `global_variables`, only the server's own record says when the settings judged by ratios changed. Two more collectors are off by default:
+MySQL metrics are read from [mysqld_exporter](https://github.com/prometheus/mysqld_exporter); the metric names were checked against v0.21.0 with MySQL 8.0 and 8.4. Its `global_status` and `global_variables` collectors, both on by default, are needed. Without `global_status`, `recommend` fails; without `global_variables`, only the server's own record says when the settings judged by ratios changed, and there is no `server_id` to tell a failover from the same server. Two more collectors are off by default:
 
 | Flag | If it is off |
 |---|---|
@@ -180,7 +180,7 @@ The exporter does not export `Innodb_buffer_pool_pages_total`, so tp-tuner adds 
 A restart is detected from `Uptime`, which every MySQL history needs. Three things can go unseen or look different from a live read:
 
 - A peak of `Max_used_connections` that rises and is cleared by a restart or `FLUSH STATUS` between two grid points of the query is not seen.
-- Prometheus samples carry no server identity, so a failover behind the selector shows only as a restart.
+- A change of `server_id`, as after a failover behind the selector, is skipped like a restart and reported as one, and so are the intervals across samples without it that lie between two different values. Changing `server_id` on a running server counts too. What stays unseen is a change between two servers that have the same `server_id`, or no `server_id` series, that started within 5 seconds of each other, with no counter lower.
 - The start time is the time of the scrape minus `Uptime`, but the exporter reads `Uptime` some time after the scrape starts. By default its collectors share two database connections, so slow ones can delay that read. A delay that changes by more than 5 seconds from one sample to the next is reported as a restart that did not happen, and those intervals are skipped: there is less data, never a wrong delta.
 
 ### Source and window

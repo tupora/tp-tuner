@@ -221,6 +221,26 @@ func TestBufferPoolRule(t *testing.T) {
 	}
 }
 
+// A history drops the page total when the server's misc count underflowed. The
+// free pages may then be most of the pool.
+func TestBufferPoolWithoutPageTotal(t *testing.T) {
+	const knob = "innodb_buffer_pool_size"
+	free := func(waits float64, total bool) func(*rules.Input) {
+		return func(in *rules.Input) {
+			setMetrics(in, map[string]float64{"status.Innodb_buffer_pool_pages_free": 4000,
+				"status.Innodb_buffer_pool_wait_free": waits})
+			if !total {
+				delete(in.Snapshot.Metrics, "status.Innodb_buffer_pool_pages_total")
+			}
+		}
+	}
+	checkRules(t, []ruleCase{
+		{name: "free pages of a known total", knob: knob, edit: free(0, true)},
+		{name: "free pages without a total", knob: knob, edit: free(0, false)},
+		{name: "waits without a total", knob: knob, want: "5120", edit: free(1, false)},
+	})
+}
+
 func TestBufferPoolKeepsServerMultiple(t *testing.T) {
 	const knob = "innodb_buffer_pool_size"
 	small := func(edit ...func(*rules.Input)) func(*rules.Input) {

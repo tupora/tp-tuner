@@ -269,14 +269,14 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	// it all count as churn.
 	_, held, history := heldConnections(s)
 	full := s.CounterSpan() >= s.Uptime
-	var warmUp bool
-	if limit, ok := setting(in, "max_connections"); ok && peakWindow(s) < s.Uptime {
-		warmUp = full && created <= max(used, limit)
-	} else if full && !history {
-		held = used
-	} else {
-		warmUp = full && created <= used
+	flushed := peakWindow(s) < s.Uptime
+	if limit, ok := setting(in, "max_connections"); ok && flushed {
+		used = max(used, limit)
 	}
+	if full && !flushed && !history {
+		held = used
+	}
+	warmUp := full && created <= used
 	if !known || connections < minEvents || warmUp {
 		return r, false
 	}

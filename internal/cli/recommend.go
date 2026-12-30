@@ -147,7 +147,9 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	// The settings are always read live; the metrics may come from history.
 	read := a.Collect
 	if hist != nil {
-		read = func(ctx context.Context) (engine.Snapshot, error) { return hist.read(ctx, info.Server) }
+		read = func(ctx context.Context) (engine.Snapshot, error) {
+			return hist.read(ctx, info.Server, info.Predecessors)
+		}
 	}
 	snap, err := read(ctx)
 	if err != nil {
@@ -156,16 +158,19 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 	for _, p := range info.MissingPrivileges {
 		warnings = append(warnings, fmt.Sprintf("missing %s: %s", p.Name, p.Detail))
 	}
+	warnings = append(warnings, info.Warnings...)
 	if info.Topology.Role == engine.RoleReplica {
 		warnings = append(warnings, "target is a replica: these recommendations apply to this server only, "+
 			"statistics reflect its own read workload, and the primary needs its own run")
 	}
 	warnings = append(warnings, snap.Warnings...)
 
-	recs := rules.Run(t.Engine, rules.Input{
+	in := rules.Input{
 		Version: info.Version, Snapshot: snap, Config: conf,
 		HostInfo: host, Catalog: catalog, Profile: o.profile,
-	})
+	}
+	recs := rules.Run(t.Engine, in)
+	warnings = append(warnings, rules.Warnings(t.Engine, in)...)
 
 	current := make(map[string]safety.Setting, len(conf.Settings))
 	for setting, s := range conf.Settings {
@@ -183,7 +188,7 @@ func analyze(ctx context.Context, name string, t config.Target, o recommendOptio
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
 		RAMRatio: t.RAMRatio, Uptime: uptime, Window: window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
-		SourceWindows: snap.Windows,
+		SourceWindows: rules.SourceWindows(t.Engine, in),
 	})
 
 	return recommend.Report{

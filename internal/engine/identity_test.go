@@ -46,3 +46,20 @@ func TestIdentityMismatch(t *testing.T) {
 		}
 	}
 }
+
+// An unknown role, as MySQL reports for a group member whose role cannot be
+// read, is no match for a known one: those samples may be a secondary's.
+func TestIdentityMismatchUnknownRole(t *testing.T) {
+	primary := Identity{ID: "7", Endpoint: "db:3306", Role: RolePrimary}
+	unknown := primary
+	unknown.Role = "unknown"
+	if got := unknown.Mismatch(primary); got != "different role" {
+		t.Errorf("unknown sample: %q", got)
+	}
+	if got := primary.Mismatch(unknown); got != "different role" {
+		t.Errorf("unknown server: %q", got)
+	}
+	if got := unknown.Mismatch(unknown); got != "" {
+		t.Errorf("unknown on both sides: %q", got)
+	}
+}

@@ -1,10 +1,10 @@
 # tp-tuner
 
-A command-line tool that analyzes a running PostgreSQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. It connects in read-only mode and never changes the server.
+A command-line tool that analyzes a running PostgreSQL or MySQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. It connects in read-only mode and never changes the server.
 
 ## Status
 
-tp-tuner is in early development and has no release yet. It supports PostgreSQL 13 and later.
+tp-tuner is in early development and has no release yet. It analyzes PostgreSQL 13 and later and MySQL 8.0 and later. MariaDB is not supported and is rejected.
 
 | Command | Purpose |
 |---|---|
@@ -12,12 +12,12 @@ tp-tuner is in early development and has no release yet. It supports PostgreSQL 
 | `tp-tuner recommend <target>` | Analyze the server and print recommendations |
 | `tp-tuner collect <target>` | Save metric snapshots to a local store |
 | `tp-tuner snapshots <target>` | List the stored snapshots |
-| `tp-tuner knobs list --engine postgres` | List the PostgreSQL settings that tp-tuner knows |
+| `tp-tuner knobs list --engine <engine>` | List the settings that tp-tuner knows, for `postgres` or `mysql` |
 | `tp-tuner version` | Print the version |
 
 Planned, and not available yet:
 
-- MySQL, ClickHouse, MongoDB and Elasticsearch support
+- ClickHouse, MongoDB and Elasticsearch support
 - the `diff`, `apply` and `rollback` commands
 
 The [v1 spec](docs/SPEC.md) describes the full plan, including these features.
@@ -36,15 +36,56 @@ targets:
     password_env: TUNER_PASSWORD   # or password_file
 ```
 
+The password comes from an environment variable or a file, never from a flag.
+
+### MySQL targets
+
+```yaml
+targets:
+  shop:
+    engine: mysql
+    host: db2.example.com
+    port: 3306                     # the default
+    user: tuner
+    sslmode: verify-full           # optional
+    password_env: TUNER_PASSWORD   # or password_file
+```
+
+`sslmode` is `disable`, `prefer`, `require` or `verify-full`. Without it, a remote server gets `require` and a local one gets `prefer`. Local means no `host`, `localhost`, a loopback address or a Unix socket path.
+
+- `require` encrypts the connection but does not verify the server's certificate.
+- `verify-full` also verifies the certificate and the host name.
+- `prefer` uses TLS if the server offers it, without verifying the certificate.
+- `disable` opts out of TLS.
+
+The session is read-only. A least-privilege user needs these grants:
+
+```sql
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'tuner'@'%';
+GRANT SELECT ON performance_schema.* TO 'tuner'@'%';
+GRANT SELECT ON sys.* TO 'tuner'@'%';
+```
+
+When `performance_schema` is OFF, statement digests, wait summaries, redo log files and `sys` views are not read, and tp-tuner says how to turn it on.
+
 ## Host hardware
 
-PostgreSQL does not report the RAM or CPU count of its host. For a remote target, `recommend` requires `--ram` and `--cpus`. For a local target on Linux or macOS, it detects both on the machine it runs on, so pass them if the database runs in a container, in a virtual machine or behind a tunnel.
+Neither PostgreSQL nor MySQL reports the RAM or CPU count of its host over SQL. For a remote target, `recommend` requires `--ram` and `--cpus`. For a local target on Linux or macOS, it detects both on the machine it runs on, so pass them if the database runs in a container, in a virtual machine or behind a tunnel.
 
-The storage type is never detected. Without `--storage`, there are no recommendations for `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit`.
+The storage type is never detected. Without `--storage`, there are no recommendations for these settings:
+
+- PostgreSQL: `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit`
+- MySQL: `innodb_io_capacity` and `innodb_io_capacity_max`
+
+## MySQL buffer pool size
+
+MySQL rounds `innodb_buffer_pool_size`, and may refuse a change to it or take another size at the next start. So tp-tuner recommends a size only when it can tell that the server keeps it, both when set online and after a restart. On a very large pool the server may show up to a few chunks less after the online change, until the next restart, and a note says so.
+
+Otherwise tp-tuner gives a warning instead. The warning says why and, where it can, what to set. More setups are tracked in [issue 70](https://github.com/tupora/tp-tuner/issues/70). tp-tuner never changes the server: you apply the settings yourself.
 
 ## Metrics history
 
-Engine counters are cumulative: a live read says what happened since the statistics were last reset, which can be much longer than the period of interest or, for PostgreSQL, unknown. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server.
+Engine counters are cumulative: a live read says what happened since the statistics were last reset, which can be much longer than the period of interest or, for PostgreSQL, unknown. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server. Local snapshots work for PostgreSQL and MySQL. Prometheus works for PostgreSQL only.
 
 ### Local snapshots
 
@@ -60,19 +101,19 @@ A collection that takes longer than `--timeout` (default `30s`) is abandoned: th
 
 `snapshots` lists what is stored, warns when a target holds snapshots of several servers or addresses, and needs no database connection.
 
-Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/tp-tuner/snapshots.db`, else `~/.local/share/tp-tuner/snapshots.db`. The file holds metric values, target names and the identity of each server (identifier, host and port, role and process start), never user names, passwords or other secrets.
+Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/tp-tuner/snapshots.db`, else `~/.local/share/tp-tuner/snapshots.db`. The file holds metric values, target names and the identity of each server (identifier, host and port, role and, for PostgreSQL, process start), never user names, passwords or other secrets.
 
 #### Which snapshots are used
 
-`recommend --source snapshots` uses only the snapshots of the server it is connected to, and warns about those it leaves out. PostgreSQL gives the server identifier through `pg_control_system()`, which any role may run unless that right was revoked. Physical replicas, and clones restored from a physical backup, share the identifier, so it is not enough on its own:
+`recommend --source snapshots` uses only the snapshots of the server it is connected to and, after a MySQL failover, of the earlier primary as described below, and warns about those it leaves out. PostgreSQL gives the server identifier through `pg_control_system()`, which any role may run unless that right was revoked. Physical replicas, and clones restored from a physical backup, share the identifier, so it is not enough on its own:
 
 - With an identifier on both sides, the identifier and the role (primary or replica) must be equal, and either the host and port or the server process.
 - Without an identifier on both sides, the host and port and the role must be equal.
 - An identifier on one side only never matches.
 
-A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. A target that now points at a replica, a clone or another server uses none of the old history. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
+MySQL uses `server_uuid` as the identifier. It records no process start, so the identifier, the role and the host and port must all be equal, except after a failover as described below. A role that cannot be read is unknown, and matches only unknown.
 
-An engine that does not yet declare which metrics are counters cannot use this source: `recommend --source snapshots` fails at once, and `collect` warns.
+A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. MySQL servers never share an identifier. There, the history of an earlier primary at the same address is kept when the connected primary holds its transactions (GTIDs) and the snapshots show one handover: an unbroken run of the earlier server's, followed by the first of the connected one's. The interval across the change is skipped here too. Without GTIDs, and in group replication, the history starts afresh. A target that now points at a replica, a clone or another server uses none of the old history, except that a writable MySQL copy with the GTIDs of its origin cannot be told from a failover once it has snapshots of its own. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
 
 ### Prometheus
 
@@ -121,7 +162,7 @@ In a live read, each PostgreSQL statistics view also has its own age: a recommen
 
 ### Restarts and resets
 
-An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. Snapshots record when the server process started, so any change of it is a restart; other sources compare the start time implied by the uptime.
+An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. PostgreSQL snapshots record when the server process started, so any change of it is a restart. MySQL snapshots and other sources compare the start time implied by the uptime, and for MySQL snapshots a change of the identifier counts as a restart too.
 
 ## License
 

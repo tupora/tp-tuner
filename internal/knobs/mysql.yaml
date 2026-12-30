@@ -1,0 +1,21 @@
+# MySQL knob catalog. Bounds are in the knob's unit and are the range
+# tp-tuner is willing to recommend, not the server's hard limits.
+#
+# Version ranges compare major.minor only, so they cannot express that
+# innodb_redo_log_capacity exists from 8.0.30. The redo log rule gates
+# innodb_redo_log_capacity and innodb_log_file_size on the patch version.
+engine: mysql
+knobs:
+  - {name: innodb_buffer_pool_size, min_version: "8.0", unit: MB, reload: dynamic, min: 128, max: 16777216, risk: caution, apply_method: set-persist, memory: true}
+  - {name: innodb_redo_log_capacity, min_version: "8.0", unit: MB, reload: dynamic, min: 8, max: 131072, risk: safe, apply_method: set-persist}
+  - {name: innodb_log_file_size, min_version: "8.0", unit: MB, reload: restart, min: 4, max: 65536, risk: caution, apply_method: my-cnf}
+  - {name: innodb_io_capacity, min_version: "8.0", reload: dynamic, min: 100, max: 100000, risk: safe, apply_method: set-persist}
+  - {name: innodb_io_capacity_max, min_version: "8.0", reload: dynamic, min: 100, max: 200000, risk: safe, apply_method: set-persist}
+  - {name: max_connections, min_version: "8.0", reload: dynamic, min: 10, max: 100000, risk: caution, apply_method: set-persist, memory: true}
+  - {name: thread_cache_size, min_version: "8.0", reload: dynamic, min: 0, max: 16384, risk: safe, apply_method: set-persist}
+  - {name: table_open_cache, min_version: "8.0", reload: dynamic, min: 1, max: 524288, risk: caution, apply_method: set-persist}
+  - {name: tmp_table_size, min_version: "8.0", unit: MB, reload: dynamic, min: 1, max: 1024, risk: caution, apply_method: set-persist, memory: true}
+  - {name: max_heap_table_size, min_version: "8.0", unit: MB, reload: dynamic, min: 1, max: 1024, risk: caution, apply_method: set-persist, memory: true}
+  - {name: innodb_flush_log_at_trx_commit, min_version: "8.0", type: enum, reload: dynamic, risk: dangerous, apply_method: set-persist, durability: true}
+  - {name: sync_binlog, min_version: "8.0", reload: dynamic, min: 0, max: 4294967295, risk: dangerous, apply_method: set-persist, durability: true}
+  - {name: innodb_doublewrite, min_version: "8.0", type: enum, reload: restart, risk: dangerous, apply_method: my-cnf, durability: true}

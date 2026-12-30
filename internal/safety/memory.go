@@ -31,6 +31,9 @@ var budgetKnobs = []string{"work_mem", "maintenance_work_mem", "shared_buffers",
 
 // guardMemory scales back increases until the memory budget fits.
 func guardMemory(recs []recommend.Recommendation, c Context) ([]recommend.Recommendation, []string) {
+	if c.Catalog != nil && c.Catalog.Engine == "mysql" {
+		return guardMemoryMySQL(recs, c)
+	}
 	touched := slices.ContainsFunc(recs, func(r recommend.Recommendation) bool { return slices.Contains(budgetKnobs, r.Knob) })
 	if c.Host.RAMBytes <= 0 {
 		if touched {

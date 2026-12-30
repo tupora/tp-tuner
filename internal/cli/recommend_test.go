@@ -226,3 +226,19 @@ func TestServiceFileHostIsNotTreatedAsLocal(t *testing.T) {
 		})
 	}
 }
+
+// What Inspect could not read for another reason than a privilege is shown by
+// inspect and by recommend.
+func TestInspectWarningsAreShown(t *testing.T) {
+	a := fake.New()
+	a.Info.Warnings = []string{"could not read memory usage: timeout"}
+	useFake(t, a)
+	out, err := run(t, "inspect", "prod")
+	if want := "Missing privileges: none\nWarnings:\n  - could not read memory usage: timeout\n"; err != nil ||
+		!strings.HasSuffix(out, want) {
+		t.Errorf("inspect = %q, %v", out, err)
+	}
+	if got := recommendJSON(t).Warnings; !slices.Contains(got, "could not read memory usage: timeout") {
+		t.Errorf("recommend warnings = %q", got)
+	}
+}

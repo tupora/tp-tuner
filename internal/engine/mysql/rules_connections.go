@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -32,6 +33,11 @@ const (
 	// minLoweringWindow is the least history a reduction needs.
 	minLoweringWindow = 24 * time.Hour
 )
+
+// highestSince is the window of a level that is the highest a history sampled.
+func highestSince(s engine.Snapshot) string {
+	return "highest of the samples since " + s.From.UTC().Format("2006-01-02 15:04 MST")
+}
 
 // roundUp10 rounds up to a multiple of ten.
 func roundUp10(v float64) float64 { return math.Ceil(v/10) * 10 }
@@ -80,7 +86,7 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 		if peak > used {
 			// The peak comes first in the evidence.
 			p.evidence[0].Value = recommend.FormatNumber(peak)
-			p.evidence[0].Window = "highest of the samples since " + in.Snapshot.From.UTC().Format("2006-01-02 15:04 MST")
+			p.evidence[0].Window = highestSince(in.Snapshot)
 		}
 		p.reason = "far fewer connections are used than allowed, and each one may need its own buffers"
 		p.confidence = recommend.ConfidenceLow
@@ -227,6 +233,25 @@ func values(m map[string]float64, names ...string) (v []float64, ok bool) {
 	return v, ok
 }
 
+// heldConnections reports the connections a history saw open at once, at its
+// highest sample, and how many threads they cost that no cache could have
+// served: that many for each unbroken run of the data, as a server fills up
+// again after a restart. Only a history has Levels, and one without the gauge
+// has none either.
+func heldConnections(s engine.Snapshot) (peak, threads float64, ok bool) {
+	level, ok := s.Levels["status.Threads_connected"]
+	if !ok {
+		return 0, 0, false
+	}
+	runs := 1
+	for i := 1; i < len(s.Kept); i++ {
+		if !s.Kept[i].From.Equal(s.Kept[i-1].To) {
+			runs++
+		}
+	}
+	return level.Max, level.Max * float64(runs), true
+}
+
 // threadRatio is the share of connections that needed a new thread. ok reports
 // that the measured values alone call for a larger cache.
 func threadRatio(in rules.Input) (r ratio, ok bool) {
@@ -246,7 +271,8 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	if !known || connections < minEvents || warmUp {
 		return r, false
 	}
-	r = ratio{d: created / connections, events: connections, t: 0.1}
+	_, held, _ := heldConnections(s)
+	r = ratio{d: max(0, created-held) / connections, events: connections, t: 0.1}
 	return r, r.d > r.t
 }
 
@@ -307,11 +333,16 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	if seenBriefly(in, f) {
 		confidence = recommend.ConfidenceLow
 	}
+	evidence := counters(in, "status.Threads_created", "status.Connections", "status.Max_used_connections")
+	if peak, _, ok := heldConnections(in.Snapshot); ok {
+		evidence = append(evidence, recommend.Evidence{Metric: "status.Threads_connected",
+			Value: recommend.FormatNumber(peak), Window: highestSince(in.Snapshot)})
+	}
 	return build(in, proposal{
 		knob: "thread_cache_size", current: current, want: want,
 		reason:     "many connections have to create a new thread",
 		confidence: confidence,
-		evidence:   counters(in, "status.Threads_created", "status.Connections", "status.Max_used_connections"),
+		evidence:   evidence,
 	})
 }
 

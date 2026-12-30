@@ -35,6 +35,7 @@ var metricKinds = map[string]engine.MetricKind{
 	"status.Innodb_redo_log_current_lsn":      engine.MetricGauge,
 	"status.Max_used_connections":             engine.MetricGauge, // a high-water mark
 	"status.Open_tables":                      engine.MetricGauge,
+	"status.Threads_connected":                engine.MetricGauge,
 	"status.Uptime":                           engine.MetricGauge,
 	"status.Uptime_since_flush_status":        engine.MetricGauge,
 

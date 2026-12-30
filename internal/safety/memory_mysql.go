@@ -194,7 +194,9 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 	if all := proposed["temptable_max_ram"]; all > 0 {
 		parts = append(parts, fmt.Sprintf("temptable_max_ram %.0f MB", all/(1<<20)))
 	}
-	if size := proposed[keyBuffer]; size > 0 {
+	// A key buffer that would print as 0 MB is counted but not named.
+	nameKeyBuffer := math.RoundToEven(proposed[keyBuffer]/(1<<20)) > 0
+	if size := proposed[keyBuffer]; nameKeyBuffer {
 		parts = append(parts, fmt.Sprintf("%s %.0f MB", keyBuffer, size/(1<<20)))
 	}
 	others = "; " + parts[0]
@@ -207,7 +209,7 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 	if total() > budget {
 		// What to review, ahead of the temporary table memory.
 		review := "max_connections and innodb_buffer_pool_size, and"
-		if size := proposed[keyBuffer]; size > 0 {
+		if size := proposed[keyBuffer]; nameKeyBuffer {
 			review = fmt.Sprintf("max_connections, innodb_buffer_pool_size, %s (%.0f MB) and", keyBuffer, size/(1<<20))
 		}
 		warnings = append(warnings, fmt.Sprintf(

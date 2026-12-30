@@ -11,9 +11,10 @@ import (
 )
 
 const diskCheck = "tp-tuner cannot see free disk space: before applying, check that the volume holding the redo log " +
-	"has at least "
+	"has clearly more than "
 
-const diskRisk = " free beyond what the data needs; without it MySQL can crash and may not start again"
+const diskRisk = " free, because data, undo and binary logs can also grow there " +
+	"while the log is resized; without that room MySQL can crash and may not start again"
 
 // diskNotes are the notes about disk space on every recommendation of out.
 func diskNotes(out []recommend.Recommendation) []string {
@@ -22,7 +23,7 @@ func diskNotes(out []recommend.Recommendation) []string {
 
 func TestMySQLRedoDiskNote(t *testing.T) {
 	step := func(total, more string) string {
-		return "this step puts the redo log at " + total + " on disk, " + more + " more than now; " +
+		return "this step puts the redo log at " + total + " on disk, about " + more + " more than now; " +
 			diskCheck + more + diskRisk
 	}
 	const capacity, fileSize = "innodb_redo_log_capacity", "innodb_log_file_size"
@@ -36,8 +37,9 @@ func TestMySQLRedoDiskNote(t *testing.T) {
 		"catalog maximum": {capacity, "100000", "131072", "", "131072", step("131072 MB", "31072 MB")},
 		"two files":       {fileSize, "48", "512", "2", "96", step("192 MB", "96 MB")},
 		"unknown file count": {fileSize, "48", "512", "", "96",
-			"this step makes each redo log file 96 MB, 48 MB more than now; " + diskCheck +
-				"48 MB free for each file beyond what the data needs; without it MySQL can crash and may not start again"},
+			"this step makes each redo log file 96 MB, about 48 MB more than now; " + diskCheck +
+				"48 MB free for each file, because data, undo and binary logs can also grow " +
+				"there while the log is resized; without that room MySQL can crash and may not start again"},
 		"reduction":  {capacity, "1024", "512", "", "512", ""},
 		"other knob": {"innodb_io_capacity", "200", "2000", "", "400", ""},
 	} {

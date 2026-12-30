@@ -788,8 +788,28 @@ func TestMySQLMemoryBudgetKeyBuffer(t *testing.T) {
 		}
 	}
 
-	// A key buffer that is off or unread is not named.
-	for _, keyBuffer := range []string{"", "0"} {
+	// A key buffer of 256 KB is counted: the pool loses a chunk where the rest
+	// of the budget just fits 4736 MB. It would print as 0 MB, so it is not named.
+	for keyBuffer, size := range map[string]string{"": "4736", "262144": "4608"} {
+		c := contextWith("TempTable", keyBuffer)
+		value := func(name string) float64 {
+			v, _ := amount(c.Current[name].Value, c.Current[name].Unit)
+			return v
+		}
+		var session float64
+		for _, name := range mysqlSessionBuffers {
+			session += value(name)
+		}
+		c.RAMRatio = 1
+		c.Host.RAMBytes = int64(4736<<20 + value("max_connections")*session + value("temptable_max_ram"))
+		out, warnings := guardMemory(pool(), c)
+		if len(warnings) != 0 || len(out) != 1 || out[0].Recommended != size {
+			t.Errorf("just fitting, key buffer %q: %+v %q, want %s", keyBuffer, out, warnings, size)
+		}
+	}
+
+	// A key buffer that is off, unread or under half a MB is not named.
+	for _, keyBuffer := range []string{"", "0", "262144"} {
 		c := contextWith("TempTable", keyBuffer)
 		c.RAMRatio = 0.05
 		if _, warnings := guardMemory(pool(), c); len(warnings) != 2 || contains(warnings, "key_buffer_size") {

@@ -77,7 +77,7 @@ The storage type is never detected. Without `--storage`, there are no recommenda
 - PostgreSQL: `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit`
 - MySQL: `innodb_io_capacity` and `innodb_io_capacity_max`
 
-Free disk space is not checked either, so before you apply a larger MySQL redo log, check that its volume has the space the recommendation names.
+Free disk space is not checked either. For a larger MySQL redo log, the recommendation names the growth of the redo log alone. Before you apply it, check that its volume has clearly more free space than that, because data, undo and binary logs can grow meanwhile.
 
 ## MySQL buffer pool size
 

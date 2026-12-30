@@ -259,19 +259,27 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	v, known := values(s.Metrics, "status.Threads_created", "status.Connections", "status.Max_used_connections")
 	created, connections, used := v[0], v[1], v[2]
 	// Counters that reach back to server start include the threads that first
-	// filled the server up to its peak, which no cache avoids. Counters over a
-	// shorter period do not, so the peak says nothing about them.
+	// filled the server up to its peak, which no cache avoids, so those are
+	// taken off. Counters over a shorter period do not, so the peak says nothing
+	// about them: there only what a history sampled as held is taken off.
 	// FLUSH STATUS restarts the peak but not Threads_created, so the server may
 	// have filled up to max_connections before it. The measured peak may be
-	// above that, as the limit can be lowered while the server runs.
+	// above that, as the limit can be lowered while the server runs. That is a
+	// guess, too coarse to take off: within it all count as that filling, beyond
+	// it all count as churn.
+	_, held, history := heldConnections(s)
+	full := s.CounterSpan() >= s.Uptime
+	var warmUp bool
 	if limit, ok := setting(in, "max_connections"); ok && peakWindow(s) < s.Uptime {
-		used = max(used, limit)
+		warmUp = full && created <= max(used, limit)
+	} else if full && !history {
+		held = used
+	} else {
+		warmUp = full && created <= used
 	}
-	warmUp := s.CounterSpan() >= s.Uptime && created <= used
 	if !known || connections < minEvents || warmUp {
 		return r, false
 	}
-	_, held, _ := heldConnections(s)
 	r = ratio{d: max(0, created-held) / connections, events: connections, t: 0.1}
 	return r, r.d > r.t
 }

@@ -358,6 +358,82 @@ func TestRollbackRefusedByTheServer(t *testing.T) {
 	}
 }
 
+// A crash between a change and the record of it leaves "started" on disk,
+// which a rollback must still undo.
+func TestRollbackAfterACrash(t *testing.T) {
+	ctx := context.Background()
+	for _, previous := range []map[string]string{{}, {"work_mem": "4096"}} {
+		a := fake.New()
+		a.Persisted = maps.Clone(previous)
+		req := request(t, a)
+		// The record as it is on disk while the last setting is being set.
+		var path string
+		var onDisk []byte
+		a.OnSet = func(_ context.Context, name, _ string) {
+			if name != "work_mem" {
+				return
+			}
+			found, err := filepath.Glob(filepath.Join(req.Dir, "*.json"))
+			if err != nil || len(found) != 1 {
+				t.Fatal(found, err)
+			}
+			path = found[0]
+			if onDisk, err = os.ReadFile(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := Apply(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, onDisk, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := statuses(t, req.Dir, res.ID); got != "applied applied started" || a.Persisted["work_mem"] != "8192" {
+			t.Fatalf("set up: %s, persisted %v", got, a.Persisted)
+		}
+		record, err := Load(req.Dir, res.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Rollback(ctx, a, record, req.Dir); err != nil {
+			t.Fatal(err)
+		}
+		if values(a) != "4 1024 4096" || !maps.Equal(a.Persisted, previous) {
+			t.Errorf("previous %v: values %s, persisted %v", previous, values(a), a.Persisted)
+		}
+	}
+}
+
+// A crash within a restore leaves the running value restored and the persisted
+// one not; another run finishes it.
+func TestRollbackFinishesAHalfRestore(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []Status{StatusStarted, StatusApplied} {
+		a := fake.New()
+		req := request(t, a)
+		res, err := Apply(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := Load(req.Dir, res.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := len(record.Changes) - 1
+		record.Changes[last].Status = status
+		s := a.Config.Settings["work_mem"]
+		s.Value = "4096"
+		a.Config.Settings["work_mem"] = s
+		if _, err := Rollback(ctx, a, record, req.Dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := a.Persisted["work_mem"]; ok || values(a) != "4 1024 4096" {
+			t.Errorf("%s: values %s, persisted %v", status, values(a), a.Persisted)
+		}
+	}
+}
+
 func TestSameServer(t *testing.T) {
 	other := func(change func(*engine.Identity)) engine.Identity {
 		i := server

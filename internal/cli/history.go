@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,6 +78,20 @@ func openHistory(source, name string, t config.Target, window string) (*historyI
 	return h, nil
 }
 
+// whose says why snapshots are not those of the connected server, given the
+// reasons of history.FilterServer.
+func whose(reasons []string) string {
+	const other = "belong to another server than the connected one"
+	switch why := " (" + strings.Join(reasons, ", ") + ")"; {
+	case !slices.Contains(reasons, "different role"):
+		return other + why
+	case len(reasons) == 1:
+		return "were taken in another role than the connected server has"
+	default:
+		return other + " or were taken in another role" + why
+	}
+}
+
 // read returns the history as the metrics view the rules use, with the
 // warnings of the source and the analysis.
 func (h *historyInput) read(ctx context.Context, connected engine.Identity, predecessors []string) (engine.Snapshot, error) {
@@ -92,13 +107,11 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity, pred
 		total := len(series.Samples)
 		kept, excluded, reasons := history.FilterServer(series, connected, predecessors)
 		if excluded > 0 {
-			why := strings.Join(reasons, ", ")
 			if excluded == total {
-				return engine.Snapshot{}, fmt.Errorf("all %d snapshot(s) of the last %s belong to another server "+
-					"than the connected one (%s); %s", total, h.text, why, h.hint)
+				return engine.Snapshot{}, fmt.Errorf("all %d snapshot(s) of the last %s %s; %s",
+					total, h.text, whose(reasons), h.hint)
 			}
-			left = fmt.Sprintf("left out %d of %d snapshot(s) that belong to another server than the "+
-				"connected one (%s)", excluded, total, why)
+			left = fmt.Sprintf("left out %d of %d snapshot(s) that %s", excluded, total, whose(reasons))
 		}
 		series = kept
 		for _, sample := range series.Samples {

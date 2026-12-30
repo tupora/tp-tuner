@@ -75,3 +75,51 @@ func TestRecommendSnapshotsAcrossARoleChange(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// Snapshots of another role are not called those of another server, and nothing
+// says they are of the same one either.
+func TestOtherRoleWording(t *testing.T) {
+	p, r := roles(t)
+	args := slices.Concat([]string{"recommend", "prod", "--source", "snapshots"}, hostArgs)
+	copied := engine.Identity{ID: "7", Endpoint: "copy:5432", Role: engine.RolePrimary, Instance: "start-2"}
+	const otherRole = "were taken in another role than the connected server has"
+	const both = "belong to another server than the connected one or were taken in another role " +
+		"(different endpoint and server process, different role)"
+
+	storeRoles(t, p, r, p, p)
+	warnings := strings.Join(recommendJSON(t, "--source", "snapshots").Warnings, "\n")
+	if want := "left out 1 of 4 snapshot(s) that " + otherRole; !strings.Contains(warnings, want) {
+		t.Errorf("warnings miss %q: %s", want, warnings)
+	}
+	if strings.Contains(warnings, "another server than") {
+		t.Errorf("warnings = %s", warnings)
+	}
+	out, err := run(t, "snapshots", "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "these snapshots were taken in 2 roles") || strings.Contains(out, "servers or addresses") {
+		t.Errorf("output = %s", out)
+	}
+
+	storeRoles(t, r, r)
+	_, err = run(t, args...)
+	if err == nil || !strings.Contains(err.Error(), "all 2 snapshot(s) of the last 7d "+otherRole) {
+		t.Errorf("all of another role: err = %v", err)
+	}
+
+	storeRoles(t, copied, r, p, p)
+	warnings = strings.Join(recommendJSON(t, "--source", "snapshots").Warnings, "\n")
+	if want := "left out 2 of 4 snapshot(s) that " + both; !strings.Contains(warnings, want) {
+		t.Errorf("warnings miss %q: %s", want, warnings)
+	}
+	if out, err = run(t, "snapshots", "prod"); err != nil || !strings.Contains(out, "from 3 servers or addresses") {
+		t.Errorf("output = %s, %v", out, err)
+	}
+
+	storeRoles(t, copied, r)
+	_, err = run(t, args...)
+	if err == nil || !strings.Contains(err.Error(), "all 2 snapshot(s) of the last 7d "+both) {
+		t.Errorf("all left out, mixed: err = %v", err)
+	}
+}

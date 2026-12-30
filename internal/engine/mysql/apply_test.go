@@ -29,6 +29,7 @@ type variables struct {
 	fail              map[string]error
 	stuck             bool // SET changes nothing that is running
 	ran               []string
+	grants            string // what SHOW GRANTS returns
 }
 
 var setRE = regexp.MustCompile("^SET (PERSIST|GLOBAL) `([a-z_]+)` = ([0-9]+)$")
@@ -51,6 +52,8 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 		return rows{}, nil
 	case q == persistedReadSQL:
 		return rows{}, nil
+	case q == grantsSQL:
+		return rows{{"Grants for t@%": v.grants}}, nil
 	case q == poolResizeStateSQL:
 		status := ""
 		if len(v.resize) > 0 {
@@ -115,6 +118,25 @@ func TestStateAndProblems(t *testing.T) {
 	}
 	v.resize = []string{"Resizing also other hash tables."}
 	if s, _ = a.State(ctx, bufferPool); !strings.Contains(s.Problem, "resize is in progress") {
+		t.Errorf("Problem = %q", s.Problem)
+	}
+	// Removing a persisted buffer pool entry takes a second privilege.
+	v.resize = nil
+	for grants, ok := range map[string]bool{
+		"GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO `t`@`%`":                                   false,
+		"GRANT PERSIST_RO_VARIABLES_ADMIN_X ON *.* TO `t`@`%`":                             false,
+		"GRANT PERSIST_RO_VARIABLES_ADMIN,SYSTEM_VARIABLES_ADMIN ON *.* TO `t`@`%`":        true,
+		"GRANT AUDIT_ADMIN,PERSIST_RO_VARIABLES_ADMIN ON *.* TO `t`@`%` WITH GRANT OPTION": true,
+	} {
+		v.grants = grants
+		s, err := a.State(ctx, bufferPool)
+		if err != nil || (s.Problem == "") != ok {
+			t.Errorf("%s: State = %+v, %v", grants, s, err)
+		}
+	}
+	// With an entry to go back to, nothing has to be removed.
+	v.grants, v.persisted[bufferPool] = "", v.global[bufferPool]
+	if s, _ = a.State(ctx, bufferPool); s.Problem != "" {
 		t.Errorf("Problem = %q", s.Problem)
 	}
 	if _, err := a.State(ctx, "x`; DROP"); err == nil {

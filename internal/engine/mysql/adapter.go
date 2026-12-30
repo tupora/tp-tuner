@@ -13,6 +13,11 @@
 // session, and need:
 //
 //	GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'tuner'@'%';
+//
+// Changing innodb_buffer_pool_size when it has no persisted entry also needs
+// PERSIST_RO_VARIABLES_ADMIN, which MySQL asks for to remove the entry again:
+//
+//	GRANT PERSIST_RO_VARIABLES_ADMIN ON *.* TO 'tuner'@'%';
 package mysql
 
 import (

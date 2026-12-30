@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,9 @@ const (
 	persistedReadSQL   = `SELECT VARIABLE_NAME AS name FROM performance_schema.persisted_variables LIMIT 1`
 	persistedLoadSQL   = `SHOW GLOBAL VARIABLES WHERE Variable_name = 'persisted_globals_load'`
 	poolResizeStateSQL = `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_resize_status'`
+	grantsSQL          = `SHOW GRANTS`
+
+	poolResetPrivilege = "PERSIST_RO_VARIABLES_ADMIN"
 
 	bufferPool    = "innodb_buffer_pool_size"
 	ioCapacityKey = "innodb_io_capacity"
@@ -91,15 +95,54 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 		s.Problem = fmt.Sprintf("the persisted value %s differs from the running value %s (a change is pending "+
 			"or was overridden), and both could not be restored", *s.Persisted, s.Live)
 	case name == bufferPool:
-		done, status, err := a.resizeDone(ctx)
-		if err != nil {
+		if s.Problem, err = a.poolProblem(ctx, s.Persisted != nil); err != nil {
 			return s, err
-		}
-		if !done {
-			s.Problem = fmt.Sprintf("a buffer pool resize is in progress (%q)", status)
 		}
 	}
 	return s, nil
+}
+
+// poolProblem says why the buffer pool cannot safely be changed right now.
+func (a *Adapter) poolProblem(ctx context.Context, persisted bool) (string, error) {
+	done, status, err := a.resizeDone(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !done {
+		return fmt.Sprintf("a buffer pool resize is in progress (%q)", status), nil
+	}
+	// Removing a persisted entry of this variable takes a privilege that
+	// setting it does not, so without it the change could not be rolled back.
+	if !persisted {
+		ok, err := a.granted(ctx, poolResetPrivilege)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "it has no persisted entry, and removing the one apply would add takes " +
+				poolResetPrivilege + ", which this user lacks, so it could not be rolled back", nil
+		}
+	}
+	return "", nil
+}
+
+// granted reports whether the user, with its active roles, holds a global
+// dynamic privilege.
+func (a *Adapter) granted(ctx context.Context, privilege string) (bool, error) {
+	rows, err := a.q.Query(ctx, grantsSQL)
+	if err != nil {
+		return false, fmt.Errorf("read the grants: %w", err)
+	}
+	for _, row := range rows {
+		for _, v := range row {
+			privileges, on, found := strings.Cut(text(v), " ON ")
+			if found && strings.HasPrefix(on, "*.* ") &&
+				slices.Contains(strings.Split(strings.TrimPrefix(privileges, "GRANT "), ","), privilege) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // SetStatement is the statement Set runs.

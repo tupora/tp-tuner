@@ -80,7 +80,7 @@ func newRecommendCmd() *cobra.Command {
 	f.StringVar(&o.host.Storage, "storage", "", "storage type of the database host: ssd, nvme or hdd")
 	f.BoolVar(&o.allowDurability, "allow-durability-tradeoffs", false, "allow recommendations that trade durability for speed")
 	f.StringVar(&o.source, "source", sourceLive,
-		"where metrics come from: live, snapshots or prometheus (PostgreSQL only for now)")
+		"where metrics come from: live, snapshots or prometheus")
 	f.StringVar(&o.window, "window", "", "history to analyze with --source snapshots or prometheus (default "+defaultWindow+")")
 	return cmd
 }

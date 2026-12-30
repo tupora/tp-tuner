@@ -24,6 +24,11 @@ type Query struct {
 	// Drop names the labels that tell apart the series of one server. Only
 	// these are aggregated away.
 	Drop []string
+	// Expr builds the expression to aggregate from the exporter metric name and
+	// the user's selector. Nil means name{selector}.
+	Expr func(name, selector string) string
+	// Hint says what to switch on when the metric has no data.
+	Hint string
 }
 
 // Mapping translates an engine's exporter metrics.
@@ -32,6 +37,9 @@ type Mapping interface {
 	Queries() []Query
 	// Uptime reads the server start time in Unix seconds.
 	Uptime() Query
+	// ServerID reads a number that tells the servers behind the selector
+	// apart. False when the exporter has none.
+	ServerID() (Query, bool)
 }
 
 var mappings = map[string]Mapping{}

@@ -83,6 +83,8 @@ func testMySQLApply(t *testing.T, image string) {
 	})
 
 	before := mysqlState(ctx, t, root)
+	tp.skipsLowConfidence(t)
+	same(t, "after apply without --allow-low-confidence", mysqlState(ctx, t, root), before)
 	out := tp.dryRun(t, "--allow-durability-tradeoffs")
 	same(t, "after the dry run", mysqlState(ctx, t, root), before)
 	for _, want := range []string{"SET PERSIST `thread_cache_size`", "innodb_redo_log_capacity: ", "disk space"} {

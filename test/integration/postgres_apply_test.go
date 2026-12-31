@@ -296,6 +296,9 @@ func testApplyPostgres(t *testing.T, image string) {
 	before := admin.state(t)
 	loaded := admin.text(t, `SELECT pg_conf_load_time()::text`)
 
+	tp.skipsLowConfidence(t)
+	same(t, "after apply without --allow-low-confidence", admin.state(t), before)
+
 	out := tp.dryRun(t, "--allow-durability-tradeoffs")
 	same(t, "after the dry run", admin.state(t), before)
 	same(t, "load time after the dry run", admin.text(t, `SELECT pg_conf_load_time()::text`), loaded)
@@ -333,8 +336,24 @@ func testApplyPostgres(t *testing.T, image string) {
 	for _, c := range record.Changes {
 		same(t, c.Knob+" after a restart", admin.value(t, c.Knob), c.New)
 	}
-	tp.rollback(t, record.ID)
-	same(t, "after rollback", admin.state(t), before)
+	// The server process is another one, so the record stays open, and a
+	// second run finds everything as before.
+	for run := range 2 {
+		out, err := tp.run(t, "rollback", record.ID)
+		if err != nil || !strings.Contains(out, "stays open") {
+			t.Fatalf("rollback %d after a restart: %v\n%s", run, err, out)
+		}
+		same(t, "after rollback", admin.state(t), before)
+	}
+	left, err := change.Load(tp.dir, record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range left.Changes {
+		if c.Status != change.StatusApplied {
+			t.Errorf("%s is %s after a rollback on a restarted server", c.Knob, c.Status)
+		}
+	}
 	restartServer()
 	same(t, "after rollback and a restart", admin.state(t), before)
 

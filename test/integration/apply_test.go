@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -88,9 +89,26 @@ func (a *applier) run(t *testing.T, args ...string) (string, error) {
 	return runOn(a.ctx, t, a.target, a.password, args...)
 }
 
+// stated are the host facts apply needs.
+var stated = []string{"apply", "it", "--ram", "8GB", "--cpus", "4", "--storage", "ssd"}
+
+// apply runs apply with --allow-low-confidence: a fresh container has run for
+// less than 24 hours, so all advice about it is of low confidence.
 func (a *applier) apply(t *testing.T, extra ...string) (string, error) {
 	t.Helper()
-	return a.run(t, append([]string{"apply", "it", "--ram", "8GB", "--cpus", "4", "--storage", "ssd"}, extra...)...)
+	return a.run(t, slices.Concat(stated, []string{"--allow-low-confidence"}, extra)...)
+}
+
+// skipsLowConfidence checks that apply --yes without the flag changes nothing.
+func (a *applier) skipsLowConfidence(t *testing.T) {
+	t.Helper()
+	before := a.files(t)
+	out, err := a.run(t, append(slices.Clone(stated), "--yes")...)
+	if err != nil || !strings.Contains(out, "pass --allow-low-confidence") ||
+		!strings.Contains(out, "Nothing to apply") {
+		t.Errorf("apply without --allow-low-confidence: %v\n%s", err, out)
+	}
+	same(t, "files", a.files(t), before)
 }
 
 // dryRun runs apply without --yes and checks that it wrote no local file.

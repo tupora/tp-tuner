@@ -232,6 +232,19 @@ func TestApplyAndRollbackCommands(t *testing.T) {
 		t.Errorf("settings = %v, persisted %v", a.Config.Settings["work_mem"], a.Persisted)
 	}
 
+	// The record stays open then, and a rerun works; on the server process of
+	// the change it is closed.
+	contains(t, out, "stays open")
+	out, err = run(t, "rollback", id)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	contains(t, out, "Already as before:", "stays open")
+	a.Info.Server.Instance = "a"
+	if out, err = run(t, "rollback", id); err != nil || strings.Contains(out, "stays open") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+
 	// Again, without even connecting.
 	a.Err = errors.New("must not connect")
 	out, err = run(t, "rollback", id)
@@ -270,6 +283,26 @@ func TestApplyManaged(t *testing.T) {
 	offersNothing(t, out)
 	if len(a.Calls) != 0 || len(files(t, dir, "*")) != 0 {
 		t.Errorf("calls %q, files %q", a.Calls, files(t, dir, "*"))
+	}
+}
+
+func TestRollbackWaitsForTheLock(t *testing.T) {
+	a, dir := useChanges(t)
+	if out, err := apply(t, "--yes"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	id := changeID(t, dir)
+	unlock, err := change.Lock(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Calls = nil
+	if _, err := run(t, "rollback", id); err == nil || !strings.Contains(err.Error(), "in use") || len(a.Calls) != 0 {
+		t.Errorf("%v, calls %q", err, a.Calls)
+	}
+	unlock()
+	if out, err := run(t, "rollback", id); err != nil {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
 

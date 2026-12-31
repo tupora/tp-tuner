@@ -14,3 +14,37 @@ effective_io_concurrency         1        2            -     now
 random_page_cost                 4        2            -     now
 checkpoint_completion_target     0.5      0.9          -     now
 max_wal_size                     1024     2048         MB    now
+
+Details:
+  autovacuum_analyze_scale_factor: confidence medium, risk safe
+    tables with many updates and deletes should be analyzed sooner
+  autovacuum_vacuum_cost_limit: confidence medium, risk caution
+    fast storage lets autovacuum do more work between pauses
+    note: autovacuum_vacuum_cost_limit is -1; the current value shown is vacuum_cost_limit
+    note: capped to 2x per run; the target is 1000, run again after applying
+  autovacuum_vacuum_scale_factor: confidence medium, risk safe
+    tables with many updates and deletes should be vacuumed sooner
+    note: capped to 2x per run; the target is 0.05, run again after applying
+  effective_cache_size: confidence medium, risk safe
+    effective_cache_size should reflect the RAM available for caching, about 75% on a dedicated server
+  maintenance_work_mem: confidence medium, risk safe
+    more memory speeds up VACUUM and index builds
+    note: capped to 2x per run; the target is 512, run again after applying
+  shared_buffers: confidence high, risk caution
+    shared_buffers should be about 25% of RAM; the buffer cache hit ratio is below 99%
+    note: capped to 2x per run; the target is 2048, run again after applying
+  work_mem: confidence medium, risk caution
+    queries spill sorts or hashes to temporary files
+    note: capped to 2x per run; the target is 20971, run again after applying
+  max_parallel_workers: confidence medium, risk safe
+    parallel query workers should match the CPU count (profile: oltp)
+  effective_io_concurrency: confidence medium, risk safe
+    effective_io_concurrency should match the parallel reads ssd storage can serve
+    note: capped to 2x per run; the target is 200, run again after applying
+  random_page_cost: confidence medium, risk safe
+    random_page_cost should match the cost of random reads on ssd storage
+    note: capped to 2x per run; the target is 1.1, run again after applying
+  checkpoint_completion_target: confidence medium, risk safe
+    spreading checkpoint writes over the interval smooths I/O
+  max_wal_size: confidence high, risk safe
+    checkpoints are requested before checkpoint_timeout, so WAL fills up too fast

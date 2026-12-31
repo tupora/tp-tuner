@@ -12,10 +12,13 @@ import (
 	"github.com/tupora/tp-tuner/internal/cli"
 )
 
+// stopSignals end a command: a change already begun is finished and recorded.
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
+
 func main() {
 	// The first interrupt cancels the command, which finishes and records a
 	// change it has begun; a second one ends the process at once.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals...)
 	go func() {
 		<-ctx.Done()
 		stop()

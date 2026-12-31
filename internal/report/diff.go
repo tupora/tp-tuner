@@ -42,5 +42,24 @@ func Diff(w io.Writer, r recommend.Report, how func(recommend.Recommendation) st
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	out.printf("\n")
+	if out.err != nil {
+		return out.err
+	}
+	return Details(w, r.Recommendations)
+}
+
+// Details writes what each recommendation rests on.
+func Details(w io.Writer, recs []recommend.Recommendation) error {
+	out := &errWriter{w: w}
+	out.printf("Details:\n")
+	for _, rec := range recs {
+		out.printf("  %s: confidence %s, risk %s\n", clean(rec.Knob), clean(string(rec.Confidence)),
+			clean(string(rec.Risk)))
+		out.printf("    %s\n", clean(rec.Reason))
+		for _, note := range rec.Notes {
+			out.printf("    note: %s\n", clean(note))
+		}
+	}
 	return out.err
 }

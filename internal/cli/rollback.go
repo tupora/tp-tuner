@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tupora/tp-tuner/internal/change"
+	"github.com/tupora/tp-tuner/internal/engine/postgres"
 )
 
 func init() { Register(newRollbackCmd) }
@@ -27,6 +28,15 @@ func newRollbackCmd() *cobra.Command {
 			}
 			r, err := change.Load(dir, args[0])
 			if err != nil {
+				return err
+			}
+			// Held until the end, and the file read again under it.
+			unlock, err := change.Lock(dir, r.ID)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			if r, err = change.Load(dir, r.ID); err != nil {
 				return err
 			}
 			out := &lines{w: cmd.OutOrStdout()}
@@ -60,8 +70,11 @@ func newRollbackCmd() *cobra.Command {
 			if info.ManagedService != "" {
 				return fmt.Errorf("managed service detected (%s): tp-tuner does not change its settings", info.ManagedService)
 			}
-			if r.Server.Instance != "" && r.Server.Instance != info.Server.Instance {
-				out.printf("Warning: the server process has started again since the change.")
+			// A restart and a standby promoted behind the same name look alike.
+			r.KeepOpen = r.Engine == postgres.Name && r.Server.Instance != info.Server.Instance
+			if r.KeepOpen {
+				out.printf("Warning: the server process has started again since the change, or a standby " +
+					"was promoted behind the same name.")
 			}
 			res, err := change.Rollback(ctx, a, r, dir)
 			for _, w := range res.Warnings {
@@ -72,6 +85,10 @@ func newRollbackCmd() *cobra.Command {
 			}
 			if len(res.Already) > 0 {
 				out.printf("Already as before: %s", strings.Join(res.Already, ", "))
+			}
+			if r.KeepOpen && len(res.Restored)+len(res.Already) > 0 {
+				out.printf("The record of change %s stays open: this may not be the server that was changed. "+
+					"Check the one that was, and run the rollback again there if it still has the change.", r.ID)
 			}
 			return errors.Join(err, out.err)
 		},

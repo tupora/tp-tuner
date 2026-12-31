@@ -121,6 +121,10 @@ type analysis struct {
 	info    engine.InspectResult
 	conf    engine.Config  // the raw settings the advice is based on
 	guard   safety.Context // what the guardrails judged by
+
+	snapshot engine.Snapshot
+	history  *historyInput // nil when the metrics were read live
+	analyzed time.Time     // when they were read
 }
 
 // analyze runs adapter, host info, rules and safety guardrails for a target.
@@ -238,5 +242,6 @@ func analyzeOpen(ctx context.Context, name string, t config.Target, o recommendO
 			Recommendations: recs,
 		},
 		adapter: a, close: done, info: info, conf: conf, guard: guard,
+		snapshot: snap, history: hist, analyzed: time.Now(),
 	}, nil
 }

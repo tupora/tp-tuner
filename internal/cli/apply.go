@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,7 +16,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tupora/tp-tuner/internal/change"
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/engine/postgres"
+	"github.com/tupora/tp-tuner/internal/report"
 	"github.com/tupora/tp-tuner/internal/store"
 )
 
@@ -25,14 +28,19 @@ const maxWALNote = "Note: max_wal_size is raised: WAL on disk may grow to that s
 
 func newApplyCmd() *cobra.Command {
 	var o recommendOptions
-	var yes bool
+	var yes, allowReplica, allowLow bool
+	var selector string
 	cmd := &cobra.Command{
 		Use:   "apply <target>",
 		Short: "Apply recommendations; a dry run unless --yes",
 		Long: "Apply recommendations to a PostgreSQL or MySQL server.\n\n" +
 			"Without --yes nothing is changed and no file is written. With --yes the settings that can change\n" +
 			"online are applied one by one after a rollback file is written, and those that need a restart\n" +
-			"are written to a config fragment beside it.",
+			"are written to a config fragment beside it.\n\n" +
+			"Skipped are advice of low confidence (--allow-low-confidence), what rests on the RAM or CPUs of\n" +
+			"the database host unless --ram and --cpus state them, and a raise that stored counters may already\n" +
+			"have caused. A replica is refused (--allow-replica), as are stored samples that are old, and\n" +
+			"Prometheus samples unless --confirm-selector repeats the configured selector.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := o.validate(cmd); err != nil {
@@ -62,23 +70,59 @@ func newApplyCmd() *cobra.Command {
 			}
 			defer an.close()
 
-			in := change.Input{Recs: an.report.Recommendations, Guard: an.guard, Settings: an.conf.Settings}
+			var confirmed *string
+			if cmd.Flags().Changed(confirmSelectorFlag) {
+				confirmed = &selector
+			}
+			history, stale := historyGate(an, t, o, confirmed)
+			in := planInput(an, o)
+			in.AllowLowConfidence = allowLow
+			req := change.Request{
+				Adapter: an.adapter, Input: in, Target: args[0], Engine: t.Engine, Version: an.info.Version,
+				Server: an.info.Server, Dir: dir, Now: now(), AllowReplica: allowReplica,
+			}
+			if !allowReplica && an.info.Server.Role != engine.RolePrimary {
+				stale = errors.Join(change.NotPrimary(an.info.Server.Role), stale)
+			}
+
 			out := &lines{w: cmd.OutOrStdout()}
 			if !yes {
-				dryRun(cmd.Context(), out, an, in, dir)
+				out.printf("Dry run for %s (%s %s): nothing is changed and no file is written.",
+					plain(an.report.Target), plain(an.report.Engine), plain(an.report.Version))
+			}
+			// Everything to weigh is said before the first change.
+			if w := change.StandbyWarning(an.info.Topology.Replicas, knobNames(in.Recs)); w != "" {
+				an.report.Warnings = append(an.report.Warnings, w)
+			}
+			printWarnings(out, an.report.Warnings)
+			out.printf("Server role: %s", plain(cmp.Or(an.info.Server.Role, "unknown")))
+			for _, line := range history {
+				out.printf("%s", line)
+			}
+			if !yes {
+				if len(in.Recs) > 0 && out.err == nil {
+					out.err = report.Details(out.w, in.Recs)
+				}
+				dryRun(cmd.Context(), out, an, in, dir, stale, yesCommand(cmd, args[0]))
 				return out.err
 			}
-			res, err := change.Apply(cmd.Context(), change.Request{
-				Adapter: an.adapter, Input: in, Target: args[0], Engine: t.Engine,
-				Version: an.info.Version, Server: an.info.Server, Dir: dir, Now: now(),
-			})
-			printWarnings(out, an.report.Warnings)
+			if stale != nil {
+				return errors.Join(fmt.Errorf("nothing was changed: %w", stale), out.err)
+			}
+			req.Begin = func(res change.Result) { printBegun(out, res) }
+			res, err := change.Apply(cmd.Context(), req)
 			printResult(out, res, err == nil)
 			return errors.Join(err, out.err)
 		},
 	}
 	o.addFlags(cmd)
-	cmd.Flags().BoolVar(&yes, "yes", false, "change the server; without it nothing is changed")
+	f := cmd.Flags()
+	f.BoolVar(&yes, "yes", false, "change the server; without it nothing is changed")
+	f.BoolVar(&allowReplica, "allow-replica", false, "change a server that is a replica or whose role is unknown")
+	f.BoolVar(&allowLow, "allow-low-confidence", false,
+		"apply advice of low confidence too, such as that from under 24 hours of data")
+	f.StringVar(&selector, confirmSelectorFlag, "",
+		"with --source prometheus, the configured selector, to confirm that it is this server")
 	return cmd
 }
 
@@ -136,27 +180,23 @@ func unitSuffix(unit string) string {
 }
 
 // dryRun runs the read-only checks and says what --yes would do. It makes the
-// checks of change.Apply, so that it offers nothing --yes would not do.
-func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir string) {
-	out.printf("Dry run for %s (%s %s): nothing is changed and no file is written.",
-		plain(an.report.Target), plain(an.report.Engine), plain(an.report.Version))
-	printWarnings(out, an.report.Warnings)
-
-	// Only settings that change online are checked: a plan of a fragment alone
-	// is written whatever the server's state.
-	var blocked error
-	if p := change.MakePlan(in); len(p.Apply) > 0 {
+// checks of change.Apply, so that it offers nothing --yes would not do. refused
+// is why the run as a whole would be, and yes the command that would follow.
+func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir string, refused error, yes string) {
+	// Only settings that change online need the server to be ready.
+	blocked := refused
+	if p := change.MakePlan(in); blocked == nil && len(p.Apply) > 0 {
 		blocked = an.adapter.Preflight(ctx)
 		if blocked == nil && an.info.Server.ID == "" {
 			blocked = errors.New("the server gives no identifier, so a later rollback could not confirm it")
 		}
-		if blocked == nil {
-			checked, err := change.Check(ctx, an.adapter, in, true)
-			if err == nil {
-				err = checked.Drift()
-			}
-			blocked = err
+	}
+	if blocked == nil && len(in.Recs) > 0 {
+		checked, err := change.Check(ctx, an.adapter, in, true)
+		if err == nil {
+			err = checked.Drift()
 		}
+		blocked = err
 	}
 	// Without strict, a state that cannot be read is a refusal, not an error.
 	checked, _ := change.Check(ctx, an.adapter, in, false)
@@ -191,17 +231,24 @@ func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir 
 	}
 	printRefused(out, p)
 	switch {
-	case len(p.Apply)+len(p.Static) == 0:
+	case len(p.Apply)+len(p.Static) > 0:
+	case len(p.Refused) > 0:
+		out.printf("Nothing to apply: every recommendation was refused; --yes would change nothing and " +
+			"write no file.")
+		return
+	default:
 		out.printf("Nothing to apply.")
 		return
-	case len(p.Apply) == 0:
-		out.printf("Run again with --yes to write the fragment; the server is not changed.")
-		return
 	}
-	if raisesMaxWAL(p.Apply) {
-		out.printf(maxWALNote)
+	if len(p.Apply) == 0 {
+		out.printf("Run again with --yes to write the fragment; the server is not changed:")
+	} else {
+		if raisesMaxWAL(p.Apply) {
+			out.printf(maxWALNote)
+		}
+		out.printf("Run again with --yes to apply:")
 	}
-	out.printf("Run again with --yes to apply.")
+	out.printf("  %s", yes)
 }
 
 // printResult reports an apply. On failure the error says what changed, so
@@ -209,15 +256,17 @@ func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir 
 func printResult(out *lines, res change.Result, ok bool) {
 	printRefused(out, res.Plan)
 	if res.ID == "" {
-		if ok {
+		switch {
+		case !ok:
+		case len(res.Plan.Refused) > 0:
+			out.printf("Nothing to apply: every recommendation was refused; nothing was changed and no file " +
+				"was written.")
+		default:
 			out.printf("Nothing to apply; nothing was changed.")
 		}
 		return
 	}
 	out.printf("Change %s", res.ID)
-	if raisesMaxWAL(res.Applied) {
-		out.printf(maxWALNote)
-	}
 	if !ok {
 		return
 	}
@@ -235,5 +284,16 @@ func printResult(out *lines, res change.Result, ok bool) {
 		out.printf("Roll back with: tp-tuner rollback %s", res.ID)
 	} else {
 		out.printf("The server was not changed.")
+	}
+}
+
+// printBegun says how to undo a change before anything is changed, in case
+// the run does not get to its end.
+func printBegun(out *lines, res change.Result) {
+	if raisesMaxWAL(res.Plan.Apply) {
+		out.printf(maxWALNote)
+	}
+	if len(res.Plan.Apply) > 0 {
+		out.printf("Change %s begins. Roll back with: tp-tuner rollback %s", res.ID, res.ID)
 	}
 }

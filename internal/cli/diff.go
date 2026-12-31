@@ -25,9 +25,14 @@ func newDiffCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r, err := analyze(cmd.Context(), args[0], t, o)
+			an, err := analyzeOpen(cmd.Context(), args[0], t, o)
 			if err != nil {
 				return err
+			}
+			an.close()
+			r := an.report
+			if w := change.StandbyWarning(an.info.Topology.Replicas, knobNames(r.Recommendations)); w != "" {
+				r.Warnings = append(r.Warnings, w)
 			}
 			return report.Diff(cmd.OutOrStdout(), r, change.How)
 		},

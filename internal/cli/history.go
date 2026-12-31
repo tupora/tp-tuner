@@ -37,6 +37,10 @@ type historyInput struct {
 	// identified says that the samples name their server, so that only those
 	// of the connected one are used.
 	identified bool
+	// serverID is the newest server ID the samples name, and unnamedSince
+	// says that newer samples name none.
+	serverID     string
+	unnamedSince bool
 }
 
 // openHistory opens the history source of a target.
@@ -105,6 +109,12 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity, pred
 			if sample.Server.ID != connected.ID {
 				earlier++
 			}
+		}
+	}
+	for i := len(series.Samples) - 1; i >= 0; i-- {
+		if id := series.Samples[i].Server.ID; id != "" {
+			h.serverID, h.unnamedSince = id, i < len(series.Samples)-1
+			break
 		}
 	}
 	analysis, err := history.Analyze(series.LeadIn(from))

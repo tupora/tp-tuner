@@ -44,7 +44,7 @@ func (view) Warnings(in rules.Input) []string {
 			"; a temporary table limit at its default counts as changed even after only a SET SESSION")
 	}
 	if restartedSince(in) {
-		out = append(out, "the server restarted after the last snapshot, so the figures are from before it")
+		out = append(out, "the server restarted after the last sample, so the figures are from before it")
 	}
 	if w := openFilesWarning(in); w != "" {
 		out = append(out, w)

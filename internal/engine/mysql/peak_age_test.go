@@ -26,7 +26,7 @@ func readUptime(in *rules.Input, after, uptime time.Duration) {
 // A report from a history gives the age of the peak as of now, unless the
 // server has restarted since the last sample.
 func TestPeakAgeOfAReportFromHistory(t *testing.T) {
-	const restarted = "the server restarted after the last snapshot, so the figures are from before it"
+	const restarted = "the server restarted after the last sample, so the figures are from before it"
 	// The fixture's server had been up 72 hours at the last sample.
 	const up = 72 * time.Hour
 	at := " the last sample at " + fixture(t).Snapshot.CollectedAt.UTC().Format("2006-01-02 15:04 MST")

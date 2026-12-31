@@ -159,8 +159,9 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 		}
 	}
 	var checked Checked
-	// A fragment raises settings too, so it is checked against the server.
-	if len(res.Plan.Apply)+len(res.Plan.Static) > 0 {
+	// A fragment raises settings too, so it is checked against the server, and
+	// what is skipped is too, so that its reason is the one a dry run gives.
+	if len(r.Input.Recs) > 0 {
 		var err error
 		if checked, err = Check(ctx, a, r.Input, true); err != nil {
 			return res, fmt.Errorf("nothing was changed: %w", err)

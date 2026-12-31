@@ -137,6 +137,12 @@ func TestLowConfidenceFlagLiftsNothingElse(t *testing.T) {
 	if err != nil || refusal(checked.Plan, "work_mem") != "set for a role" {
 		t.Errorf("%v, %+v", err, checked.Plan.Refused)
 	}
+	// Apply reads it too when every setting is skipped, as a dry run does.
+	lowered(&req, "max_wal_size", "random_page_cost")
+	res, err := Apply(context.Background(), req)
+	if err != nil || refusal(res.Plan, "work_mem") != "set for a role" || len(a.Calls) != 0 {
+		t.Errorf("all skipped: %v, %+v", err, res.Plan.Refused)
+	}
 	// And the role refuses before all of it.
 	req.Input.AllowLowConfidence = true
 	req.Server.Role = engine.RoleReplica

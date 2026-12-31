@@ -107,6 +107,7 @@ func newApplyCmd() *cobra.Command {
 				return out.err
 			}
 			if stale != nil {
+				printRefused(out, change.MakePlan(in))
 				return errors.Join(fmt.Errorf("nothing was changed: %w", stale), out.err)
 			}
 			req.Begin = func(res change.Result) { printBegun(out, res) }

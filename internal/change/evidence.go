@@ -8,13 +8,14 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 // currentWindow marks evidence that is a present value, not a counter.
 const currentWindow = "current"
 
 // judgedByRules are the settings whose rules already judge the time since the
-// setting was changed.
+// setting was changed, when they can read it.
 var judgedByRules = map[string]bool{
 	"table_open_cache": true, "thread_cache_size": true, "tmp_table_size": true, "max_heap_table_size": true,
 }
@@ -28,8 +29,19 @@ type History struct {
 // counters behind the advice may have begun before it was last raised. It is
 // empty when the step may go on.
 func staleEvidence(in Input, s Step, state engine.SettingState, unread bool) string {
-	if !s.Increase || judgedByRules[s.Knob] || (state.Persisted == nil && !state.Changed && !unread) {
+	if !s.Increase || (state.Persisted == nil && !state.Changed && !unread) {
 		return ""
+	}
+	if judgedByRules[s.Knob] {
+		// Without the time of the change the rules judge a value set just now
+		// like an old one.
+		_, unreadable := in.Settings[safety.MySQLAgesUnreadable]
+		if !unread && !unreadable && state.StoredAge > 0 {
+			return ""
+		}
+		return "when the server's value was set cannot be read, so this may raise it twice for the same " +
+			"activity; give the user SELECT on performance_schema.variables_info, or fix what it reports, " +
+			"and run again"
 	}
 	var why string
 	for _, e := range countersBehind(in, s.Knob) {

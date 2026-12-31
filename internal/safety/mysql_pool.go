@@ -30,7 +30,10 @@ const (
 	MySQLParallelSource  = "innodb_parallel_read_threads.source"
 	MySQLPersisted       = ".persisted"
 	MySQLPersistedRead   = "persisted_variables.read"
-	MySQLManagedService  = "managed_service" // the adapter's name for the service, if any
+	// MySQLAgesUnreadable holds why the times settings were changed at could
+	// not be read.
+	MySQLAgesUnreadable = "variables_info.unreadable"
+	MySQLManagedService = "managed_service" // the adapter's name for the service, if any
 
 	poolChunk         = 128 << 20 // innodb_buffer_pool_chunk_size by default
 	poolOneInstance   = 1 << 30   // below it a server starts with one instance

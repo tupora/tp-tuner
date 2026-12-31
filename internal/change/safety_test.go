@@ -334,6 +334,30 @@ func TestRollbackGoesOnPastASettingThatWouldChangeAnother(t *testing.T) {
 	}
 }
 
+// The rules of these settings judge the time of the last change themselves, but
+// only when they can read it.
+func TestRuleJudgedSettingWithAnUnreadTime(t *testing.T) {
+	step := Step{Knob: "thread_cache_size", Increase: true}
+	persisted := "20"
+	timed := engine.SettingState{Persisted: &persisted, StoredAge: time.Hour}
+	for name, c := range map[string]struct {
+		in      Input
+		state   engine.SettingState
+		refused bool
+	}{
+		"read":            {Input{}, timed, false},
+		"never set":       {Input{}, engine.SettingState{}, false},
+		"persisted":       {Input{}, engine.SettingState{Persisted: &persisted}, true},
+		"set at run time": {Input{}, engine.SettingState{Changed: true}, true},
+		"ages unreadable": {Input{Settings: map[string]engine.Setting{safety.MySQLAgesUnreadable: {Value: "x"}}},
+			timed, true},
+	} {
+		if why := staleEvidence(c.in, step, c.state, false); (why != "") != c.refused {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+}
+
 const pool = "innodb_buffer_pool_size"
 
 // poolRecord is a pool raised from 1 GiB to 2 GiB, on a server that now holds

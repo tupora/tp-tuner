@@ -179,7 +179,9 @@ func TestMySQLApplyIOCapacity(t *testing.T) {
 			defer cancel()
 			_, root, tp := mysqlApplier(ctx, t, image, "--innodb-io-capacity=200", "--innodb-io-capacity-max=200")
 
-			// The built-in rules propose both on SSD storage.
+			// The built-in rules propose both on SSD storage, on counters since the
+			// start. Nobody touched either, so both raises must be applied, whatever
+			// SET_TIME says of the start: entry below fails for one that was refused.
 			proposals.Store(nil)
 			before := mysqlState(ctx, t, root)
 			record, _ := tp.yes(t)

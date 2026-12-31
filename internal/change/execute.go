@@ -405,6 +405,7 @@ func restoreAll(ctx context.Context, a engine.Adapter, r *Record, dir string, re
 		}
 		err := rollbackOne(ctx, a, r, c, dir, res)
 		var refused unsafeRestore
+		var final engine.NoRerunError
 		switch {
 		case errors.As(err, &refused):
 			done := "nothing was changed on the server"
@@ -412,6 +413,8 @@ func restoreAll(ctx context.Context, a engine.Adapter, r *Record, dir string, re
 				done = "nothing more was changed after restoring " + strings.Join(res.Restored, ", ")
 			}
 			return fmt.Errorf("rollback refused at %s, %s: %w; then run the rollback again", c.Knob, done, err)
+		case errors.As(err, &final):
+			return fmt.Errorf("rollback stopped at %s: %w", c.Knob, err)
 		case err != nil:
 			return fmt.Errorf("rollback stopped at %s: %w; run it again when the cause is fixed", c.Knob, err)
 		}
@@ -498,6 +501,10 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 		}
 		c.RestoreBegun = on
 		if err := r.save(dir); err != nil {
+			if on {
+				err = fmt.Errorf("%w; if this restore ends part way, a rerun may not recognise the pool: then set "+
+					"%s to %s by hand", err, c.Knob, c.PreviousLive)
+			}
 			res.unsaved = append(res.unsaved, fmt.Errorf("%s: %w", c.Knob, err))
 		}
 	}

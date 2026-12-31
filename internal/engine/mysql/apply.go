@@ -51,6 +51,7 @@ FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
 	poolChunkKey    = "innodb_buffer_pool_chunk_size"
 	ioCapacityKey   = "innodb_io_capacity"
 	ioMaxKey        = "innodb_io_capacity_max"
+	largePagesKey   = "large_pages"
 )
 
 // How long a change may take to show. Replaced in tests.
@@ -273,7 +274,8 @@ func (p poolSize) matches(size int64) bool {
 
 // size is the value to set so that the server takes the pool for what it
 // holds: the whole chunks held, rounded up as the server rounds, so that
-// setting it shrinks nothing.
+// setting it shrinks the pool as a whole by nothing. With several instances
+// that hold unequal shares, one of them can shrink while another grows.
 func (p poolSize) size() int64 {
 	step := p.chunk * p.instances
 	return (p.held/(p.chunk-p.page)*p.chunk + step - 1) / step * step
@@ -291,10 +293,27 @@ func (a *Adapter) unheld(ctx context.Context, size string) string {
 	case err != nil:
 		return fmt.Sprintf("the size the pool holds cannot be read (it takes PROCESS): %v", err)
 	case !p.matches(n):
-		return fmt.Sprintf("the pool holds %d bytes, not %d; setting %d again would not resize it, so restart "+
-			"the server or set another size first", p.held, n, n)
+		return fmt.Sprintf("the pool holds %d bytes, not %d; %s", p.held, n, byHand(n))
 	}
 	return ""
+}
+
+// byHand is what to do about a pool that reads size and holds something else.
+func byHand(size int64) string {
+	return fmt.Sprintf("setting %d again would not resize it, so by hand set a size other than %d (during a "+
+		"rollback, one between the applied and the earlier size), or restart the server", size, size)
+}
+
+// stuck reports whether no rerun can bring the pool to size: it does not hold
+// it, and what it holds rounds up to it, so that there is nothing else to set
+// first.
+func (a *Adapter) stuck(ctx context.Context, size string) (int64, bool) {
+	n, err := strconv.ParseInt(size, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	p, err := a.poolSize(ctx)
+	return n, err == nil && !p.matches(n) && p.size() == n
 }
 
 // beforeResize returns the resize status before a SET of the pool to target,
@@ -315,6 +334,10 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 	if err != nil {
 		return "", err
 	}
+	persisted, err := a.persisted(ctx, name)
+	if err != nil {
+		return "", err
+	}
 	now, errNow := strconv.ParseInt(live, 10, 64)
 	want, errWant := strconv.ParseInt(target, 10, 64)
 	p, err := a.poolSize(ctx)
@@ -330,37 +353,89 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 		return status, nil
 	}
 	if size < p.held {
-		return "", fmt.Errorf("%s: nothing was set, as %d bytes, the size to set first, is less than the %d the "+
-			"pool holds; restart the server or set another size first", name, size, p.held)
+		return "", engine.NoRerunError{Reason: fmt.Sprintf("%s: nothing was set, as %d bytes, the size to set "+
+			"first, is less than the %d the pool holds; by hand set a size other than %d (during a rollback, one "+
+			"between the applied and the earlier size), or restart the server", name, size, p.held, want)}
 	}
-	if err := a.unchanged(ctx, name, live, p.held); err != nil {
+	if err := a.unchanged(ctx, name, live, persisted, p.held); err != nil {
 		return "", err
 	}
 	if err := a.set(ctx, "GLOBAL", name, strconv.FormatInt(size, 10)); err != nil {
 		return "", err
 	}
-	return a.settle(ctx, name)
+	if status, err = a.settle(ctx, name); err != nil {
+		return "", err
+	}
+	// A size the server refused leaves the variable as it was.
+	left := strconv.FormatInt(size, 10)
+	if status == poolSizeRefused {
+		left = live
+	}
+	return status, a.asLeft(ctx, name, left, persisted, p.held, size)
+}
+
+// poolNow is the pool as read again.
+type poolNow struct {
+	done            bool // no resize is running
+	live, persisted string
+	size            poolSize
+}
+
+func (a *Adapter) poolAgain(ctx context.Context, name string) (poolNow, error) {
+	var now poolNow
+	var err error
+	if now.done, _, err = a.resizeDone(ctx); err != nil {
+		return now, err
+	}
+	if now.live, err = a.live(ctx, name); err != nil {
+		return now, err
+	}
+	if now.size, err = a.poolSize(ctx); err != nil {
+		return now, fmt.Errorf("%s: the size the pool holds cannot be read again: %w", name, err)
+	}
+	now.persisted, err = a.persisted(ctx, name)
+	return now, err
 }
 
 // unchanged reads the pool again, directly before the SET of the size held, so
 // that it does not shrink a pool that someone else has resized since.
-func (a *Adapter) unchanged(ctx context.Context, name, live string, held int64) error {
-	done, _, err := a.resizeDone(ctx)
+func (a *Adapter) unchanged(ctx context.Context, name, live, persisted string, held int64) error {
+	now, err := a.poolAgain(ctx, name)
 	if err != nil {
-		return err
+		return fmt.Errorf("nothing was set: %w", err)
 	}
-	now, err := a.live(ctx, name)
-	if err != nil {
-		return err
-	}
-	p, err := a.poolSize(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: nothing was set, as the size the pool holds cannot be read again: %w", name, err)
-	}
-	if !done || now != live || p.held != held {
+	if !now.done || now.live != live || now.persisted != persisted || now.size.held != held {
 		return fmt.Errorf("%s: the pool changed meanwhile, so nothing was set; run the command again", name)
 	}
 	return nil
+}
+
+// asLeft reads the pool again after the SET of the size held, so that the
+// statements that follow do not undo what someone else has set since. The
+// server writes the variable before it reports the end of a resize. The pool
+// may have grown towards size, where instances differed.
+func (a *Adapter) asLeft(ctx context.Context, name, live, persisted string, held, size int64) error {
+	now, err := a.poolAgain(ctx, name)
+	if err != nil {
+		return fmt.Errorf("nothing more was set: %w", err)
+	}
+	if !now.done || now.live != live || now.persisted != persisted ||
+		!now.size.matches(min(max(now.size.held, held), size)) {
+		return fmt.Errorf("%s: the pool changed meanwhile, so nothing more was set; run the command again", name)
+	}
+	return nil
+}
+
+// persisted is the value stored by SET PERSIST, empty when there is none.
+func (a *Adapter) persisted(ctx context.Context, name string) (string, error) {
+	rows, err := a.q.Query(ctx, persistedValueSQL, name)
+	if err != nil {
+		return "", fmt.Errorf("read the persisted value of %s: %w", name, err)
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	return text(rows[0]["value"]), nil
 }
 
 // settle waits until no resize is running, on two reads in a row, and returns
@@ -395,6 +470,17 @@ func (a *Adapter) poolProblem(ctx context.Context, persisted bool) (string, erro
 	}
 	if !done {
 		return fmt.Sprintf("a buffer pool resize is in progress (%q)", status), nil
+	}
+	// With large pages each chunk holds more than its size, so that a resized
+	// pool reads a step more than it was set to.
+	large, err := a.live(ctx, largePagesKey)
+	if err != nil {
+		return fmt.Sprintf("whether the server uses large pages cannot be read, and tp-tuner does not change "+
+			"the pool of one that does: %v", err), nil
+	}
+	if !strings.EqualFold(large, "OFF") {
+		return fmt.Sprintf("large_pages is %s, and tp-tuner does not change the pool of a server with large "+
+			"pages, where it reads a step more than it was set to", large), nil
 	}
 	// Removing a persisted entry of this variable takes a privilege that
 	// setting it does not, so without it the change could not be rolled back.
@@ -613,6 +699,9 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 				} else {
 					reason += fmt.Sprintf("; the pool holds %d bytes", p.held)
 				}
+				if n, ok := a.stuck(ctx, value); ok {
+					return engine.NoRerunError{Reason: reason + "; " + byHand(n)}
+				}
 				return errors.New(reason)
 			}
 			if ok && done {
@@ -626,7 +715,11 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 			// The variable is what was asked for, not what the pool holds.
 			if name == bufferPool {
 				if why := a.unheld(ctx, live); why != "" {
-					return fmt.Errorf("%s: the server reports %s, but %s", name, live, why)
+					reason := fmt.Sprintf("%s: the server reports %s, but %s", name, live, why)
+					if _, ok := a.stuck(ctx, value); ok {
+						return engine.NoRerunError{Reason: reason}
+					}
+					return errors.New(reason)
 				}
 			}
 			return nil

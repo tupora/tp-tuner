@@ -45,6 +45,7 @@ type variables struct {
 	onStatus          func(status string)
 	pool              *poolModel // nil for a pool that holds what the variable reads
 	onHeld            func()     // runs after the size held was read
+	onSet             func()     // runs after a SET of the pool
 }
 
 // poolModel keeps apart what a server does with the buffer pool: the size it
@@ -156,6 +157,9 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 		}
 		if m[2] == bufferPool && v.pool != nil {
 			v.resizePool(m[3])
+			if v.onSet != nil {
+				v.onSet()
+			}
 			return nil, nil
 		}
 		if !v.stuck {
@@ -179,7 +183,7 @@ func vars() *variables {
 	return &variables{
 		global: map[string]string{
 			"thread_cache_size": "9", "innodb_io_capacity": "200", "innodb_io_capacity_max": "2000",
-			"innodb_buffer_pool_size": "134217728", "persisted_globals_load": "ON",
+			"innodb_buffer_pool_size": "134217728", "persisted_globals_load": "ON", "large_pages": "OFF",
 		},
 		persisted: map[string]string{},
 		uptime:    "259200",
@@ -381,8 +385,8 @@ func TestFailedResize(t *testing.T) {
 	}
 	for name, statuses := range map[string][]string{
 		"first failure":   {"", failed},
-		"after another":   {old, old, unchanged, unchanged, failed},
-		"seen running":    {failed, failed, unchanged, unchanged, "Resizing hash tables.", failed},
+		"after another":   {old, old, unchanged, unchanged, unchanged, failed},
+		"seen running":    {failed, failed, unchanged, unchanged, unchanged, "Resizing hash tables.", failed},
 		"after a success": {"Completed resizing buffer pool at 261230 09:00:00.", failed},
 	} {
 		_, a := server(statuses...)
@@ -509,8 +513,8 @@ func TestRefusedPoolSize(t *testing.T) {
 	// value follows only when it has.
 	resizeGrace = 5 * time.Second
 	for name, statuses := range map[string][]string{
-		"seen running":     {refused, refused, refused, "Resizing hash tables.", "Completed resizing buffer pool at x."},
-		"never seen at it": {refused, refused, refused, "Completed resizing buffer pool at x."},
+		"seen running":     {refused, refused, refused, refused, refused, "Resizing hash tables.", "Completed resizing buffer pool at x."},
+		"never seen at it": {refused, refused, refused, refused, refused, "Completed resizing buffer pool at x."},
 	} {
 		v := vars()
 		v.stuck, v.resize = true, statuses
@@ -876,10 +880,134 @@ func TestPoolShortByLessThanAStep(t *testing.T) {
 	v := pooled(eight, 8*gib, 8*gib-4*128<<20)
 	v.pool.instances = 8
 	err := adapter(v).Set(context.Background(), bufferPool, eight)
-	if err == nil || !strings.Contains(err.Error(), "the pool holds 8052080640 bytes, not "+eight) {
+	var final engine.NoRerunError
+	if !errors.As(err, &final) || !strings.Contains(err.Error(), "the pool holds 8052080640 bytes, not "+eight) ||
+		!strings.Contains(err.Error(), "by hand set a size other than "+eight) {
 		t.Errorf("Set = %v", err)
 	}
 	if want := []string{setPool("PERSIST", eight)}; !slices.Equal(v.ran, want) {
 		t.Errorf("ran %q", v.ran)
+	}
+}
+
+// A pool that reads a step more than it was set to is not for apply to change.
+// A rollback goes on as before.
+func TestPoolRefusedWithLargePages(t *testing.T) {
+	fast(t)
+	for name, tt := range map[string]struct {
+		set  func(*variables)
+		want string
+	}{
+		"on":      {func(v *variables) { v.global[largePagesKey] = "ON" }, "large_pages is ON"},
+		"missing": {func(v *variables) { delete(v.global, largePagesKey) }, "large pages cannot be read"},
+	} {
+		v := pooled(pool2G, 2*gib, 2*gib)
+		v.persisted[bufferPool] = pool2G
+		tt.set(v)
+		s, err := adapter(v).State(context.Background(), bufferPool)
+		if err != nil || !strings.Contains(s.Problem, tt.want) || len(v.ran) != 0 {
+			t.Errorf("%s: State = %+v, %v, ran %q", name, s, err, v.ran)
+		}
+		res, err := rollbackOfPool(t, v)()
+		restoredPool(t, v, res, err)
+	}
+}
+
+// What someone else does once the SET of the size held has settled, and before
+// the target is set.
+var afterwards = map[string]struct {
+	do func(*variables)
+	// theirs is the persisted value they leave, if any.
+	theirs string
+}{
+	"set persist": {func(v *variables) {
+		v.persisted[bufferPool] = "3758096384"
+		v.resizePool("3758096384")
+	}, "3758096384"},
+	"set persist_only":  {func(v *variables) { v.persisted[bufferPool] = "3758096384" }, "3758096384"},
+	"set global":        {func(v *variables) { v.resizePool("3758096384") }, ""},
+	"a resize started":  {func(v *variables) { v.resize = []string{"Resizing also other hash tables."} }, ""},
+	"size held changed": {func(v *variables) { v.pool.held = 7 << 29 }, ""},
+}
+
+// afterSettled runs do after the next SET of the pool, once the two status
+// reads that find it settled are over.
+func afterSettled(v *variables, do func(*variables)) {
+	v.onSet = func() {
+		v.onSet = nil
+		reads := 0
+		v.onStatus = func(string) {
+			if reads++; reads == 2 {
+				v.onStatus = nil
+				do(v)
+			}
+		}
+	}
+}
+
+func TestPoolChangedAfterTheSizeHeldIsSet(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	for name, tt := range afterwards {
+		v := pooled(pool4G, 4*gib, 3*gib)
+		afterSettled(v, tt.do)
+		err := adapter(v).Set(ctx, bufferPool, pool4G)
+		if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing more was set") ||
+			!slices.Equal(v.ran, []string{setPool("GLOBAL", pool3G)}) || v.persisted[bufferPool] != tt.theirs {
+			t.Errorf("%s: Set = %v, ran %q, persisted %v", name, err, v.ran, v.persisted)
+		}
+
+		v = pooled(pool2G, 2*gib, 2*gib)
+		v.persisted[bufferPool] = pool2G
+		v.pool.fail = []int64{3 * gib}
+		rollback := rollbackOfPool(t, v)
+		if _, err := rollback(); err == nil {
+			t.Fatalf("%s: the first run did not fail", name)
+		}
+		v.ran = nil
+		afterSettled(v, tt.do)
+		_, err = rollback()
+		if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing more was set") ||
+			!slices.Equal(v.ran, []string{setPool("GLOBAL", pool3G)}) || v.persisted[bufferPool] != tt.theirs {
+			t.Errorf("%s: Rollback = %v, ran %q, persisted %v", name, err, v.ran, v.persisted)
+		}
+
+		// A persisted value of theirs is left alone and reported. Without one,
+		// the restore is still the unfinished one.
+		ended(v)
+		v.ran = nil
+		res, err := rollback()
+		if tt.theirs == "" {
+			restoredPool(t, v, res, err)
+		} else if len(res.LeftAlone) != 1 || err == nil || !strings.Contains(err.Error(), "someone else changed them") ||
+			len(v.ran) != 0 || v.persisted[bufferPool] != tt.theirs {
+			t.Errorf("%s: Rollback again = %+v, %v, ran %q", name, res, err, v.ran)
+		}
+	}
+}
+
+// The size held is rounded up to a step of all instances, so that the SET of it
+// grows the pool, and that can fail. Neither stops the SET of the target.
+func TestPoolSizeHeldThatRoundsUp(t *testing.T) {
+	fast(t)
+	for name, fail := range map[string][]int64{"it grows": nil, "it fails": {11 << 28}} {
+		v := pooled(pool4G, 4*gib, 5<<29)
+		v.pool.instances, v.pool.fail = 8, fail
+		err := adapter(v).Set(context.Background(), bufferPool, pool4G)
+		if want := []string{setPool("GLOBAL", pool3G), setPool("PERSIST", pool4G)}; err != nil ||
+			v.pool.held != 4*gib || !slices.Equal(v.ran, want) {
+			t.Errorf("%s: Set = %v, held %d, ran %q", name, err, v.pool.held, v.ran)
+		}
+	}
+}
+
+// A SET PERSIST_ONLY before the SET of the size held changes nothing else.
+func TestPoolPersistedBeforeTheSizeHeldIsSet(t *testing.T) {
+	fast(t)
+	v := pooled(pool4G, 4*gib, 3*gib)
+	atRead(v, 1, func(v *variables) { v.persisted[bufferPool] = "3758096384" })
+	err := adapter(v).Set(context.Background(), bufferPool, pool4G)
+	if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing was set") || len(v.ran) != 0 {
+		t.Errorf("Set = %v, ran %q", err, v.ran)
 	}
 }

@@ -16,6 +16,12 @@ type CoupledError struct{ Reason string }
 
 func (e CoupledError) Error() string { return e.Reason }
 
+// NoRerunError is returned by Set and Restore when running the command again
+// would end the same way; the reason says what to do instead.
+type NoRerunError struct{ Reason string }
+
+func (e NoRerunError) Error() string { return e.Reason }
+
 // SettingState is one setting as the server holds it now.
 type SettingState struct {
 	// Live is the value in effect, raw and in the server's own unit, in the

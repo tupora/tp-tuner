@@ -594,6 +594,9 @@ func TestRestoreMarker(t *testing.T) {
 		len(res.unsaved) != 2 {
 		t.Errorf("unsaved marker: %v, %+v", err, res)
 	}
+	if want := "set " + pool + " to " + r.Changes[0].PreviousLive + " by hand"; !strings.Contains(err.Error(), want) {
+		t.Errorf("unsaved marker does not say %q: %v", want, err)
+	}
 }
 
 // A raise a configuration file may hold already is warned of, not refused.

@@ -28,6 +28,9 @@ const (
 		"on a volume that is too small has crashed MySQL 8.0 and 8.4; check the free space and set it by hand"
 
 	unknownRAM = "host RAM is unknown, so the memory budget of this increase cannot be checked"
+
+	// LowConfidence is why advice of low confidence is skipped.
+	LowConfidence = "low confidence; pass --allow-low-confidence to apply it"
 )
 
 // Step is the change of one setting, in the server's own unit.
@@ -61,6 +64,8 @@ type Input struct {
 	Settings map[string]engine.Setting
 	// Excluded says per knob why it cannot be changed right now.
 	Excluded map[string]string
+	// AllowLowConfidence carries out advice of low confidence too.
+	AllowLowConfidence bool
 	// NoRAM and NoCPUs say that the host's value was not stated, only
 	// detected on the machine running tp-tuner, which may not be the server.
 	NoRAM, NoCPUs bool
@@ -82,6 +87,26 @@ func unstated(flag, what string) string {
 
 // MakePlan decides what happens to each recommendation. It changes nothing.
 func MakePlan(in Input) Plan {
+	p := makePlan(in)
+	if in.AllowLowConfidence {
+		return p
+	}
+	// A reason that --allow-low-confidence does not lift is the one to show,
+	// so that nobody passes the flag for nothing.
+	in.AllowLowConfidence = true
+	with := makePlan(in)
+	for i, r := range p.Refused {
+		if r.Reason != LowConfidence {
+			continue
+		}
+		if j := slices.IndexFunc(with.Refused, func(o Refusal) bool { return o.Knob == r.Knob }); j >= 0 {
+			p.Refused[i].Reason = with.Refused[j].Reason
+		}
+	}
+	return p
+}
+
+func makePlan(in Input) Plan {
 	p := Plan{Managed: in.Guard.ManagedService}
 	refuse := func(knob, reason string) { p.Refused = append(p.Refused, Refusal{knob, reason}) }
 	seen := map[string]int{}
@@ -134,20 +159,48 @@ func MakePlan(in Input) Plan {
 			refuse(r.Knob, reason)
 			continue
 		}
+		if !in.AllowLowConfidence && r.Confidence == recommend.ConfidenceLow {
+			refuse(r.Knob, LowConfidence)
+			continue
+		}
 		candidates = append(candidates, r)
 	}
 
-	// The guardrails budgeted all recommendations together. A decrease that is
-	// refused never happens, and one that needs a restart has not happened
-	// when the others are applied, so judge each set again on its own.
-	all, allDropped := guard(in, candidates)
-	var online []recommend.Recommendation
-	for _, r := range candidates {
-		if !r.RequiresRestart {
-			online = append(online, r)
+	// Judged again without those the judging itself lowers to low confidence.
+	var all, now map[string]recommend.Recommendation
+	var allDropped, nowDropped map[string]string
+	for {
+		// The guardrails budgeted all recommendations together. A decrease
+		// that is refused never happens, and one that needs a restart has not
+		// happened when the others are applied, so judge each set again on its
+		// own.
+		all, allDropped = guard(in, candidates)
+		var online []recommend.Recommendation
+		for _, r := range candidates {
+			if !r.RequiresRestart {
+				online = append(online, r)
+			}
+		}
+		now, nowDropped = guard(in, online)
+		if in.AllowLowConfidence {
+			break
+		}
+		before := len(candidates)
+		candidates = slices.DeleteFunc(candidates, func(r recommend.Recommendation) bool {
+			kept := now
+			if r.RequiresRestart {
+				kept = all
+			}
+			low := kept[r.Knob].Confidence == recommend.ConfidenceLow
+			if low {
+				refuse(r.Knob, LowConfidence)
+			}
+			return low
+		})
+		if len(candidates) == before {
+			break
 		}
 	}
-	now, nowDropped := guard(in, online)
 
 	for _, r := range candidates {
 		kept, dropped := now, nowDropped

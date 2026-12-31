@@ -36,6 +36,10 @@ func Check(ctx context.Context, c engine.Changer, in Input, strict bool) (Checke
 		excluded = map[string]string{}
 	}
 	states, unread := map[string]engine.SettingState{}, map[string]bool{}
+	// What is skipped for low confidence is checked too, so that a reason its
+	// flag does not lift is known.
+	allowLow := in.AllowLowConfidence
+	in.AllowLowConfidence = true
 	for {
 		in.Excluded = excluded
 		p := MakePlan(in)
@@ -65,9 +69,13 @@ func Check(ctx context.Context, c engine.Changer, in Input, strict bool) (Checke
 				again = true
 			}
 		}
-		if !again {
+		if again {
+			continue
+		}
+		if in.AllowLowConfidence == allowLow {
 			return Checked{Plan: p, States: states}, nil
 		}
+		in.AllowLowConfidence = allowLow
 	}
 }
 

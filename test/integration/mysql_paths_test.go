@@ -259,6 +259,13 @@ func TestMySQLRulesFire(t *testing.T) {
 			if !hasEvidence(redo, "redo_checkpoint_age") {
 				t.Errorf("no checkpoint age from the status variables: %+v", redo.Evidence)
 			}
+			if notes := strings.Join(redo.Notes, "\n"); redo.Risk != recommend.RiskCaution ||
+				!strings.Contains(notes, "this step puts the redo log at 16 MB on disk, about 8 MB more than now; "+
+					"tp-tuner cannot see free disk space: before applying, check that the volume holding the redo log "+
+					"has clearly more than 8 MB free, because data, undo and binary logs can also grow there while "+
+					"the log is resized; without that room MySQL can crash and may not start again") {
+				t.Errorf("redo log disk space: risk %s, notes %q", redo.Risk, redo.Notes)
+			}
 
 			// Applied while running, the old counters must not raise them again.
 			execAll(ctx, t, conn, `SET GLOBAL thread_cache_size = 16`, `SET GLOBAL table_open_cache = 200`)

@@ -77,6 +77,8 @@ The storage type is never detected. Without `--storage`, there are no recommenda
 - PostgreSQL: `random_page_cost`, `effective_io_concurrency` and `autovacuum_vacuum_cost_limit`
 - MySQL: `innodb_io_capacity` and `innodb_io_capacity_max`
 
+Free disk space is not checked either. For a larger MySQL redo log, the recommendation names the growth of the redo log alone. Before you apply it, check that its volume has clearly more free space than that, because data, undo and binary logs can grow meanwhile.
+
 ## MySQL buffer pool size
 
 MySQL rounds `innodb_buffer_pool_size`, and may refuse a change to it or take another size at the next start. So tp-tuner recommends a size only when it can tell that the server keeps it, both when set online and after a restart. On a very large pool the server may show up to a few chunks less after the online change, until the next restart, and a note says so.

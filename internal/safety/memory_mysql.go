@@ -17,21 +17,28 @@ var mysqlSessionBuffers = []string{
 	"sort_buffer_size", "join_buffer_size", "read_buffer_size", "read_rnd_buffer_size", "thread_stack",
 }
 
+// keyBuffer is the MyISAM index cache, one for the whole server.
+const keyBuffer = "key_buffer_size"
+
 // mysqlScaled are the MySQL budget knobs whose increases are scaled back, in
 // that order.
 var mysqlScaled = []string{"innodb_buffer_pool_size", "max_connections"}
 
 // guardMemoryMySQL scales back increases until the MySQL memory budget fits:
 // innodb_buffer_pool_size + max_connections * the session buffers + the memory
-// for temporary tables. A buffer pool raise that no size is given for is
-// explained with the room the other settings leave it.
+// for temporary tables + key_buffer_size, which the server allocates once for
+// MyISAM indexes and which is never changed here. A buffer pool raise that no
+// size is given for is explained with the room the other settings leave it.
 func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend.Recommendation, warnings []string) {
 	// The TempTable engine, the default, shares one cap. With the MEMORY
 	// engine every connection has its own.
 	memoryEngine := strings.EqualFold(c.Current["internal_tmp_mem_storage_engine"].Value, "MEMORY")
 	tempKnobs := []string{"temptable_max_ram"}
+	// What the warnings add to the session buffers.
+	inMemory := ""
 	if memoryEngine {
 		tempKnobs = []string{"tmp_table_size", "max_heap_table_size"}
+		inMemory = " and in-memory temporary tables"
 	}
 	ratio := c.RAMRatio
 	if ratio <= 0 {
@@ -74,9 +81,9 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		}
 		current[name] = v
 	}
-	// A temporary table setting that cannot be read counts as zero, so that the
-	// rest of the budget is still checked.
-	for _, name := range tempKnobs {
+	// A temporary table setting or the key buffer that cannot be read counts as
+	// zero, so that the rest of the budget is still checked.
+	for _, name := range append([]string{keyBuffer}, tempKnobs...) {
 		current[name], _ = amount(c.Current[name].Value, c.Current[name].Unit)
 	}
 	proposed := maps.Clone(current)
@@ -97,7 +104,7 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		return sum
 	}
 	total := func() float64 {
-		sum := proposed["innodb_buffer_pool_size"] + proposed["max_connections"]*perConnection()
+		sum := proposed["innodb_buffer_pool_size"] + proposed["max_connections"]*perConnection() + proposed[keyBuffer]
 		if !memoryEngine {
 			// A cap on all TempTable tables together.
 			sum += proposed["temptable_max_ram"]
@@ -180,25 +187,35 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		}
 		recs[i].Notes = append(recs[i].Notes, fmt.Sprintf("reduced to keep memory within %g of RAM", ratio))
 	}
-	sessions := proposed["max_connections"] * perConnection() / (1 << 20)
-	if memoryEngine {
-		others = fmt.Sprintf("; max_connections times the session buffers and in-memory temporary tables takes %.0f MB",
-			sessions)
-	} else {
-		others = fmt.Sprintf("; max_connections times the session buffers takes %.0f MB", sessions)
-		// Zero when it could not be read.
-		if all := proposed["temptable_max_ram"]; all > 0 {
-			others += fmt.Sprintf(" and temptable_max_ram %.0f MB", all/(1<<20))
-		}
+	sessions := fmt.Sprintf("max_connections times the session buffers%s takes %.0f MB",
+		inMemory, proposed["max_connections"]*perConnection()/(1<<20))
+	parts := []string{sessions}
+	// Zero when it could not be read.
+	if all := proposed["temptable_max_ram"]; all > 0 {
+		parts = append(parts, fmt.Sprintf("temptable_max_ram %.0f MB", all/(1<<20)))
+	}
+	// A key buffer that would print as 0 MB is counted but not named.
+	nameKeyBuffer := math.RoundToEven(proposed[keyBuffer]/(1<<20)) > 0
+	if size := proposed[keyBuffer]; nameKeyBuffer {
+		parts = append(parts, fmt.Sprintf("%s %.0f MB", keyBuffer, size/(1<<20)))
+	}
+	others = "; " + parts[0]
+	if last := len(parts) - 1; last > 0 {
+		others = "; " + strings.Join(parts[:last], ", ") + " and " + parts[last]
 	}
 	if cutAt >= 0 {
 		warnings = slices.Insert(warnings, cutAt, poolDropped())
 	}
 	if total() > budget {
+		// What to review, ahead of the temporary table memory.
+		review := "max_connections and innodb_buffer_pool_size, and"
+		if size := proposed[keyBuffer]; nameKeyBuffer {
+			review = fmt.Sprintf("max_connections, innodb_buffer_pool_size, %s (%.0f MB) and", keyBuffer, size/(1<<20))
+		}
 		warnings = append(warnings, fmt.Sprintf(
 			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM); "+
-				"review max_connections and innodb_buffer_pool_size, and the temporary table memory (%s)",
-			total()/(1<<20), budget/(1<<20), ratio, strings.Join(tempKnobs, ", ")))
+				"review %s the temporary table memory (%s)",
+			total()/(1<<20), budget/(1<<20), ratio, review, strings.Join(tempKnobs, ", ")))
 	}
 	return recs, warnings
 }

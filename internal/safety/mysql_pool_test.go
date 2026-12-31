@@ -1231,3 +1231,26 @@ func TestMySQLPoolHeldByBudgetAlone(t *testing.T) {
 	c := threads(onService(poolContext(t, "8.4.13", 990, 494, 494, 1, file, file, file)), 16, 4)
 	heldSize(t, "room 600 MB", c, 640, 600, "")
 }
+
+// A restart names no size past the room left beside the key buffer.
+func TestMySQLPoolSettingsWithKeyBuffer(t *testing.T) {
+	request := func(keyBuffer int) []string {
+		ctx := poolContext(t, "8.0.46", 2600, 896, 128, 1, file, file, file)
+		for name, v := range map[string]int{"sort_buffer_size": 256 << 10, "join_buffer_size": 256 << 10,
+			"read_buffer_size": 128 << 10, "read_rnd_buffer_size": 256 << 10, "thread_stack": 1 << 20,
+			"temptable_max_ram": 64 << 20, "key_buffer_size": keyBuffer} {
+			ctx.Current[name] = Setting{Value: strconv.Itoa(v), Unit: "B"}
+		}
+		ctx.Current["max_connections"] = Setting{Value: "500"}
+		_, warnings := guardMemoryMySQL([]recommend.Recommendation{
+			rec("innodb_buffer_pool_size", "896", "1664", "MB")}, ctx)
+		return warnings
+	}
+	// Room for 948 MB holds a start at 896 MB, room for 692 MB does not.
+	if warnings := request(0); !contains(warnings, persist(896, 16, 1)) {
+		t.Errorf("no key buffer: %q", warnings)
+	}
+	if warnings := request(256 << 20); contains(warnings, "restart") || !contains(warnings, "key_buffer_size 256 MB") {
+		t.Errorf("256 MB key buffer: %q", warnings)
+	}
+}

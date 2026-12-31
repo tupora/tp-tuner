@@ -681,6 +681,24 @@ func TestPoolRestoreNotTakenForDone(t *testing.T) {
 	restoredPool(t, v, res, err)
 }
 
+// The resize writes the variable and then the status, between two reads.
+func TestPoolFailureNamesTheSizeReadAfterIt(t *testing.T) {
+	fast(t)
+	v := vars()
+	v.global[bufferPool] = pool2G
+	v.stuck, v.resize = true, []string{"", poolResizeFailed + "261231 11:00:00."}
+	a := adapter(v)
+	v.onStatus = func(status string) {
+		if resizeFailed(status) {
+			v.global[bufferPool] = pool3G
+		}
+	}
+	err := a.Set(context.Background(), bufferPool, pool4G)
+	if err == nil || !strings.Contains(err.Error(), `it reports "`+pool3G+`" instead of `+pool4G) {
+		t.Errorf("Set = %v", err)
+	}
+}
+
 func TestPoolShrinkThatDidNotHappen(t *testing.T) {
 	fast(t)
 	v := pooled(pool2G, 2*gib, 3*gib)

@@ -59,6 +59,7 @@ func server(major int) *canned {
 		databaseSQL: {{
 			"blks_hit": 900.0, "blks_read": 100.0, "temp_files": 2.0, "temp_bytes": 2048.0,
 			"xact_commit": 10.0, "stats_age_seconds": 3600.0, "current_age_seconds": 3600.0,
+			"oldest_age_seconds": 3600.0,
 		}},
 		statementsSchemaSQL: {{"schema": "public"}},
 		processSQL:          {{"in_recovery": false, "started": "2026-01-01T00:00:00.000001Z"}},
@@ -507,12 +508,19 @@ func TestCollectDatabaseWindows(t *testing.T) {
 	q := server(17)
 	q.results[databaseSQL][0]["stats_age_seconds"] = 0.0
 	q.results[databaseSQL][0]["current_age_seconds"] = (90 * time.Hour).Seconds()
+	q.results[databaseSQL][0]["oldest_age_seconds"] = (100 * time.Hour).Seconds()
 	snap, err := adapter(q).Collect(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if age, ok := snap.Windows["pg_stat_database"]; !ok || age != 0 || snap.Window != 90*time.Hour {
 		t.Errorf("window = %v, database window = %v (%v)", snap.Window, age, ok)
+	}
+	if age := snap.OldestWindows["pg_stat_database"]; age != 100*time.Hour {
+		t.Errorf("oldest database window = %v", age)
+	}
+	if _, ok := snap.Metrics["pg_stat_database.oldest_age_seconds"]; ok {
+		t.Error("the oldest database window is reported as a metric")
 	}
 	if _, ok := snap.Metrics["pg_stat_database.current_age_seconds"]; ok {
 		t.Error("the current database window is reported as a metric")

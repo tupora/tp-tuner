@@ -213,6 +213,9 @@ func checkDatabaseWindow(ctx context.Context, t *testing.T, server *pgx.ConnConf
 	exec(`ALTER DATABASE app SET search_path = shadow, pg_catalog`)
 
 	const day = 24 * time.Hour
+	// The oldest of the databases with activity; unknown where not named here.
+	oldest := map[string]time.Duration{"all old": 3 * day, "shared catalogs reset": 3 * day,
+		"shared catalogs never reset": 3 * day, "idle database never reset": 3 * day}
 	for _, c := range []struct {
 		name, current, other string
 		want                 time.Duration // zero means unknown
@@ -255,6 +258,9 @@ FROM (VALUES (1, current_database(), (` + c.current + `)::timestamptz, 1),
 		}
 		if got := snap.Windows["pg_stat_database"]; got < c.want || got > c.want+time.Minute {
 			t.Errorf("%s: database window = %v, want %v", c.name, got, c.want)
+		}
+		if got, want := snap.OldestWindows["pg_stat_database"], oldest[c.name]; got < want || got > want+time.Minute {
+			t.Errorf("%s: oldest database window = %v, want %v", c.name, got, want)
 		}
 	}
 }

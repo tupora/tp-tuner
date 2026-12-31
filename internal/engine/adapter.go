@@ -111,6 +111,10 @@ type Snapshot struct {
 	// unknown, which caps confidence at medium. A source without an entry is
 	// covered by Window and Uptime. History sources set none.
 	Windows map[string]time.Duration
+	// OldestWindows holds, for a source whose counters are summed over parts
+	// with their own start, how long ago the earliest of them began; zero means
+	// that one is unknown. Windows has the latest. History sources set none.
+	OldestWindows map[string]time.Duration
 }
 
 // Setting is one server setting as reported by the engine.

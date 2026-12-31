@@ -544,6 +544,29 @@ func TestAfterSwitch(t *testing.T) {
 	}
 }
 
+// Database counters are summed, so one new or reset database must not make
+// them look younger than the raise when the others are older, or of unknown age.
+func TestRepeatRaiseGoesByTheOldestDatabase(t *testing.T) {
+	for oldest, raised := range map[time.Duration]bool{50 * time.Hour: true, 200 * time.Hour: false, 0: false} {
+		a, _ := useChanges(t)
+		if out, err := apply(t, "--yes"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		for knob := range a.Persisted {
+			a.StoredAges[knob] = 100 * time.Hour
+		}
+		a.Snapshot.Windows = map[string]time.Duration{"pg_stat_database": 30 * time.Hour}
+		a.Snapshot.OldestWindows = map[string]time.Duration{"pg_stat_database": oldest}
+		out, err := apply(t, "--yes")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if got := liveValue(a, "work_mem") == "16384"; got != raised {
+			t.Errorf("oldest %s: raised %v\n%s", oldest, got, out)
+		}
+	}
+}
+
 // A value set with SET GLOBAL has a time too, and is not raised twice either.
 func TestRuntimeValueIsNotRaisedOnTheSameCounters(t *testing.T) {
 	for age, raised := range map[time.Duration]bool{time.Hour: false, 100 * time.Hour: true, 0: false} {

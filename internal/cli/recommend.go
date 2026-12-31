@@ -230,7 +230,7 @@ func analyzeOpen(ctx context.Context, name string, t config.Target, o recommendO
 		Catalog: catalog, Version: info.Version, Host: host, Current: current,
 		RAMRatio: t.RAMRatio, Uptime: uptime, Window: window,
 		ManagedService: info.ManagedService, AllowDurability: o.allowDurability,
-		SourceWindows: rules.SourceWindows(t.Engine, in),
+		SourceWindows: rules.SourceWindows(t.Engine, in), OldestWindows: snap.OldestWindows,
 	}
 	recs, guardWarnings := safety.Apply(recs, guard)
 

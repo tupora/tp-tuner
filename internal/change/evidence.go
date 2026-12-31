@@ -100,9 +100,13 @@ func evidenceAge(in Input, e recommend.Evidence) time.Duration {
 		elapsed = time.Since(in.Analyzed)
 	}
 	var age time.Duration
+	// Counters summed over parts began with the earliest of them.
+	oldest, summed := in.Guard.OldestWindows[e.Source]
 	switch source, ok := in.Guard.SourceWindows[e.Source]; {
 	case in.History != nil:
 		age = in.History.Age
+	case summed:
+		age = oldest
 	case ok:
 		age = source
 	default:

@@ -17,10 +17,10 @@ import (
 // readUptime records that the running server had been up that long when it was
 // read, after the last sample.
 func readUptime(in *rules.Input, after, uptime time.Duration) {
-	set(in, "status.Uptime", strconv.FormatFloat(uptime.Seconds(), 'f', -1, 64))
-	s := in.Config.Settings["status.Uptime"]
+	set(in, liveUptime, strconv.FormatFloat(uptime.Seconds(), 'f', -1, 64))
+	s := in.Config.Settings[liveUptime]
 	s.Context = in.Snapshot.CollectedAt.Add(after).Format(time.RFC3339Nano)
-	in.Config.Settings["status.Uptime"] = s
+	in.Config.Settings[liveUptime] = s
 }
 
 // A report from a history gives the age of the peak as of now, unless the
@@ -82,7 +82,7 @@ func TestCurrentConfigReadsTheUptime(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := engine.Setting{Value: "259200", Unit: "s", Context: serverNow.Format(time.RFC3339Nano)}
-		if got := c.Settings["status.Uptime"]; got != want {
+		if got := c.Settings[liveUptime]; got != want {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
 	}

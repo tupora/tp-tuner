@@ -70,8 +70,8 @@ var judgedByRatios = []string{"max_heap_table_size", "table_open_cache", "thread
 const variablePrefix = "variables."
 
 // liveUptime keys the uptime in seconds that CurrentConfig read, with the time
-// of that read as its Context.
-const liveUptime = "status.Uptime"
+// of that read as its Context. It is no metric, so it is not named like one.
+const liveUptime = "server.uptime"
 
 // byteVariables are reported in bytes. MySQL does not say so itself.
 var byteVariables = []string{

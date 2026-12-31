@@ -69,7 +69,8 @@ func countersBehind(in Input, knob string) []recommend.Evidence {
 	return out
 }
 
-// reloadWarning warns of a raise that a configuration file may hold already.
+// reloadWarning warns of a raise that a configuration file or the command line
+// may hold already.
 // The file gives no time per entry, and the time the server loaded it moves at
 // every reload, tp-tuner's own included, so it is no ground to refuse.
 func reloadWarning(in Input, s Step, state engine.SettingState) string {
@@ -78,9 +79,10 @@ func reloadWarning(in Input, s Step, state engine.SettingState) string {
 	}
 	for _, e := range countersBehind(in, s.Knob) {
 		if age := evidenceAge(in, e); age <= 0 || age > state.ReloadedAge {
-			return fmt.Sprintf("%s: its value comes from a configuration file, and the counting of %s began before "+
-				"the server last loaded it, %s ago; if the value was raised there in between, this raises it again "+
-				"for the same activity", s.Knob, e.Metric, state.ReloadedAge.Round(time.Second))
+			return fmt.Sprintf("%s: its value comes from a configuration file or the command line, and the counting "+
+				"of %s began before the server last loaded it; if the value was raised there in between, this "+
+				"raises it again for the same activity. apply does not refuse the raise: check it yourself",
+				s.Knob, e.Metric)
 		}
 	}
 	return ""

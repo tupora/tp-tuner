@@ -27,6 +27,10 @@ const (
 	storedAgeSQL = `SELECT VARIABLE_SOURCE AS source, UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP(SET_TIME) AS age
 FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
 
+	// startupSlack allows for the time a start takes and for Uptime counting
+	// whole seconds, when a time is compared with that of the start.
+	startupSlack = time.Minute
+
 	poolResetPrivilege = "PERSIST_RO_VARIABLES_ADMIN"
 
 	bufferPool    = "innodb_buffer_pool_size"
@@ -99,9 +103,11 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	if len(rows) > 0 {
 		v := text(rows[0]["value"])
 		s.Persisted = &v
-		_, s.StoredAge = a.lastSet(ctx, name)
-	} else if changed, age := a.lastSet(ctx, name); changed {
+		_, s.StoredAge, _ = a.lastSet(ctx, name, true)
+	} else if changed, age, fileAge := a.lastSet(ctx, name, false); changed {
 		s.Changed, s.StoredAge = true, age
+	} else {
+		s.ReloadedAge = fileAge
 	}
 	if name == bufferPool {
 		s.Chunk = a.poolChunk(ctx)
@@ -130,22 +136,60 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 }
 
 // lastSet says whether a variable may have been set since the server started,
-// by SET PERSIST, SET GLOBAL or, which moves the time too, SET SESSION, and how
-// long ago; zero is unknown. When the server does not say, it may have been.
-func (a *Adapter) lastSet(ctx context.Context, name string) (changed bool, age time.Duration) {
+// by SET PERSIST, SET GLOBAL or, which may move the time too, SET SESSION, and
+// how long ago; zero is unknown. When the server does not say, it may have
+// been. SET_TIME of a value that nobody set is NULL or the time of the start.
+// fileAge is set for a value of an option file or the command line, which an
+// edit and a restart may have raised: counting that began longer ago than that
+// spans the start.
+func (a *Adapter) lastSet(ctx context.Context, name string, persisted bool) (changed bool, age, fileAge time.Duration) {
 	rows, err := a.q.Query(ctx, storedAgeSQL, name)
 	if err != nil || len(rows) != 1 {
-		return true, 0
+		return true, 0, 0
 	}
-	if rows[0]["age"] == nil {
-		// Set at startup or never, unless the server says it was set since.
-		return text(rows[0]["source"]) == "DYNAMIC", 0
+	source := text(rows[0]["source"])
+	seconds, timed := number(rows[0]["age"])
+	if rows[0]["age"] != nil && (!timed || seconds < 0) {
+		return true, 0, 0
 	}
-	seconds, ok := number(rows[0]["age"])
-	if !ok || seconds < 0 {
-		return true, 0
+	if timed {
+		age = max(time.Duration(seconds*float64(time.Second)), time.Nanosecond)
 	}
-	return true, max(time.Duration(seconds*float64(time.Second)), time.Nanosecond)
+	if source == "DYNAMIC" {
+		return true, age, 0
+	}
+	uptime := a.uptime(ctx)
+	switch {
+	case uptime <= 0:
+		// What is persisted still has its own time.
+		if !persisted {
+			age = 0
+		}
+		return true, age, 0
+	case timed && age < uptime-startupSlack:
+		return true, age, 0
+	case timed:
+		// In place since the start, so no counting since then is older.
+		age = max(age, uptime+startupSlack)
+	}
+	if source != "COMPILED" && source != "PERSISTED" {
+		fileAge = uptime + startupSlack
+	}
+	return false, age, fileAge
+}
+
+// uptime is how long the server has been running, zero when unknown.
+func (a *Adapter) uptime(ctx context.Context) time.Duration {
+	row, err := a.one(ctx, uptimeSQL)
+	if err != nil {
+		return 0
+	}
+	seconds, ok := number(row["Value"])
+	if !ok {
+		return 0
+	}
+	// Zero is the first second.
+	return time.Duration(max(seconds, 1) * float64(time.Second))
 }
 
 // poolChunk is the step the buffer pool is sized in, zero when unknown.

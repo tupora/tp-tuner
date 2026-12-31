@@ -41,12 +41,12 @@ func TestValueSetAtRuntime(t *testing.T) {
 		changed bool
 		stored  time.Duration
 	}{
-		"SET GLOBAL":           {"DYNAMIC", "90", false, true, 90 * time.Second},
-		"SET SESSION moves it": {"COMPILED", "90", false, true, 90 * time.Second},
-		"never set":            {"COMPILED", nil, false, false, 0},
-		"set at startup":       {"COMMAND_LINE", nil, false, false, 0},
-		"set, time unknown":    {"DYNAMIC", nil, false, true, 0},
-		"unreadable":           {"", nil, true, true, 0},
+		"SET GLOBAL":              {"DYNAMIC", "90", false, true, 90 * time.Second},
+		"SET SESSION may move it": {"COMPILED", "90", false, true, 90 * time.Second},
+		"never set":               {"COMPILED", nil, false, false, 0},
+		"set at startup":          {"COMMAND_LINE", nil, false, false, 0},
+		"set, time unknown":       {"DYNAMIC", nil, false, true, 0},
+		"unreadable":              {"", nil, true, true, 0},
 	} {
 		v := vars()
 		v.source, v.age = c.source, c.age

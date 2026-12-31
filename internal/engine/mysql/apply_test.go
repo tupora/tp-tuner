@@ -33,6 +33,7 @@ type variables struct {
 	grants            string // what SHOW GRANTS returns
 	age               any    // seconds since the variable was set, nil when never
 	source            string // of the value, as variables_info names it
+	uptime            string // of the server, in seconds
 	short             int    // what SET leaves the running value below the one asked for
 }
 
@@ -56,6 +57,8 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 		return rows{}, nil
 	case q == storedAgeSQL:
 		return rows{{"source": v.source, "age": v.age}}, nil
+	case q == uptimeSQL:
+		return rows{variable("Uptime", v.uptime)}, nil
 	case q == persistedReadSQL:
 		return rows{}, nil
 	case q == grantsSQL:
@@ -95,6 +98,7 @@ func vars() *variables {
 			"innodb_buffer_pool_size": "134217728", "persisted_globals_load": "ON",
 		},
 		persisted: map[string]string{},
+		uptime:    "259200",
 		fail:      map[string]error{},
 	}
 }

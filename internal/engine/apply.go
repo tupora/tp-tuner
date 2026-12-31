@@ -28,8 +28,9 @@ type SettingState struct {
 	// may last have been set, by the server's clock: it was set no later than
 	// that. Zero is unknown.
 	StoredAge time.Duration
-	// ReloadedAge is set for a value from a configuration file whose entries
-	// bear no time: how long ago the server last loaded its configuration.
+	// ReloadedAge is set for a value from a configuration file or the command
+	// line, whose entries bear no time: counting that began longer ago than this
+	// began before the server last loaded them.
 	ReloadedAge time.Duration
 	// Chunk is set for a setting the server may leave short of the value asked
 	// for by whole chunks of this size.

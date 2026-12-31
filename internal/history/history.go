@@ -39,6 +39,9 @@ type Sample struct {
 	Uptime  time.Duration // zero means unknown
 	Metrics map[string]float64
 	Server  engine.Identity // zero when the source cannot tell
+	// AfterRoleChange is set by FilterServer: the server had another role at
+	// some time since the sample before this one.
+	AfterRoleChange bool
 }
 
 // FilterServer keeps the samples of the connected server, and those its
@@ -62,20 +65,52 @@ func FilterServer(s Series, connected engine.Identity, predecessors []string) (k
 		}
 		return server.Mismatch(connected)
 	}
+	// What is before the range and what is in it are one sequence, so that a
+	// change of role between the two counts as well.
+	var roles roleMarker
+	for _, sample := range s.Before {
+		if mismatch(sample.Server) != "" {
+			roles.drop(sample)
+			continue
+		}
+		kept.Before = append(kept.Before, roles.keep(sample))
+	}
 	for _, sample := range s.Samples {
 		if why := mismatch(sample.Server); why != "" {
 			excluded++
 			seen[why] = true
+			roles.drop(sample)
 			continue
 		}
-		kept.Samples = append(kept.Samples, sample)
-	}
-	for _, sample := range s.Before {
-		if mismatch(sample.Server) == "" {
-			kept.Before = append(kept.Before, sample)
-		}
+		kept.Samples = append(kept.Samples, roles.keep(sample))
 	}
 	return kept, excluded, slices.Sorted(maps.Keys(seen))
+}
+
+// roleMarker marks the samples that a change of role separates from the one
+// kept before.
+type roleMarker struct {
+	last    Sample // the last one kept
+	changed bool
+}
+
+func (m *roleMarker) drop(s Sample) {
+	m.changed = m.changed || otherRole(m.last, s)
+}
+
+func (m *roleMarker) keep(s Sample) Sample {
+	s.AfterRoleChange = m.changed
+	m.last, m.changed = s, false
+	return s
+}
+
+// otherRole reports whether dropped shows the server of kept in another role,
+// without a restart in between. Another server behind the same address has
+// another ID or, as a PostgreSQL replica that shares it, another process.
+func otherRole(kept, dropped Sample) bool {
+	a, b := kept.Server, dropped.Server
+	same := a.ID == b.ID && (a.ID != "" || a.Endpoint == b.Endpoint)
+	return same && a.Role != b.Role && !restarted(kept, dropped)
 }
 
 // handovers returns the predecessors that handed the address over to the
@@ -177,14 +212,16 @@ type Source interface {
 }
 
 // Interval is the change between two consecutive samples. Delta and Rate are
-// empty when the interval was dropped because of a restart or a reset.
+// empty when the interval was dropped because of a restart, a change of role or
+// a reset.
 type Interval struct {
-	From, To time.Time
-	Delta    map[string]float64
-	Rate     map[string]float64 // per second
-	Restart  bool
-	Reset    bool
-	Gap      bool
+	From, To   time.Time
+	Delta      map[string]float64
+	Rate       map[string]float64 // per second
+	Restart    bool
+	RoleChange bool
+	Reset      bool
+	Gap        bool
 }
 
 // Analysis is the result of Analyze.
@@ -199,8 +236,10 @@ type Analysis struct {
 	Rates    map[string]float64 // per second, counters only
 	Restarts int
 	Resets   int
-	Gaps     int
-	Warnings []string
+	// RoleChanges counts the intervals dropped for a change of role.
+	RoleChanges int
+	Gaps        int
+	Warnings    []string
 	// Coverage is the total length of the kept intervals each counter has a
 	// delta in.
 	Coverage map[string]time.Duration
@@ -276,16 +315,20 @@ func Analyze(s Series) (Analysis, error) {
 			a.Gaps++
 		}
 		iv.Restart = restarted(prev, cur)
-		iv.Reset = !iv.Restart && wentDown(s.Kinds, prev, cur)
+		iv.RoleChange = !iv.Restart && cur.AfterRoleChange
+		iv.Reset = !iv.Restart && !iv.RoleChange && wentDown(s.Kinds, prev, cur)
 
 		// An interval with a restart or a reset is dropped entirely.
 		// PostgreSQL keeps cumulative statistics across a clean restart while
 		// other engines zero them, and collectors sum over databases, so
 		// neither cur nor cur-prev is trustworthy. Dropping is the only choice
-		// that can never produce a negative or inflated rate.
+		// that can never produce a negative or inflated rate. One across a
+		// change of role holds the work done in the other role.
 		switch {
 		case iv.Restart:
 			a.Restarts++
+		case iv.RoleChange:
+			a.RoleChanges++
 		case iv.Reset:
 			a.Resets++
 		default:
@@ -313,11 +356,16 @@ func Analyze(s Series) (Analysis, error) {
 	for name, span := range spans {
 		a.Rates[name] = a.Totals[name] / span.Seconds()
 	}
+	a.rises(s.Samples)
 
-	if skipped := a.Restarts + a.Resets; skipped > 0 {
-		a.Warnings = append(a.Warnings, fmt.Sprintf(
+	if skipped := a.Restarts + a.Resets + a.RoleChanges; skipped > 0 {
+		warning := fmt.Sprintf(
 			"skipped %d of %d intervals: %d with a server restart, %d with a statistics reset",
-			skipped, n-1, a.Restarts, a.Resets))
+			skipped, n-1, a.Restarts, a.Resets)
+		if a.RoleChanges > 0 {
+			warning += fmt.Sprintf(", %d with a role change", a.RoleChanges)
+		}
+		a.Warnings = append(a.Warnings, warning)
 	}
 	if a.Gaps > 0 {
 		a.Warnings = append(a.Warnings, fmt.Sprintf(
@@ -335,12 +383,42 @@ func Analyze(s Series) (Analysis, error) {
 	return a, nil
 }
 
+// rises sets First and Rise of each gauge's level. A dropped interval ends a
+// run: what a gauge rose by across it is not in the counters.
+func (a *Analysis) rises(samples []Sample) {
+	high := map[string]float64{} // of each gauge in the current run
+	for i, sample := range samples {
+		if i > 0 && a.Intervals[i-1].dropped() {
+			clear(high)
+		}
+		for name, value := range sample.Metrics {
+			level, ok := a.Levels[name]
+			if !ok {
+				continue
+			}
+			if level.First.IsZero() {
+				level.First = sample.At
+			}
+			if before, ok := high[name]; ok {
+				level.Rise += max(0, value-before)
+				high[name] = max(before, value)
+			} else {
+				high[name] = value
+			}
+			a.Levels[name] = level
+		}
+	}
+}
+
+// dropped reports whether the interval is left out of the sums.
+func (iv Interval) dropped() bool { return iv.Restart || iv.Reset || iv.RoleChange }
+
 // View returns the analysis as a snapshot the rules can read. It leaves out
 // the partial counters and claims no more than every other one covers.
 func (a Analysis) View() engine.Snapshot {
 	var kept []engine.Span
 	for _, iv := range a.Intervals {
-		if !iv.Restart && !iv.Reset {
+		if !iv.dropped() {
 			kept = append(kept, engine.Span{From: iv.From, To: iv.To})
 		}
 	}

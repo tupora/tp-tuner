@@ -62,6 +62,18 @@ func servers(infos []store.Info) []serverInfo {
 	return out
 }
 
+// differOnlyInRole reports whether the entries share the identifier and the
+// address. That does not make them one server: PostgreSQL physical replicas
+// share the identifier.
+func differOnlyInRole(servers []serverInfo) bool {
+	for _, s := range servers {
+		if s.ID != servers[0].ID || s.Endpoint != servers[0].Endpoint {
+			return false
+		}
+	}
+	return true
+}
+
 func newSnapshotsCmd() *cobra.Command {
 	var window, format string
 	cmd := &cobra.Command{
@@ -144,8 +156,13 @@ func writeSnapshotTable(out io.Writer, list snapshotList, covered time.Duration)
 	if len(list.Servers) < 2 {
 		return nil
 	}
-	if _, err := fmt.Fprintf(out, "warning: these snapshots come from %d servers or addresses; "+
-		"recommend uses only those of the server it connects to and, for MySQL, of the primary it took over from:\n", len(list.Servers)); err != nil {
+	heading := fmt.Sprintf("these snapshots come from %d servers or addresses; recommend uses only those of "+
+		"the server it connects to and, for MySQL, of the primary it took over from", len(list.Servers))
+	if differOnlyInRole(list.Servers) {
+		heading = fmt.Sprintf("these snapshots were taken in %d roles; recommend uses only those taken in "+
+			"the role that the server it connects to has", len(list.Servers))
+	}
+	if _, err := fmt.Fprintf(out, "warning: %s:\n", heading); err != nil {
 		return err
 	}
 	for _, s := range list.Servers {

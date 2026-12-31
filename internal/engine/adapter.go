@@ -70,8 +70,12 @@ type Level struct {
 	// Other is the last sample at another value, or of another server that did
 	// not record the gauge; zero when there is none.
 	Other time.Time
+	First time.Time // the first sample that has the gauge
 	Last  time.Time // the last sample that has the gauge
 	Max   float64   // the highest value of all samples that have it
+	// Rise is how far the gauge rose above the first sample of each unbroken
+	// run of the data that has it, summed over the runs.
+	Rise float64
 }
 
 // Span is a stretch of time between two samples.

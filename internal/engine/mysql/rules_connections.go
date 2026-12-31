@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
 	"github.com/tupora/tp-tuner/internal/safety"
@@ -33,6 +34,12 @@ const (
 	minLoweringWindow = 24 * time.Hour
 )
 
+// highestSince is the window of a level that is the highest a history sampled.
+// It starts at the level's first sample: earlier ones may be without the gauge.
+func highestSince(level engine.Level) string {
+	return "highest of the samples since " + level.First.UTC().Format("2006-01-02 15:04 MST")
+}
+
 // roundUp10 rounds up to a multiple of ten.
 func roundUp10(v float64) float64 { return math.Ceil(v/10) * 10 }
 
@@ -49,8 +56,9 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 	}
 	refused, okRefused := metric(in, "status.Connection_errors_max_connections")
 	peak := used
-	if level, ok := in.Snapshot.Levels["status.Max_used_connections"]; ok {
-		peak = max(used, level.Max)
+	sampled, ok := in.Snapshot.Levels["status.Max_used_connections"]
+	if ok {
+		peak = max(used, sampled.Max)
 	}
 	// The peak starts again at FLUSH STATUS, however long the other data covers.
 	window := peakWindow(in.Snapshot)
@@ -80,7 +88,7 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 		if peak > used {
 			// The peak comes first in the evidence.
 			p.evidence[0].Value = recommend.FormatNumber(peak)
-			p.evidence[0].Window = "highest of the samples since " + in.Snapshot.From.UTC().Format("2006-01-02 15:04 MST")
+			p.evidence[0].Window = highestSince(sampled)
 		}
 		p.reason = "far fewer connections are used than allowed, and each one may need its own buffers"
 		p.confidence = recommend.ConfidenceLow
@@ -227,6 +235,17 @@ func values(m map[string]float64, names ...string) (v []float64, ok bool) {
 	return v, ok
 }
 
+// heldConnections reports the connections a history saw open at once, at its
+// highest sample, and how many threads no cache could have served: what the
+// gauge rose by within each unbroken run of the data. Connections open at the
+// first sample of a run are not in the counters' deltas, and those closed and
+// opened again below the run's high are churn. Only a history has Levels, and
+// one without the gauge has none either.
+func heldConnections(s engine.Snapshot) (peak, threads float64, ok bool) {
+	level, ok := s.Levels["status.Threads_connected"]
+	return level.Max, level.Rise, ok
+}
+
 // threadRatio is the share of connections that needed a new thread. ok reports
 // that the measured values alone call for a larger cache.
 func threadRatio(in rules.Input) (r ratio, ok bool) {
@@ -234,19 +253,31 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	v, known := values(s.Metrics, "status.Threads_created", "status.Connections", "status.Max_used_connections")
 	created, connections, used := v[0], v[1], v[2]
 	// Counters that reach back to server start include the threads that first
-	// filled the server up to its peak, which no cache avoids. Counters over a
-	// shorter period do not, so the peak says nothing about them.
+	// filled the server up to its peak, which no cache avoids, so those are
+	// taken off. Counters over a shorter period do not, so the peak says nothing
+	// about them. A history that sampled the connections takes off only how far
+	// they rose within its data.
 	// FLUSH STATUS restarts the peak but not Threads_created, so the server may
 	// have filled up to max_connections before it. The measured peak may be
-	// above that, as the limit can be lowered while the server runs.
-	if limit, ok := setting(in, "max_connections"); ok && peakWindow(s) < s.Uptime {
+	// above that, as the limit can be lowered while the server runs. That is a
+	// guess, too coarse to take off: within it all count as that filling, beyond
+	// it all count as churn.
+	// Only a flush restarts the peak. A takeover narrows the time it is judged
+	// by, but the threads of the filling count from the start in any role.
+	_, held, history := heldConnections(s)
+	full := s.CounterSpan() >= s.Uptime
+	flushed := peakAge(s) < s.Uptime
+	if limit, ok := setting(in, "max_connections"); ok && flushed {
 		used = max(used, limit)
 	}
-	warmUp := s.CounterSpan() >= s.Uptime && created <= used
+	if full && !flushed && !history {
+		held = used
+	}
+	warmUp := full && created <= used
 	if !known || connections < minEvents || warmUp {
 		return r, false
 	}
-	r = ratio{d: created / connections, events: connections, t: 0.1}
+	r = ratio{d: max(0, created-held) / connections, events: connections, t: 0.1}
 	return r, r.d > r.t
 }
 
@@ -307,11 +338,16 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	if seenBriefly(in, f) {
 		confidence = recommend.ConfidenceLow
 	}
+	evidence := counters(in, "status.Threads_created", "status.Connections", "status.Max_used_connections")
+	if peak, _, ok := heldConnections(in.Snapshot); ok {
+		evidence = append(evidence, recommend.Evidence{Metric: "status.Threads_connected",
+			Value: recommend.FormatNumber(peak), Window: highestSince(in.Snapshot.Levels["status.Threads_connected"])})
+	}
 	return build(in, proposal{
 		knob: "thread_cache_size", current: current, want: want,
 		reason:     "many connections have to create a new thread",
 		confidence: confidence,
-		evidence:   counters(in, "status.Threads_created", "status.Connections", "status.Max_used_connections"),
+		evidence:   evidence,
 	})
 }
 

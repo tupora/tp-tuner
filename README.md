@@ -85,6 +85,8 @@ MySQL rounds `innodb_buffer_pool_size`, and may refuse a change to it or take an
 
 Otherwise tp-tuner gives a warning instead. The warning says why and, where it can, what to set. More setups are tracked in [issue 70](https://github.com/tupora/tp-tuner/issues/70). tp-tuner never changes the server: you apply the settings yourself.
 
+Whether the data already fits is judged by the free pages: more than a fifth free and no waits for a free page means no raise. This can mislead. The server itself keeps up to `innodb_lru_scan_depth` pages free in each pool instance, which in a small pool of large pages is over a fifth (1024 of the 4096 pages of a 128 MB pool with 32 KB pages), so a run at such a moment gives no advice. And pages of a large table that was since dropped can go on counting as used.
+
 ## Metrics history
 
 Engine counters are cumulative: a live read says what happened since the statistics were last reset, which can be much longer than the period of interest or, for PostgreSQL, unknown. A history source turns them into what happened during a window, and recommendations then rest on those deltas. Settings are always read live, so `recommend` still connects to the server. Local snapshots and Prometheus work for PostgreSQL and MySQL.
@@ -101,7 +103,7 @@ tp-tuner recommend prod --source snapshots --window 7d --ram 16GB --cpus 4 --sto
 
 A collection that takes longer than `--timeout` (default `30s`) is abandoned: the first one ends the command, later ones print a warning and reconnect. A collection still running when the duration ends is abandoned as well, and the last one gets at most `--timeout`, so the command ends no later than the duration plus `--timeout` after its first snapshot, apart from short waits to close a connection that no longer answers (at most 2s each time) or for a snapshot store locked by another process (at most 5s per write).
 
-`snapshots` lists what is stored, warns when a target holds snapshots of several servers or addresses, and needs no database connection.
+`snapshots` lists what is stored, warns when a target holds snapshots of several servers, addresses or roles, and needs no database connection.
 
 Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/tp-tuner/snapshots.db`, else `~/.local/share/tp-tuner/snapshots.db`. The file holds metric values, target names and the identity of each server (identifier, host and port, role and, for PostgreSQL, process start), never user names, passwords or other secrets.
 
@@ -115,7 +117,7 @@ Snapshots go to the SQLite file named by `TP_TUNER_STORE`, else `$XDG_DATA_HOME/
 
 MySQL uses `server_uuid` as the identifier. It records no process start, so the identifier, the role and the host and port must all be equal, except after a failover as described below. A role that cannot be read is unknown, and matches only unknown.
 
-A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. MySQL servers never share an identifier. There, the history of an earlier primary at the same address is kept when the connected primary holds its transactions (GTIDs) and the snapshots show one handover: an unbroken run of the earlier server's, followed by the first of the connected one's. The interval across the change is skipped here too. Without GTIDs, and in group replication, the history starts afresh. A target that now points at a replica, a clone or another server uses none of the old history, except that a writable MySQL copy with the GTIDs of its origin cannot be told from a failover once it has snapshots of its own. When no snapshot in the window matches, `recommend` fails and says that they belong to another server.
+A failover behind the same address keeps the history of both servers if they share an identifier, and skips the interval across it. MySQL servers never share an identifier. There, the history of an earlier primary at the same address is kept when the connected primary holds its transactions (GTIDs) and the snapshots show one handover: an unbroken run of the earlier server's, followed by the first of the connected one's. The interval across the change is skipped here too. Without GTIDs, and in group replication, the history starts afresh. A target that now points at a replica, a clone or another server uses none of the old history, except that a writable MySQL copy with the GTIDs of its origin cannot be told from a failover once it has snapshots of its own. When a server changes its role and back, the snapshots taken in the other role are left out, and the interval across them is skipped. When no snapshot in the window matches, `recommend` fails and says why: they were taken in another role, or belong to another server.
 
 ### Prometheus
 
@@ -195,7 +197,7 @@ In a live read, each PostgreSQL statistics view also has its own age: a recommen
 
 ### Restarts and resets
 
-An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. It adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. PostgreSQL snapshots record when the server process started, so any change of it is a restart. MySQL snapshots and other sources compare the start time implied by the uptime, and for MySQL snapshots a change of the identifier counts as a restart too.
+An interval between two samples in which the server restarted, or in which any counter went down (for example after `pg_stat_reset`), is skipped entirely and reported. So is an interval across which local snapshots show the server in another role. A skipped interval adds nothing to the deltas and does not count towards the covered window. Long gaps between samples are kept and reported. PostgreSQL snapshots record when the server process started, so any change of it is a restart. MySQL snapshots and other sources compare the start time implied by the uptime, and for MySQL snapshots a change of the identifier counts as a restart too.
 
 ## License
 

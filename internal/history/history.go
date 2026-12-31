@@ -356,6 +356,7 @@ func Analyze(s Series) (Analysis, error) {
 	for name, span := range spans {
 		a.Rates[name] = a.Totals[name] / span.Seconds()
 	}
+	a.rises(s.Samples)
 
 	if skipped := a.Restarts + a.Resets + a.RoleChanges; skipped > 0 {
 		warning := fmt.Sprintf(
@@ -382,12 +383,42 @@ func Analyze(s Series) (Analysis, error) {
 	return a, nil
 }
 
+// rises sets First and Rise of each gauge's level. A dropped interval ends a
+// run: what a gauge rose by across it is not in the counters.
+func (a *Analysis) rises(samples []Sample) {
+	high := map[string]float64{} // of each gauge in the current run
+	for i, sample := range samples {
+		if i > 0 && a.Intervals[i-1].dropped() {
+			clear(high)
+		}
+		for name, value := range sample.Metrics {
+			level, ok := a.Levels[name]
+			if !ok {
+				continue
+			}
+			if level.First.IsZero() {
+				level.First = sample.At
+			}
+			if before, ok := high[name]; ok {
+				level.Rise += max(0, value-before)
+				high[name] = max(before, value)
+			} else {
+				high[name] = value
+			}
+			a.Levels[name] = level
+		}
+	}
+}
+
+// dropped reports whether the interval is left out of the sums.
+func (iv Interval) dropped() bool { return iv.Restart || iv.Reset || iv.RoleChange }
+
 // View returns the analysis as a snapshot the rules can read. It leaves out
 // the partial counters and claims no more than every other one covers.
 func (a Analysis) View() engine.Snapshot {
 	var kept []engine.Span
 	for _, iv := range a.Intervals {
-		if !iv.Restart && !iv.Reset && !iv.RoleChange {
+		if !iv.dropped() {
 			kept = append(kept, engine.Span{From: iv.From, To: iv.To})
 		}
 	}

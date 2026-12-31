@@ -29,7 +29,8 @@ func TestMySQLHeldConnections(t *testing.T) {
 		connected []float64
 		want      map[string]string
 	}{
-		"held":      {ramp(points, 480, 0), map[string]string{"max_connections": "980"}},
+		"held":      {ramp(points, 0, 20), map[string]string{"max_connections": "980"}},
+		"churn":     {ramp(points, 480, 0), map[string]string{"max_connections": "980", "thread_cache_size": "18"}},
 		"no series": {nil, map[string]string{"max_connections": "980", "thread_cache_size": "18"}},
 	} {
 		data := mysqlRequired(points)

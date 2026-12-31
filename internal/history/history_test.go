@@ -493,11 +493,11 @@ func TestLevels(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]engine.Level{
-		"steady": {Since: when(0), Last: when(3), Max: 1},
-		"moved":  {Since: when(2), Other: when(1), Last: when(3), Max: 2},
-		"back":   {Since: when(2), Other: when(1), Last: when(3), Max: 2},
-		"late":   {Since: when(2), Last: when(3), Max: 1},
-		"gone":   {Since: when(0), Last: when(1), Max: 1},
+		"steady": {Since: when(0), First: when(0), Last: when(3), Max: 1},
+		"moved":  {Since: when(2), Other: when(1), First: when(0), Last: when(3), Max: 2, Rise: 1},
+		"back":   {Since: when(2), Other: when(1), First: when(0), Last: when(3), Max: 2, Rise: 1},
+		"late":   {Since: when(2), First: when(2), Last: when(3), Max: 1},
+		"gone":   {Since: when(0), First: when(0), Last: when(1), Max: 1},
 	}
 	if got := a.View().Levels; !maps.Equal(got, want) {
 		t.Errorf("levels = %+v, want %+v", got, want)
@@ -520,8 +520,47 @@ func TestLevelAfterAHandover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := engine.Level{Since: at(3, 0, nil).At, Other: at(1, 0, nil).At, Last: at(3, 0, nil).At, Max: 1}
+	want := engine.Level{Since: at(3, 0, nil).At, Other: at(1, 0, nil).At,
+		First: at(3, 0, nil).At, Last: at(3, 0, nil).At, Max: 1}
 	if got := a.Levels["g"]; got != want {
 		t.Errorf("level = %+v, want %+v", got, want)
+	}
+}
+
+// A restart ends a run: a gauge rises within one only, above its first value.
+func TestLevelRise(t *testing.T) {
+	sample := func(m int, uptime time.Duration, two, high, dip float64) Sample {
+		return at(m, uptime, map[string]float64{"two": two, "high": high, "dip": dip})
+	}
+	samples := []Sample{
+		sample(0, time.Hour, 2, 500, 5),
+		sample(1, time.Hour+time.Minute, 10, 500, 9),
+		sample(2, time.Hour+2*time.Minute, 8, 100, 3),
+		sample(3, time.Hour+3*time.Minute, 9, 450, 8),
+		sample(4, 10*time.Second, 1, 90, 1), // restarted
+		sample(5, 70*time.Second, 6, 80, 1),
+	}
+	for i, late := range map[int]float64{2: 4, 3: 7, 4: 9, 5: 12} {
+		samples[i].Metrics["late"] = late
+	}
+	gauge := engine.MetricGauge
+	a, err := Analyze(Series{Kinds: map[string]engine.MetricKind{
+		"two": gauge, "high": gauge, "dip": gauge, "late": gauge,
+	}, Samples: samples})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]struct {
+		rise  float64
+		first int
+	}{
+		"two":  {8 + 5, 0},
+		"high": {0, 0},
+		"dip":  {4, 0}, // back to 8 after 3 is below the high of 9
+		"late": {3 + 3, 2},
+	} {
+		if got := a.Levels[name]; got.Rise != want.rise || !got.First.Equal(samples[want.first].At) {
+			t.Errorf("%s: rise %v since %v, want %v", name, got.Rise, got.First, want.rise)
+		}
 	}
 }

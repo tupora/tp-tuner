@@ -234,22 +234,14 @@ func values(m map[string]float64, names ...string) (v []float64, ok bool) {
 }
 
 // heldConnections reports the connections a history saw open at once, at its
-// highest sample, and how many threads they cost that no cache could have
-// served: that many for each unbroken run of the data, as a server fills up
-// again after a restart. Only a history has Levels, and one without the gauge
-// has none either.
+// highest sample, and how many threads no cache could have served: what the
+// gauge rose by within each unbroken run of the data. Connections open at the
+// first sample of a run are not in the counters' deltas, and those closed and
+// opened again below the run's high are churn. Only a history has Levels, and
+// one without the gauge has none either.
 func heldConnections(s engine.Snapshot) (peak, threads float64, ok bool) {
 	level, ok := s.Levels["status.Threads_connected"]
-	if !ok {
-		return 0, 0, false
-	}
-	runs := 1
-	for i := 1; i < len(s.Kept); i++ {
-		if !s.Kept[i].From.Equal(s.Kept[i-1].To) {
-			runs++
-		}
-	}
-	return level.Max, level.Max * float64(runs), true
+	return level.Max, level.Rise, ok
 }
 
 // threadRatio is the share of connections that needed a new thread. ok reports
@@ -261,7 +253,8 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	// Counters that reach back to server start include the threads that first
 	// filled the server up to its peak, which no cache avoids, so those are
 	// taken off. Counters over a shorter period do not, so the peak says nothing
-	// about them: there only what a history sampled as held is taken off.
+	// about them. A history that sampled the connections takes off only how far
+	// they rose within its data.
 	// FLUSH STATUS restarts the peak but not Threads_created, so the server may
 	// have filled up to max_connections before it. The measured peak may be
 	// above that, as the limit can be lowered while the server runs. That is a

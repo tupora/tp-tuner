@@ -63,6 +63,17 @@ func TestThreadCacheFromHistoryWithHeldConnections(t *testing.T) {
 		// The pool fills the server again after the restart.
 		"restarted in between": {"11", 202, []threadSample{{0, 16, 2, 31, 2}, {60, 76, 202, 231, 202},
 			{120, 10, 2, 31, 2}, {180, 70, 202, 231, 202}}, ""},
+		// The numbers of a real run: the 600 held before the restart say
+		// nothing about the 600 short ones after it.
+		"churn after a held phase": {"2", 20, []threadSample{{0, 16, 2, 31, 2}, {60, 76, 602, 631, 602},
+			{120, 10, 6, 7, 6}, {180, 70, 557, 607, 6}}, "4"},
+		// Open since before the data, so not among the threads it counts.
+		"pool open all along": {"9", 520,
+			[]threadSample{{0, 100000, 500, 500, 500}, {600, 100600, 1100, 1500, 505}}, "18"},
+		"sampled after the filling, churn": {"11", 202,
+			[]threadSample{{0, 100000, 202, 231, 200}, {600, 100600, 352, 1231, 200}}, "22"},
+		"sampled after the filling, no churn": {"11", 202,
+			[]threadSample{{0, 100000, 202, 231, 200}, {600, 100600, 205, 1231, 200}}, ""},
 	} {
 		in := threadHistory(t, c.cache, c.peak, c.samples...)
 		got := run(t, in)[knob]

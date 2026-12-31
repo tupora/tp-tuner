@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -242,6 +243,24 @@ func TestLoadRefusesOthersWriting(t *testing.T) {
 		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Windows reports a directory anyone may write as 0777, so the check is the
+// one of the system and not made on the mode anywhere else.
+func TestDirectoryIsCheckedPerSystem(t *testing.T) {
+	check := checkDir
+	defer func() { checkDir = check }()
+	checkDir = func(string) error { return nil } // as on Windows
+	dir := filepath.Join(t.TempDir(), "changes")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createFile(dir, "file", nil); err != nil {
+		t.Error(err)
 	}
 }
 

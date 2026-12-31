@@ -5,9 +5,19 @@
 package change
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
+
+// syncDir makes a new or replaced file of dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
 
 // checkOwnerOnlyWrite refuses a path that the group or others may write to,
 // who could then plant what a rollback runs.

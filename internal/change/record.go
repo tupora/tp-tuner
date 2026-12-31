@@ -111,28 +111,20 @@ func DefaultDir() (string, error) {
 	return filepath.Abs(filepath.Join(data, "tp-tuner", "changes"))
 }
 
+// checkDir is replaced by a test to stand for a system whose file modes say
+// nothing about who may write.
+var checkDir = checkOwnerOnlyWrite
+
 // ensureDir creates dir for its owner alone. A directory that others may write
 // to could hold planted rollback files.
 func ensureDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	info, err := os.Stat(dir)
-	if err != nil {
+	if err := checkDir(dir); err != nil {
 		return err
-	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%s is writable by others (mode %04o)", dir, info.Mode().Perm())
 	}
 	return syncDir(filepath.Dir(dir))
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
 }
 
 // writeSynced writes content to the open file f, syncs and closes it.

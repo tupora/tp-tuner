@@ -172,6 +172,85 @@ func TestMySQLPersistedAcrossRestart(t *testing.T) {
 	}
 }
 
+// hold opens sessions that stay open until release is called or the test ends.
+func hold(ctx context.Context, t *testing.T, server mysqlServer, sessions int) (release func()) {
+	t.Helper()
+	db, first, err := server.connect(ctx, t, "preferred")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closed sessions are not kept, so that releasing them disconnects.
+	db.SetMaxIdleConns(0)
+	conns := []*sql.Conn{first}
+	release = func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		_ = db.Close()
+	}
+	t.Cleanup(release)
+	for len(conns) < sessions {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+	}
+	return release
+}
+
+// Connections that are held open need a thread each, which no cache avoids.
+// Once they are gone, they must not hide the short ones that follow.
+func TestMySQLThreadCacheHeldAndChurn(t *testing.T) {
+	t.Parallel()
+	const knob = "thread_cache_size"
+	// Twice as many held threads as two runs could take off by their peaks
+	// would still outnumber those the short connections create.
+	const held = 200
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			defer cancel()
+			server := startMySQL(ctx, t, image, "--thread-cache-size=2", "--max-connections=300")
+
+			address := newFrontend(ctx, t, server)
+			address.collect(ctx, t, server.password)
+			release := hold(ctx, t, server, held)
+			address.collect(ctx, t, server.password)
+			if r, ok := find(address.recommend(ctx, t, server.password), knob); ok {
+				t.Errorf("raised for held connections: %+v", r)
+			}
+
+			release()
+			restart(ctx, t, server)
+			// Docker maps another port.
+			address.point(ctx, t, server)
+			hold(ctx, t, server, 5)
+			address.collect(ctx, t, server.password)
+			churn(ctx, t, server, 12, 17)
+			address.collect(ctx, t, server.password)
+
+			report := address.recommend(ctx, t, server.password)
+			if !warned(report, "1 with a server restart") {
+				t.Error("the restart was not seen")
+			}
+			r, ok := find(report, knob)
+			if !ok || r.Current != "2" || r.Recommended != "4" {
+				t.Fatalf("churn after the held phase: %+v", r)
+			}
+			created := evidence(t, report, "status.Threads_created")
+			connections := evidence(t, report, "status.Connections")
+			peak := evidence(t, report, "status.Threads_connected")
+			t.Logf("created %v, connections %v, highest connected %v", created, connections, peak)
+			// Otherwise taking off the peak of both runs would raise it too.
+			if created-2*peak >= 0.05*connections {
+				t.Errorf("the held phase is too small to hide the churn behind it")
+			}
+		})
+	}
+}
+
 // A replica takes over the address of its primary. Its history goes on, without
 // the jump between the counters of the two servers.
 func TestMySQLFailover(t *testing.T) {

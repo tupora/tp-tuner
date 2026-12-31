@@ -405,13 +405,18 @@ func TestApplyPrometheusMixedServerIDs(t *testing.T) {
 		firstOnly[i] = 7
 	}
 	firstOnly[0] = 8
-	for name, ids := range map[string][]int{"8 then 7": {8, 7}, "7 then 8 then 7": {7, 8, 7}, "first": firstOnly} {
+	for name, ids := range map[string][]int{
+		"8 then 7": {8, 7}, "7 then 8 then 7": {7, 8, 7}, "first": firstOnly, "a gap between": {8, 0, 7},
+	} {
 		a, dir := mysqlExported(t, 0, ids...)
 		_, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
 		if err == nil || !strings.Contains(err.Error(), "include server_id 8,") || len(a.Calls) != 0 ||
 			len(files(t, dir, "*")) != 0 {
 			t.Errorf("%s: %v, calls %q", name, err, a.Calls)
 			continue
+		}
+		if strings.Contains(err.Error(), "unknown at") {
+			t.Errorf("%s: %v", name, err)
 		}
 		_, window, found := strings.Cut(err.Error(), "such as --window ")
 		if name == "first" || !found {
@@ -433,6 +438,29 @@ func TestApplyPrometheusMixedServerIDs(t *testing.T) {
 	if err != nil || len(a.Calls) == 0 || !strings.Contains(out, "Verification of the server behind the selector "+
 		"is partial") || strings.Contains(out, "has the connected server's server_id") {
 		t.Errorf("some unnamed: %v, calls %q\n%s", err, a.Calls, out)
+	}
+}
+
+// fixedSource is a history with a sample before the range.
+type fixedSource history.Series
+
+func (f fixedSource) Series(context.Context, time.Time, time.Time) (history.Series, error) {
+	return history.Series(f), nil
+}
+
+// The sample before the range that the analysis uses is one of those checked.
+func TestReadKeepsTheLeadIn(t *testing.T) {
+	at := func(ago time.Duration, id string) history.Sample {
+		return history.Sample{At: now().Add(-ago), Server: engine.Identity{ID: id}}
+	}
+	h := &historyInput{window: time.Hour, source: fixedSource{
+		Before:  []history.Sample{at(65*time.Minute, "8")},
+		Samples: []history.Sample{at(55*time.Minute, "7"), at(45*time.Minute, "7"), at(35*time.Minute, "7")},
+	}}
+	// Without counters the analysis has nothing to show, which is beside the point.
+	_, _ = h.read(context.Background(), engine.Identity{}, nil)
+	if _, err := checkServerID(h.used, "7", time.Minute); err == nil || !strings.Contains(err.Error(), "server_id 8") {
+		t.Errorf("%v, used %+v", err, h.used)
 	}
 }
 

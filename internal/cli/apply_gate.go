@@ -93,7 +93,9 @@ func checkServerID(samples []history.Sample, live string, sampling time.Duration
 	named, unnamed, last := 0, 0, -1 // last is the newest sample of another server
 	for i, s := range samples {
 		switch id := s.Server.ID; {
-		case id == "":
+		// The source gives a sample without an ID that lies in a switch one of its
+		// own, which is no number.
+		case !sameInteger(id, id):
 			unnamed++
 		case sameInteger(id, live):
 			named++

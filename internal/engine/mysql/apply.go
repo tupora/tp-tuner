@@ -574,10 +574,16 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 			// A failure in the words of before may yet be replaced.
 			late := !engine.Reached(live, value, chunk) && time.Since(began) >= resizeGrace
 			if resizeFailed(status) && (resized || status != before || late) {
+				// The variable may have been read before the resize wrote it.
+				if now, err := a.live(ctx, name); err == nil {
+					live = now
+				}
 				reason := fmt.Sprintf("%s: the server could not resize the buffer pool (%q); it reports %q instead of %s",
 					name, status, live, value)
-				if why := a.unheld(ctx, live); why != "" {
-					reason += ", and " + why
+				if p, err := a.poolSize(ctx); err != nil {
+					reason += fmt.Sprintf(", and the size the pool holds cannot be read: %v", err)
+				} else {
+					reason += fmt.Sprintf("; the pool holds %d bytes", p.held)
 				}
 				return errors.New(reason)
 			}

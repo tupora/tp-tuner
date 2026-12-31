@@ -115,6 +115,7 @@ func (mysqlMapping) Queries() []Query {
 		gauge("Innodb_redo_log_current_lsn"),
 		gauge("Max_used_connections"),
 		gauge("Open_tables"),
+		gauge("Threads_connected"),
 		flushAge,
 	}
 	for _, name := range []string{"max_heap_table_size", "table_open_cache", "thread_cache_size", "tmp_table_size"} {

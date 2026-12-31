@@ -329,10 +329,38 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 	if size == want || size > want && p.held < want {
 		return status, nil
 	}
+	if size < p.held {
+		return "", fmt.Errorf("%s: nothing was set, as %d bytes, the size to set first, is less than the %d the "+
+			"pool holds; restart the server or set another size first", name, size, p.held)
+	}
+	if err := a.unchanged(ctx, name, live, p.held); err != nil {
+		return "", err
+	}
 	if err := a.set(ctx, "GLOBAL", name, strconv.FormatInt(size, 10)); err != nil {
 		return "", err
 	}
 	return a.settle(ctx, name)
+}
+
+// unchanged reads the pool again, directly before the SET of the size held, so
+// that it does not shrink a pool that someone else has resized since.
+func (a *Adapter) unchanged(ctx context.Context, name, live string, held int64) error {
+	done, _, err := a.resizeDone(ctx)
+	if err != nil {
+		return err
+	}
+	now, err := a.live(ctx, name)
+	if err != nil {
+		return err
+	}
+	p, err := a.poolSize(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: nothing was set, as the size the pool holds cannot be read again: %w", name, err)
+	}
+	if !done || now != live || p.held != held {
+		return fmt.Errorf("%s: the pool changed meanwhile, so nothing was set; run the command again", name)
+	}
+	return nil
 }
 
 // settle waits until no resize is running, on two reads in a row, and returns

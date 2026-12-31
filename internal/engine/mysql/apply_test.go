@@ -44,6 +44,7 @@ type variables struct {
 	stopAt            string // the size a resize of the pool fails at
 	onStatus          func(status string)
 	pool              *poolModel // nil for a pool that holds what the variable reads
+	onHeld            func()     // runs after the size held was read
 }
 
 // poolModel keeps apart what a server does with the buffer pool: the size it
@@ -128,7 +129,11 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 	case q == persistedReadSQL:
 		return rows{}, nil
 	case q == poolHeldSQL:
-		return rows{v.poolRow()}, nil
+		row := v.poolRow()
+		if v.onHeld != nil {
+			v.onHeld()
+		}
+		return rows{row}, nil
 	case q == grantsSQL:
 		return rows{{"Grants for t@%": v.grants}}, nil
 	case q == poolResizeStateSQL:
@@ -376,8 +381,8 @@ func TestFailedResize(t *testing.T) {
 	}
 	for name, statuses := range map[string][]string{
 		"first failure":   {"", failed},
-		"after another":   {old, unchanged, unchanged, failed},
-		"seen running":    {failed, unchanged, unchanged, "Resizing hash tables.", failed},
+		"after another":   {old, old, unchanged, unchanged, failed},
+		"seen running":    {failed, failed, unchanged, unchanged, "Resizing hash tables.", failed},
 		"after a success": {"Completed resizing buffer pool at 261230 09:00:00.", failed},
 	} {
 		_, a := server(statuses...)
@@ -699,6 +704,80 @@ func TestPoolFailureNamesTheSizeReadAfterIt(t *testing.T) {
 	}
 }
 
+// What someone else does to the pool between the two reads that go before the
+// SET of the size held.
+var meanwhile = map[string]func(*variables){
+	"a resize started": func(v *variables) { v.resize = []string{"Resizing also other hash tables."} },
+	"a resize finished": func(v *variables) {
+		v.resizePool("3758096384")
+	},
+	"only the variable changed":  func(v *variables) { v.global[bufferPool] = "3758096384" },
+	"only the size held changed": func(v *variables) { v.pool.held = 7 << 29 },
+}
+
+// atRead runs do after the size held has been read that many times from now.
+func atRead(v *variables, n int, do func(*variables)) {
+	v.onHeld = func() {
+		if n--; n == 0 {
+			do(v)
+		}
+	}
+}
+
+// ended lets the resize that someone else started finish, at 3.5 GiB.
+func ended(v *variables) {
+	if len(v.resize) > 0 && strings.HasPrefix(v.resize[0], "Resizing also") {
+		v.pool.requested = 0
+		v.resizePool("3758096384")
+	}
+}
+
+func TestPoolChangedBeforeTheSizeHeldIsSet(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	for name, do := range meanwhile {
+		v := pooled(pool4G, 4*gib, 3*gib)
+		a := adapter(v)
+		atRead(v, 1, do)
+		if err := a.Set(ctx, bufferPool, pool4G); err == nil || !strings.Contains(err.Error(), "changed meanwhile") ||
+			len(v.ran) != 0 {
+			t.Errorf("%s: Set = %v, ran %q", name, err, v.ran)
+		}
+		ended(v)
+		if err := a.Set(ctx, bufferPool, pool4G); err != nil || v.pool.held != 4*gib {
+			t.Errorf("%s: Set again = %v, held %d", name, err, v.pool.held)
+		}
+
+		v = pooled(pool2G, 2*gib, 2*gib)
+		v.persisted[bufferPool] = pool2G
+		v.pool.fail = []int64{3 * gib}
+		rollback := rollbackOfPool(t, v)
+		if _, err := rollback(); err == nil {
+			t.Fatalf("%s: the first run did not fail", name)
+		}
+		v.ran = nil
+		// State reads the size once, then Restore.
+		atRead(v, 2, do)
+		if _, err := rollback(); err == nil || !strings.Contains(err.Error(), "changed meanwhile") || len(v.ran) != 0 {
+			t.Errorf("%s: Rollback = %v, ran %q", name, err, v.ran)
+		}
+		ended(v)
+		res, err := rollback()
+		restoredPool(t, v, res, err)
+	}
+}
+
+// A pool that holds more than whole chunks has no size to set that is as large.
+func TestPoolSizeBelowWhatIsHeldIsNotSet(t *testing.T) {
+	fast(t)
+	v := pooled("536870912", 512<<20, 2*128<<20-3*poolPage)
+	v.pool.lost = 0
+	err := adapter(v).Set(context.Background(), bufferPool, "536870912")
+	if err == nil || !strings.Contains(err.Error(), "nothing was set, as 134217728 bytes") || len(v.ran) != 0 {
+		t.Errorf("Set = %v, ran %q", err, v.ran)
+	}
+}
+
 func TestPoolShrinkThatDidNotHappen(t *testing.T) {
 	fast(t)
 	v := pooled(pool2G, 2*gib, 3*gib)
@@ -774,11 +853,18 @@ func TestPoolSizeUnreadable(t *testing.T) {
 	if err := a.Set(ctx, bufferPool, pool4G); err == nil || !strings.Contains(err.Error(), "cannot be read") {
 		t.Errorf("Set = %v", err)
 	}
-	// The variable reads the earlier value, and that is not enough.
+	// The variable reads the earlier value, and that is not enough: the
+	// restore is sent, and ends with an error until the size can be read.
 	delete(v.persisted, bufferPool)
-	res, err := rollbackOfPool(t, v)()
-	if err == nil || len(res.Already)+len(res.Restored) != 0 {
-		t.Errorf("Rollback = %+v, %v", res, err)
+	rollback := rollbackOfPool(t, v)
+	v.ran = nil
+	res, err := rollback()
+	if err == nil || len(res.Already)+len(res.Restored) != 0 || !slices.Contains(v.ran, setPool("GLOBAL", pool4G)) {
+		t.Errorf("Rollback = %+v, %v, ran %q", res, err, v.ran)
+	}
+	clear(v.fail)
+	if res, err = rollback(); err != nil || len(res.Already) != 1 {
+		t.Errorf("Rollback once readable = %+v, %v", res, err)
 	}
 }
 

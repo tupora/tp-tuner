@@ -7,10 +7,15 @@ package integration
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
 
 	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/engine"
@@ -48,7 +53,12 @@ func mysqlState(ctx context.Context, t *testing.T, conn *sql.Conn) string {
 // privileges.
 func mysqlApplier(ctx context.Context, t *testing.T, image string, args ...string) (mysqlServer, *sql.Conn, *applier) {
 	t.Helper()
-	server := startMySQL(ctx, t, image, args...)
+	return mysqlApplierOn(ctx, t, startMySQL(ctx, t, image, args...))
+}
+
+// mysqlApplierOn is mysqlApplier for a server already started.
+func mysqlApplierOn(ctx context.Context, t *testing.T, server mysqlServer) (mysqlServer, *sql.Conn, *applier) {
+	t.Helper()
 	root := server.root(ctx, t)
 	password := testPassword()
 	execAll(ctx, t, root,
@@ -297,4 +307,163 @@ func TestMySQLApplyBufferPool(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A buffer pool resize that runs out of memory part way leaves the server
+// taking the size asked for as its own, while the variable reads the size
+// reached: setting that size again then changes the variable and nothing else.
+func TestMySQLPoolResizeShortOfMemory(t *testing.T) {
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) { testMySQLPoolShortOfMemory(t, image) })
+	}
+}
+
+// mysqlHeld is what the pool really holds. The variable, and
+// Innodb_buffer_pool_pages_total with it, can read more.
+func mysqlHeld(ctx context.Context, t *testing.T, conn *sql.Conn) int64 {
+	t.Helper()
+	n, err := strconv.ParseInt(queryString(ctx, t, conn,
+		`SELECT SUM(POOL_SIZE) * @@innodb_page_size FROM information_schema.INNODB_BUFFER_POOL_STATS`), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// inContainer runs a command in the container of the server, as the user that
+// mysqld runs as, and returns what it printed.
+func inContainer(ctx context.Context, t *testing.T, server mysqlServer, command ...string) string {
+	t.Helper()
+	code, reader, err := server.container.Exec(ctx, command, tcexec.Multiplexed(), tcexec.WithUser("mysql"),
+		tcexec.WithEnv([]string{"HOME=/tmp"}))
+	if err != nil {
+		t.Fatalf("%q: %v", command, err)
+	}
+	out, err := io.ReadAll(reader)
+	if err != nil || code != 0 {
+		t.Fatalf("%q: exit %d, %v\n%s", command, code, err, out)
+	}
+	return string(out)
+}
+
+// limitMemory sets the soft limit of the address space of mysqld, which is
+// process 1, and checks that it holds; -1 lifts it. The images have no prlimit,
+// but the Python of mysqlsh can set it, and needs no capability to do that for
+// a process of its own user.
+func limitMemory(ctx context.Context, t *testing.T, server mysqlServer, limit int64) {
+	t.Helper()
+	inContainer(ctx, t, server, "mysqlsh", "--no-defaults", "--py", "-e", fmt.Sprintf(
+		"import resource; resource.prlimit(1, resource.RLIMIT_AS, (%d, resource.RLIM_INFINITY))", limit))
+	want := "unlimited"
+	if limit >= 0 {
+		want = strconv.FormatInt(limit, 10)
+	}
+	limits := inContainer(ctx, t, server, "grep", "Max address space", "/proc/1/limits")
+	if fields := strings.Fields(limits); len(fields) < 4 || fields[3] != want {
+		t.Fatalf("the address space limit is not %s: %s", want, limits)
+	}
+}
+
+// shortOfMemory leaves mysqld room for about 100 MiB more than it uses now.
+func shortOfMemory(ctx context.Context, t *testing.T, server mysqlServer) {
+	t.Helper()
+	// "VmSize:  2345678 kB"
+	fields := strings.Fields(inContainer(ctx, t, server, "grep", "VmSize", "/proc/1/status"))
+	if len(fields) < 2 {
+		t.Fatalf("no VmSize: %q", fields)
+	}
+	kib, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitMemory(ctx, t, server, kib<<10+100<<20)
+}
+
+func testMySQLPoolShortOfMemory(t *testing.T, image string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	const (
+		knob  = "innodb_buffer_pool_size"
+		mib   = 1 << 20
+		chunk = 32 * mib
+		// Each chunk may be a page short.
+		slack = 16 << 10
+	)
+	// Chunks small enough that some are added before the memory runs out, and
+	// large enough that a change of the pool is advised.
+	server, root, tp := mysqlApplierOn(ctx, t, startMySQLWith(ctx, t, image,
+		testcontainers.WithName("m7-pool-"+strings.ToLower(testPassword()[:8])),
+		testcontainers.WithCmdArgs("--innodb-buffer-pool-size=512M", "--innodb-buffer-pool-chunk-size=32M",
+			"--innodb-buffer-pool-instances=1")))
+	execAll(ctx, t, root, `GRANT PERSIST_RO_VARIABLES_ADMIN ON *.* TO 'tuner'@'%'`)
+	// Persisted too, or no size is certain to be kept after a restart.
+	execAll(ctx, t, root, `SET PERSIST_ONLY innodb_buffer_pool_chunk_size = 33554432`,
+		`SET PERSIST_ONLY innodb_buffer_pool_instances = 1`)
+	others := mysqlPersisted(ctx, t, root)
+	current, proposed := "512", "256"
+	propose(t, func(engine.Config) []recommend.Recommendation {
+		return []recommend.Recommendation{proposal(knob, current, proposed, "MB")}
+	})
+	holds := func(what string, size int64) {
+		t.Helper()
+		held := mysqlHeld(ctx, t, root)
+		if v := mysqlValue(ctx, t, root, knob); v != strconv.FormatInt(size, 10) || held > size ||
+			held < size-size/chunk*slack {
+			t.Errorf("%s: the variable reads %s and the pool holds %d, want %d", what, v, held, size)
+		}
+	}
+	// short checks that a command failed, saying what the pool holds, and that
+	// the change is still to be rolled back.
+	short := func(what, id, out string, err error) {
+		t.Helper()
+		held := mysqlHeld(ctx, t, root)
+		t.Logf("%s: held %d, variable %s\n%s%v", what, held, mysqlValue(ctx, t, root, knob), out, err)
+		if err == nil || !strings.Contains(out+err.Error(), "the pool holds "+strconv.FormatInt(held, 10)+" bytes") {
+			t.Errorf("%s did not fail naming the %d bytes held: %v", what, held, err)
+		}
+		record, loadErr := change.Load(tp.dir, id)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if status := entry(t, record, knob).Status; status == change.StatusRestored {
+			t.Errorf("%s: the change is recorded as restored", what)
+		}
+	}
+	rolledBack := func(what, id string) {
+		t.Helper()
+		out, err := tp.run(t, "rollback", id)
+		t.Logf("%s:\n%s", what, out)
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", what, err, out)
+		}
+		holds(what, 512*mib)
+		if persisted := mysqlPersisted(ctx, t, root); persisted != others {
+			t.Errorf("%s: persisted %s", what, persisted)
+		}
+	}
+
+	record, _ := tp.yes(t)
+	holds("after apply", 256*mib)
+	// Taken after the shrink, which need not give address space back at once.
+	shortOfMemory(ctx, t, server)
+	out, err := tp.run(t, "rollback", record.ID)
+	short("rollback short of memory", record.ID, out, err)
+	if held := mysqlHeld(ctx, t, root); held >= 500*mib {
+		t.Fatalf("the memory limit did not stop the resize: the pool holds %d", held)
+	}
+	out, err = tp.run(t, "rollback", record.ID)
+	short("rollback again, still short of memory", record.ID, out, err)
+	limitMemory(ctx, t, server, -1)
+	rolledBack("rollback with memory", record.ID)
+
+	current, proposed = "512", "1024"
+	shortOfMemory(ctx, t, server)
+	out, err = tp.apply(t, "--yes")
+	_, id, found := strings.Cut(fmt.Sprint(out, err), "roll back with: tp-tuner rollback ")
+	if !found {
+		t.Fatalf("apply short of memory did not stop: %v\n%s", err, out)
+	}
+	id, _, _ = strings.Cut(id, "\n")
+	short("apply short of memory", id, out, err)
+	rolledBack("rollback of the apply that failed", id)
 }

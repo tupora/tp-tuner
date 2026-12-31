@@ -34,6 +34,7 @@ func TestPeakAgeOfAReportFromHistory(t *testing.T) {
 		live          bool
 		flushed       float64 // seconds before the last sample, zero for never
 		after, uptime time.Duration
+		sampleUp      time.Duration // uptime at the last sample, if not the fixture's
 		want          string
 		warns         bool
 	}{
@@ -49,10 +50,20 @@ func TestPeakAgeOfAReportFromHistory(t *testing.T) {
 			want: "since statistics reset 1h0m0s before" + at, warns: true},
 		"live":          {live: true, after: time.Hour, uptime: time.Second, want: "since server start 72h0m0s ago"},
 		"live, flushed": {live: true, flushed: 3600, uptime: up, want: "since statistics reset 1h0m0s ago"},
+		// The samples and the live read may be dated by different clocks.
+		"history, clocks 10s apart": {after: 20 * time.Second, uptime: up + 10*time.Second,
+			want: "since server start 72h0m10s ago, as of" + at},
+		"history, over a minute apart": {after: 20 * time.Second, uptime: up - 41*time.Second,
+			want: "since an earlier server start, 72h0m0s before" + at, warns: true},
+		"history, restarted right after the start": {sampleUp: 10 * time.Second, after: 4 * time.Second,
+			uptime: 4 * time.Second, want: "since an earlier server start, 10s before" + at, warns: true},
 	} {
 		in := historyInput(t, 2*time.Hour)
 		if c.live {
 			in = fixture(t)
+		}
+		if c.sampleUp > 0 {
+			in.Snapshot.Uptime = c.sampleUp
 		}
 		if c.flushed > 0 {
 			setMetrics(&in, map[string]float64{"status.Uptime_since_flush_status": c.flushed})

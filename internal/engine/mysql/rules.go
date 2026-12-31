@@ -139,9 +139,12 @@ func peakAge(s engine.Snapshot) time.Duration {
 	return s.Uptime
 }
 
-// startTolerance is how far the server start computed from two readings of the
-// uptime may differ without counting as a restart.
-const startTolerance = 5 * time.Second
+// startTolerance and maxStartTolerance bound how far the server start computed
+// from two readings of the uptime may differ without counting as a restart.
+const (
+	startTolerance    = 5 * time.Second
+	maxStartTolerance = time.Minute
+)
 
 // liveRead is what CurrentConfig read of the uptime, for data that ends before
 // it: From is set by history sources only.
@@ -154,11 +157,14 @@ func liveRead(in rules.Input) (uptime time.Duration, at time.Time, ok bool) {
 }
 
 // restartedSince reports whether the server has restarted since the last
-// sample of a history.
+// sample of a history. The two starts compared may be dated by different
+// clocks, as with Prometheus, while a restart moves the start by at least the
+// uptime at that sample. So the tolerance grows with that uptime.
 func restartedSince(in rules.Input) bool {
 	uptime, at, ok := liveRead(in)
 	s := in.Snapshot
-	return ok && at.Add(-uptime).Sub(s.CollectedAt.Add(-s.Uptime)) > startTolerance
+	tolerance := min(max(s.Uptime/2, startTolerance), maxStartTolerance)
+	return ok && at.Add(-uptime).Sub(s.CollectedAt.Add(-s.Uptime)) > tolerance
 }
 
 // flushedWindow describes the period of a value that FLUSH STATUS resets. A

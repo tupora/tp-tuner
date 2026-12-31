@@ -267,9 +267,11 @@ func threadRatio(in rules.Input) (r ratio, ok bool) {
 	// above that, as the limit can be lowered while the server runs. That is a
 	// guess, too coarse to take off: within it all count as that filling, beyond
 	// it all count as churn.
+	// Only a flush restarts the peak. A takeover narrows the time it is judged
+	// by, but the threads of the filling count from the start in any role.
 	_, held, history := heldConnections(s)
 	full := s.CounterSpan() >= s.Uptime
-	flushed := peakWindow(s) < s.Uptime
+	flushed := peakAge(s) < s.Uptime
 	if limit, ok := setting(in, "max_connections"); ok && flushed {
 		used = max(used, limit)
 	}

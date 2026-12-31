@@ -817,3 +817,40 @@ func TestMySQLMemoryBudgetKeyBuffer(t *testing.T) {
 		}
 	}
 }
+
+// A pool that shows more than it holds may be that large after the next start,
+// so the budget counts what is shown unless the pool is being lowered.
+func TestMySQLMemoryBudgetPoolShownAboveHeld(t *testing.T) {
+	// 6144 MB budget; 1000 connections take 1875 MB.
+	connections := func() recommend.Recommendation { return rec("max_connections", "151", "1000", "") }
+	pool := func(from, to string) recommend.Recommendation {
+		return rec("innodb_buffer_pool_size", from, to, "MB")
+	}
+	for name, c := range map[string]struct {
+		held, shown string
+		recs        []recommend.Recommendation
+		raised      bool // max_connections keeps its raise
+	}{
+		"shown as held": {"134217728", "", []recommend.Recommendation{connections()}, true},
+		"not changed":   {"134217728", "5767168000", []recommend.Recommendation{connections()}, false},
+		"raise dropped": {"134217728", "5767168000",
+			[]recommend.Recommendation{pool("128", "8192"), connections()}, false},
+		"raise below what is shown": {"134217728", "5767168000",
+			[]recommend.Recommendation{pool("128", "1024"), connections()}, false},
+		"lowered": {"6442450944", "7516192768",
+			[]recommend.Recommendation{pool("6144", "4096"), connections()}, true},
+	} {
+		ctx := oneInstance(mysqlContext(t))
+		ctx.Current["innodb_buffer_pool_size"] = Setting{Value: c.held, Unit: "B"}
+		if c.shown != "" {
+			ctx.Current[MySQLPoolShown] = Setting{Value: c.shown, Unit: "B"}
+		}
+		out, warnings := guardMemory(c.recs, ctx)
+		raised := slices.ContainsFunc(out, func(r recommend.Recommendation) bool {
+			return r.Knob == "max_connections" && r.Recommended == "1000"
+		})
+		if raised != c.raised {
+			t.Errorf("%s: %+v, %q", name, out, warnings)
+		}
+	}
+}

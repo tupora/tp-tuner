@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/recommend"
+	"github.com/tupora/tp-tuner/internal/store"
 )
 
 var mysqlKnobs = []string{
@@ -364,6 +366,68 @@ func limitMemory(ctx context.Context, t *testing.T, server mysqlServer, limit in
 	}
 }
 
+// readOnly runs a command of the built-in rules, without what a test proposes,
+// on a host where 512 MiB is half of the RAM.
+func readOnly(ctx context.Context, t *testing.T, tp *applier, storePath, command string, extra ...string) string {
+	t.Helper()
+	proposed := proposals.Swap(nil)
+	defer proposals.Store(proposed)
+	args := append([]string{command, "it", "--ram", "1GB", "--cpus", "4", "--storage", "ssd"}, extra...)
+	out, err := runWithStore(ctx, t, tp.target, tp.password, storePath, args...)
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", command, err, out)
+	}
+	return out
+}
+
+// poolWarnings is what recommend says of the size the pool holds.
+func poolWarnings(ctx context.Context, t *testing.T, tp *applier) string {
+	t.Helper()
+	storePath := filepath.Join(t.TempDir(), "snapshots.db")
+	var out []string
+	for _, w := range decodeReport(t, readOnly(ctx, t, tp, storePath, "recommend", "--format", "json")).Warnings {
+		if strings.Contains(w, "the pool holds") || strings.Contains(w, "unverified") ||
+			strings.Contains(w, "not verified") {
+			out = append(out, w)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// heldWarned checks that recommend, diff and collect succeed, warn of the size
+// held, and that collect stores the pages held.
+func heldWarned(ctx context.Context, t *testing.T, tp *applier, held int64) {
+	t.Helper()
+	want := "but the pool holds " + strconv.FormatInt(held, 10) + " bytes"
+	if got := poolWarnings(ctx, t, tp); !strings.Contains(got, want) {
+		t.Errorf("recommend warns %q, want %q", got, want)
+	}
+	path := filepath.Join(t.TempDir(), "snapshots.db")
+	if out := readOnly(ctx, t, tp, path, "diff"); !strings.Contains(out, want) {
+		t.Errorf("diff: %s", out)
+	}
+	out, err := runWithStore(ctx, t, tp.target, tp.password, path, "collect", "it",
+		"--interval", "1s", "--duration", "1s")
+	if err != nil || !strings.Contains(out, want) {
+		t.Errorf("collect: %v\n%s", err, out)
+	}
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	series, err := s.Source("it").Series(ctx, time.Time{}, time.Time{})
+	if err != nil || len(series.Samples) == 0 {
+		t.Fatalf("no snapshot: %v", err)
+	}
+	for _, sample := range series.Samples {
+		const pages = "status.Innodb_buffer_pool_pages_total"
+		if got := sample.Metrics[pages]; got != float64(held/(16<<10)) {
+			t.Errorf("%s = %v, want %d", pages, got, held/(16<<10))
+		}
+	}
+}
+
 // shortOfMemory leaves mysqld room for about 100 MiB more than it uses now.
 func shortOfMemory(ctx context.Context, t *testing.T, server mysqlServer) {
 	t.Helper()
@@ -444,6 +508,9 @@ func testMySQLPoolShortOfMemory(t *testing.T, image string) {
 
 	record, _ := tp.yes(t)
 	holds("after apply", 256*mib)
+	if warnings := poolWarnings(ctx, t, tp); warnings != "" {
+		t.Errorf("a healthy pool: %s", warnings)
+	}
 	// Taken after the shrink, which need not give address space back at once.
 	shortOfMemory(ctx, t, server)
 	out, err := tp.run(t, "rollback", record.ID)
@@ -451,6 +518,13 @@ func testMySQLPoolShortOfMemory(t *testing.T, image string) {
 	if held := mysqlHeld(ctx, t, root); held >= 500*mib {
 		t.Fatalf("the memory limit did not stop the resize: the pool holds %d", held)
 	}
+	// The size asked for is still the server's own, so setting it only shows it.
+	execAll(ctx, t, root, `SET GLOBAL innodb_buffer_pool_size = 536870912`)
+	held := mysqlHeld(ctx, t, root)
+	if v := mysqlValue(ctx, t, root, knob); v != "536870912" || held >= 500*mib {
+		t.Fatalf("the variable reads %s and the pool holds %d", v, held)
+	}
+	heldWarned(ctx, t, tp, held)
 	out, err = tp.run(t, "rollback", record.ID)
 	short("rollback again, still short of memory", record.ID, out, err)
 	limitMemory(ctx, t, server, -1)

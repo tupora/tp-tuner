@@ -30,6 +30,12 @@ const (
 	MySQLParallelSource  = "innodb_parallel_read_threads.source"
 	MySQLPersisted       = ".persisted"
 	MySQLPersistedRead   = "persisted_variables.read"
+	// MySQLPoolShown is what innodb_buffer_pool_size reads when the pool does
+	// not hold that; the setting then has the size held, and MySQLPoolHeld the
+	// bytes. MySQLPoolUnverified says why the size read could not be checked.
+	MySQLPoolShown      = poolKnob + ".shown"
+	MySQLPoolHeld       = poolKnob + ".held"
+	MySQLPoolUnverified = poolKnob + ".unverified"
 	// MySQLAgesUnreadable holds why the times settings were changed at could
 	// not be read.
 	MySQLAgesUnreadable = "variables_info.unreadable"

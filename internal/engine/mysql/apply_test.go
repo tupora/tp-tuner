@@ -1061,7 +1061,7 @@ func TestPoolEndsShortByAStep(t *testing.T) {
 		"larger":                 func(v *variables) { v.global[bufferPool] = step(1) },
 		"further below":          func(v *variables) { v.global[bufferPool] = step(-2) },
 		"not by a whole step":    func(v *variables) { v.global[bufferPool] = strconv.FormatInt(64*gib-chunk/2, 10) },
-		"a chunk less held":      func(v *variables) { v.pool.held, v.global[bufferPool] = 64*gib-chunk, step(-2) },
+		"a chunk less held":      func(v *variables) { v.pool.held, v.global[bufferPool] = 64*gib-chunk, step(-1) },
 		"persisted meanwhile":    func(v *variables) { v.persisted[bufferPool] = asked },
 		"what was held is shown": func(v *variables) { v.global[bufferPool] = asked },
 	} {

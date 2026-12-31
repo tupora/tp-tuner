@@ -36,6 +36,12 @@ func (view) SourceWindows(in rules.Input) map[string]time.Duration {
 // carry a note.
 func (view) Warnings(in rules.Input) []string {
 	var out []string
+	if s, ok := in.Config.Settings[safety.MySQLPoolUnverified]; ok {
+		out = append(out, s.Value)
+	}
+	if shown, held, size, ok := heldPool(in); ok {
+		out = append(out, poolDiffers(shown, held, size))
+	}
 	if s, ok := in.Config.Settings[safety.MySQLAgesUnreadable]; ok {
 		out = append(out, "could not read when settings were changed: "+s.Value+
 			"; a value set recently is judged like an old one, so a raise may be repeated")
@@ -51,6 +57,18 @@ func (view) Warnings(in rules.Input) []string {
 		out = append(out, w)
 	}
 	return append(out, heldBack(in)...)
+}
+
+// heldPool gives what the variable reads and what the pool holds, when
+// CurrentConfig found them to differ.
+func heldPool(in rules.Input) (shown string, held, size int64, ok bool) {
+	s, ok := in.Config.Settings[safety.MySQLPoolShown]
+	if !ok {
+		return "", 0, 0, false
+	}
+	bytes, _ := setting(in, safety.MySQLPoolHeld)
+	used, _ := setting(in, "innodb_buffer_pool_size")
+	return s.Value, int64(bytes), int64(used), true
 }
 
 // openFilesWarning reports a nearly reached connection limit that cannot be

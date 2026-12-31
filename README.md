@@ -182,6 +182,8 @@ MySQL rounds `innodb_buffer_pool_size`, and may refuse a change to it or take an
 
 Otherwise tp-tuner gives a warning instead. The warning says why and, where it can, what to set. More setups are tracked in [issue 70](https://github.com/tupora/tp-tuner/issues/70). A warning changes nothing: what it names you set yourself.
 
+After a resize that failed, `innodb_buffer_pool_size` can read a size the pool does not hold. `recommend`, `apply` and `collect` then warn and use the size held, from `INNODB_BUFFER_POOL_STATS`: the advice and the stored page total are for that pool, and the memory budget counts the larger of the two unless the pool is being lowered. Without `PROCESS` they carry on with the size shown and say it is unverified. A server with no resize since it started is taken at its word. Not covered: Prometheus, whose exporter lacks the size held, so its page total can be too high after a failed resize; snapshots stored before this, which affect only the shares of free and dirty pages; and, with large pages, a pool short by less than one step (chunk size times instances), which is not noticed.
+
 Whether the data already fits is judged by the free pages: more than a fifth free and no waits for a free page means no raise. This can mislead. The server itself keeps up to `innodb_lru_scan_depth` pages free in each pool instance, which in a small pool of large pages is over a fifth (1024 of the 4096 pages of a 128 MB pool with 32 KB pages), so a run at such a moment gives no advice. And pages of a large table that was since dropped can go on counting as used.
 
 ## Metrics history

@@ -106,6 +106,9 @@ type Adapter struct {
 	// performanceSchemaReported is set once Inspect has named
 	// performance_schema as missing.
 	performanceSchemaReported bool
+	// poolReported is set once CurrentConfig has said something of the buffer
+	// pool size.
+	poolReported bool
 	// missingGrants are the grants Inspect has named as missing.
 	missingGrants map[string]bool
 }

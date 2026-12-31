@@ -298,6 +298,85 @@ func (a *Adapter) unheld(ctx context.Context, size string) string {
 	return ""
 }
 
+// poolCheck is what comparing the size the variable reads with what the pool
+// holds came to. The zero value is agreement.
+type poolCheck struct {
+	// held is what the pool holds, in bytes, when that is not what is shown;
+	// pages is the same in pages, and size in whole steps.
+	held, pages, size int64
+	// unverified says why the size shown could not be checked.
+	unverified string
+}
+
+// poolDiffers words a pool that does not hold what the variable reads.
+func poolDiffers(shown string, held, size int64) string {
+	return fmt.Sprintf("%s shows %s but the pool holds %d bytes, as after a resize that failed; tp-tuner uses "+
+		"%d, the size held in whole steps. Setting %s again resizes nothing: first set another size with SET "+
+		"GLOBAL, or restart the server", bufferPool, shown, held, size, shown)
+}
+
+// agrees is matches, but a pool on large pages reads up to a step more than it
+// was set to, so it also takes one short by less than that.
+func (p poolSize) agrees(shown int64) bool {
+	chunks := (shown + p.chunk - 1) / p.chunk
+	short := shown - p.held
+	return p.matches(shown) ||
+		p.largePage > 0 && short > 0 && short < p.chunk*p.instances+chunks*p.page
+}
+
+// checkPool compares the size the variable reads with what the pool holds. Only
+// a resize can make them differ, so a server that has not had one since it
+// started is taken at its word: it may lay the pool out in another way. No
+// failure here fails a command.
+func (a *Adapter) checkPool(ctx context.Context, shown string) poolCheck {
+	n, err := strconv.ParseInt(shown, 10, 64)
+	if err != nil {
+		return poolCheck{}
+	}
+	unreadable := func(err error) poolCheck {
+		why := fmt.Sprintf("%s (%s) is unverified: what the pool holds cannot be read, which takes %s",
+			bufferPool, shown, grantProcess)
+		// Inspect has already named the grant.
+		if !accessDenied(err) || !a.named([]string{grantProcess}) {
+			why += ": " + firstLine(err)
+		}
+		return poolCheck{unverified: why}
+	}
+	running := poolCheck{unverified: fmt.Sprintf("a buffer pool resize is in progress, so %s (%s) is not "+
+		"verified against what the pool holds", bufferPool, shown)}
+
+	done, status, err := a.resizeDone(ctx)
+	switch {
+	case err != nil:
+		return unreadable(err)
+	case status == "":
+		return poolCheck{}
+	case !done:
+		return running
+	}
+	p, err := a.poolSize(ctx)
+	switch {
+	case err != nil:
+		return unreadable(err)
+	case p.agrees(n):
+		return poolCheck{}
+	}
+	// The variable was read before the pool, and a resize may have run since.
+	before, _, errBefore := a.resizeDone(ctx)
+	now, errNow := a.live(ctx, bufferPool)
+	p, errPool := a.poolSize(ctx)
+	after, _, errAfter := a.resizeDone(ctx)
+	switch err := cmp.Or(errBefore, errNow, errPool, errAfter); {
+	case err != nil:
+		return unreadable(err)
+	case !before || !after || now != shown:
+		return running
+	case p.agrees(n):
+		return poolCheck{}
+	}
+	return poolCheck{held: p.held, pages: p.held / p.page, size: p.size()}
+}
+
 // byHand is what to do about a pool that reads size and holds something else.
 func byHand(size int64) string {
 	return fmt.Sprintf("setting %d again would not resize it; %s", size, handAdvice(size))

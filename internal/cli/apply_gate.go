@@ -16,6 +16,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/engine/mysql"
 	"github.com/tupora/tp-tuner/internal/history"
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
@@ -78,7 +79,8 @@ func historyGate(an *analysis, t config.Target, o recommendOptions, selector *st
 	}
 
 	// MySQL exporters name the server; no confirmation outweighs another name.
-	line, err := checkServerID(an.history.used, an.conf.Settings[serverIDSetting].Value, an.snapshot.Sampling)
+	line, err := checkServerID(an.history.used, an.conf.Settings[serverIDSetting].Value, an.snapshot.Sampling,
+		t.Engine == mysql.Name)
 	if line != "" {
 		lines = append(lines, line)
 	}
@@ -87,16 +89,20 @@ func historyGate(an *analysis, t config.Target, o recommendOptions, selector *st
 
 // checkServerID compares the server_id of every sample the analysis rests on
 // with that of the connected server. It returns what to say about it, or why
-// the samples must not be acted on.
-func checkServerID(samples []history.Sample, live string, sampling time.Duration) (string, error) {
+// the samples must not be acted on. Where complete is set, the server names
+// itself in its samples, and then a sample without the name is not acted on
+// once another has it.
+func checkServerID(samples []history.Sample, live string, sampling time.Duration, complete bool) (string, error) {
 	var others []string
-	named, unnamed, last := 0, 0, -1 // last is the newest sample of another server
+	named, unnamed := 0, 0
+	last, lastUnnamed := -1, -1 // the newest of another server, and without a name
 	for i, s := range samples {
 		switch id := s.Server.ID; {
 		// The source gives a sample without an ID that lies in a switch one of its
 		// own, which is no number.
 		case !sameInteger(id, id):
 			unnamed++
+			lastUnnamed = i
 		case sameInteger(id, live):
 			named++
 		default:
@@ -108,25 +114,49 @@ func checkServerID(samples []history.Sample, live string, sampling time.Duration
 	}
 	switch {
 	case last >= 0:
+		// A window after the switch must not hold a sample without a name either.
+		if complete {
+			last = max(last, lastUnnamed)
+		}
 		return "", fmt.Errorf("the samples behind the selector include server_id %s, the connected server has %q; %s",
 			strings.Join(others, ", "), plain(live), afterSwitch(samples[last+1:], live, sampling))
 	case named == 0:
-		return "The server behind the selector could not be verified: the samples do not name it.", nil
+		return unverified, nil
+	case unnamed > 0 && complete:
+		advice := "wait for more samples that name it, or fix the exporter so that every sample does"
+		if window := windowFrom(samples[lastUnnamed+1:], sampling); window != "" {
+			advice = "use a --window that holds only samples that name it, such as --window " + window
+		}
+		return "", fmt.Errorf("%d of %d samples behind the selector name no server_id, so they cannot be told from "+
+			"those of another server; %s", unnamed, len(samples), advice)
 	case unnamed > 0:
-		return fmt.Sprintf("Verification of the server behind the selector is partial: %d of %d samples name no "+
-			"server_id; the others name the connected server's, %s.", unnamed, len(samples), plain(live)), nil
+		return unverified, nil
 	}
 	return "The server behind the selector has the connected server's server_id, " + plain(live) + ".", nil
+}
+
+const unverified = "The server behind the selector could not be verified: the samples do not name it."
+
+// windowFrom is a --window that holds no sample before rest, empty when there
+// is none.
+func windowFrom(rest []history.Sample, sampling time.Duration) string {
+	if len(rest) == 0 {
+		return ""
+	}
+	// Two intervals later, so that the sample before the window is one of rest.
+	window := (now().Sub(rest[0].At) - 2*sampling).Truncate(time.Minute)
+	if window <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(window.String(), "0s")
 }
 
 // afterSwitch suggests a window that holds none of another server. rest are
 // the samples after the last one of another.
 func afterSwitch(rest []history.Sample, live string, sampling time.Duration) string {
 	if i := slices.IndexFunc(rest, func(s history.Sample) bool { return sameInteger(s.Server.ID, live) }); i >= 0 {
-		// Two intervals later, so that the sample before the window is new too.
-		if window := (now().Sub(rest[i].At) - 2*sampling).Truncate(time.Minute); window > 0 {
-			return "use a --window that starts after the switch, such as --window " +
-				strings.TrimSuffix(window.String(), "0s")
+		if window := windowFrom(rest[i:], sampling); window != "" {
+			return "use a --window that starts after the switch, such as --window " + window
 		}
 	}
 	return "wait for more samples of the connected server, then use a --window that starts after the switch"

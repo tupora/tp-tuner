@@ -434,11 +434,75 @@ func TestApplyPrometheusMixedServerIDs(t *testing.T) {
 		}
 	}
 
-	a, _ := mysqlExported(t, 0, 0, 7)
-	out, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
-	if err != nil || len(a.Calls) == 0 || !strings.Contains(out, "Verification of the server behind the selector "+
-		"is partial") || strings.Contains(out, "has the connected server's server_id") {
-		t.Errorf("some unnamed: %v, calls %q\n%s", err, a.Calls, out)
+}
+
+// Once a sample names the server, one that names none cannot be told from
+// another server's, whatever is confirmed.
+func TestApplyPrometheusPartlyUnnamed(t *testing.T) {
+	start := make([]int, 500) // the sample before the window, or its first
+	for i := range start {
+		start[i] = 7
+	}
+	start[0] = 0
+	for name, c := range map[string]struct {
+		ids    []int
+		window bool // one can be suggested
+	}{
+		"none, then 7":    {[]int{0, 0, 7}, true},
+		"7, none, 7":      {[]int{7, 0, 7}, true},
+		"the lead-in":     {start, true},
+		"only at the end": {[]int{7, 7, 0}, false},
+	} {
+		a, dir := mysqlExported(t, 0, c.ids...)
+		dry, err := mysqlApply(t, "--confirm-selector", selector)
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", name, err, dry)
+		}
+		contains(t, dry, "would change nothing", "samples behind the selector name no server_id")
+		_, err = mysqlApply(t, "--confirm-selector", selector, "--yes")
+		if err == nil || len(a.Calls) != 0 || len(files(t, dir, "*")) != 0 {
+			t.Errorf("%s: %v, calls %q", name, err, a.Calls)
+			continue
+		}
+		_, window, found := strings.Cut(err.Error(), "such as --window ")
+		if found != c.window || (!c.window && !strings.Contains(err.Error(), "wait for more samples")) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if !found {
+			continue
+		}
+		window, _, _ = strings.Cut(window, "\n")
+		if d, err := time.ParseDuration(window); err != nil || d <= 0 || d >= 48*time.Hour {
+			t.Errorf("%s: window %q: %v", name, window, err)
+		}
+	}
+}
+
+// Only a server that names itself in its samples is held to every sample doing
+// so, and another name is the reason given first.
+func TestPartlyUnnamedIsMySQLOnly(t *testing.T) {
+	sample := func(id string) history.Sample {
+		return history.Sample{At: now().Add(-time.Hour), Server: engine.Identity{ID: id}}
+	}
+	gate := func(engineName string, used ...history.Sample) error {
+		an := &analysis{history: &historyInput{used: used}}
+		an.snapshot.CollectedAt = now()
+		an.conf.Settings = map[string]engine.Setting{serverIDSetting: {Value: "7"}}
+		confirmed := selector
+		_, err := historyGate(an, config.Target{Engine: engineName,
+			Prometheus: &config.Prometheus{Selector: selector}}, recommendOptions{source: sourcePrometheus}, &confirmed)
+		return err
+	}
+	if err := gate("postgres", sample("7"), sample("")); err != nil {
+		t.Errorf("postgres: %v", err)
+	}
+	if err := gate("mysql", sample("7"), sample("")); err == nil ||
+		!strings.Contains(err.Error(), "1 of 2 samples behind the selector name no server_id") {
+		t.Errorf("mysql: %v", err)
+	}
+	if err := gate("mysql", sample("7"), sample(""), sample("8")); err == nil ||
+		!strings.Contains(err.Error(), "include server_id 8,") || strings.Contains(err.Error(), "name no server_id") {
+		t.Errorf("another server: %v", err)
 	}
 }
 
@@ -460,7 +524,7 @@ func TestReadKeepsTheLeadIn(t *testing.T) {
 	}}
 	// Without counters the analysis has nothing to show, which is beside the point.
 	_, _ = h.read(context.Background(), engine.Identity{}, nil)
-	if _, err := checkServerID(h.used, "7", time.Minute); err == nil || !strings.Contains(err.Error(), "server_id 8") {
+	if _, err := checkServerID(h.used, "7", time.Minute, true); err == nil || !strings.Contains(err.Error(), "server_id 8") {
 		t.Errorf("%v, used %+v", err, h.used)
 	}
 }

@@ -40,7 +40,8 @@ func newApplyCmd() *cobra.Command {
 			"Skipped are advice of low confidence (--allow-low-confidence), what rests on the RAM or CPUs of\n" +
 			"the database host unless --ram and --cpus state them, and a raise that stored counters may already\n" +
 			"have caused. A replica is refused (--allow-replica), as are stored samples that are old, and\n" +
-			"Prometheus samples unless --confirm-selector repeats the configured selector.",
+			"Prometheus samples unless --confirm-selector repeats the configured selector. On MySQL, samples of\n" +
+			"another server_id are refused, as are those naming none where others name one.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := o.validate(cmd); err != nil {

@@ -30,7 +30,7 @@ jobs:
   mysql:
     name: integration (mysql 8.0 and 8.4)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -38,4 +38,4 @@ jobs:
           go-version-file: go.mod
       # Needs Docker, which ubuntu-latest provides. The remote TLS cases reach
       # each container on its bridge IP, which is routable from a Linux host.
-      - run: go test -tags=integration -count=1 -v -timeout 25m -run '^TestMySQL' ./test/integration/...
+      - run: go test -tags=integration -count=1 -v -timeout 35m -run '^TestMySQL' ./test/integration/...

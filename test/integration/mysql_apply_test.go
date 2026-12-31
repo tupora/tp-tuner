@@ -143,7 +143,6 @@ func testMySQLApply(t *testing.T, image string) {
 	port.to.Store(int64(server.loopbackTarget(ctx, t).Port))
 
 	testMySQLThirdParty(ctx, t, root, tp)
-	testMySQLIOCapacity(ctx, t, root, tp)
 }
 
 // testMySQLThirdParty leaves alone a setting changed since the apply, and
@@ -169,31 +168,39 @@ func testMySQLThirdParty(ctx context.Context, t *testing.T, root *sql.Conn, tp *
 	execAll(ctx, t, root, `RESET PERSIST`)
 }
 
-// testMySQLIOCapacity shows that the server caps a capacity above the maximum,
-// and that apply therefore raises the maximum first.
-func testMySQLIOCapacity(ctx context.Context, t *testing.T, root *sql.Conn, tp *applier) {
-	t.Helper()
-	// The capacity goes down first, or the server would raise the maximum.
-	execAll(ctx, t, root, `SET GLOBAL innodb_io_capacity = 200`, `SET GLOBAL innodb_io_capacity_max = 200`)
-	execAll(ctx, t, root, `SET GLOBAL innodb_io_capacity = 3000`)
-	same(t, "capacity above the maximum", mysqlValue(ctx, t, root, "innodb_io_capacity"), "200")
-	same(t, "maximum", mysqlValue(ctx, t, root, "innodb_io_capacity_max"), "200")
+// The server caps a capacity above the maximum, so apply raises the maximum
+// first. The server is one of its own, started with the low values: a value set
+// at runtime is not raised on counters that began earlier, and the built-in
+// rules rest the two capacities on counters since the start.
+func TestMySQLApplyIOCapacity(t *testing.T) {
+	for _, image := range mysqlImages {
+		t.Run(image, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			_, root, tp := mysqlApplier(ctx, t, image, "--innodb-io-capacity=200", "--innodb-io-capacity-max=200")
 
-	// The built-in rules propose both on SSD storage.
-	proposals.Store(nil)
-	before := mysqlState(ctx, t, root)
-	record, _ := tp.yes(t)
-	capacity, maximum := entry(t, record, "innodb_io_capacity"), entry(t, record, "innodb_io_capacity_max")
-	if record.Changes[0].Knob != "innodb_io_capacity_max" {
-		t.Errorf("the maximum was not raised first: %+v", record.Changes)
+			// The built-in rules propose both on SSD storage.
+			proposals.Store(nil)
+			before := mysqlState(ctx, t, root)
+			record, _ := tp.yes(t)
+			capacity, maximum := entry(t, record, "innodb_io_capacity"), entry(t, record, "innodb_io_capacity_max")
+			if record.Changes[0].Knob != "innodb_io_capacity_max" {
+				t.Errorf("the maximum was not raised first: %+v", record.Changes)
+			}
+			same(t, "raised capacity", mysqlValue(ctx, t, root, "innodb_io_capacity"), capacity.New)
+			same(t, "raised maximum", mysqlValue(ctx, t, root, "innodb_io_capacity_max"), maximum.New)
+			if c, err := strconv.Atoi(capacity.New); err != nil || c <= 200 {
+				t.Errorf("capacity was not raised: %s", capacity.New)
+			}
+			tp.rollback(t, record.ID)
+			same(t, "after rollback", mysqlState(ctx, t, root), before)
+
+			// Why the order matters.
+			execAll(ctx, t, root, `SET GLOBAL innodb_io_capacity = 3000`)
+			same(t, "capacity above the maximum", mysqlValue(ctx, t, root, "innodb_io_capacity"), "200")
+			same(t, "maximum", mysqlValue(ctx, t, root, "innodb_io_capacity_max"), "200")
+		})
 	}
-	same(t, "raised capacity", mysqlValue(ctx, t, root, "innodb_io_capacity"), capacity.New)
-	same(t, "raised maximum", mysqlValue(ctx, t, root, "innodb_io_capacity_max"), maximum.New)
-	if c, err := strconv.Atoi(capacity.New); err != nil || c <= 200 {
-		t.Errorf("capacity was not raised: %s", capacity.New)
-	}
-	tp.rollback(t, record.ID)
-	same(t, "after rollback", mysqlState(ctx, t, root), before)
 }
 
 // With the performance schema off, tp-tuner must still see what is persisted.

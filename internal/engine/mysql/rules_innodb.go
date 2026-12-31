@@ -241,7 +241,14 @@ func ioCapacity(in rules.Input) []recommend.Recommendation {
 	if !raise && !lower {
 		return nil
 	}
-	return build(in, ioProposal(in, "innodb_io_capacity", current, want))
+	p := ioProposal(in, "innodb_io_capacity", current, want)
+	// Such a value may have been set on purpose and no rule raises it again on
+	// hdd, so it is not lowered unless low confidence is allowed.
+	if lower && current <= ioTargets[hostinfo.StorageSSD] {
+		p.confidence = recommend.ConfidenceLow
+		p.notes = []string{"a RAID array can do more than a single disk; keep a value that was chosen for one"}
+	}
+	return build(in, p)
 }
 
 // ioCapacityMax allows bursts of twice the IO capacity target. It only raises.

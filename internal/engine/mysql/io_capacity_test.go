@@ -4,6 +4,7 @@ package mysql
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,5 +36,23 @@ func TestIOCapacityComesDownToTheHDDTarget(t *testing.T) {
 	}
 	if want := []string{"5000", "2500", "1250", "625", "313", "200"}; !slices.Equal(steps, want) {
 		t.Errorf("steps = %q, want %q", steps, want)
+	}
+}
+
+// A value up to the SSD target may have been chosen for a RAID array.
+func TestIOCapacityLoweringAChosenValueIsDoubtful(t *testing.T) {
+	const io = "innodb_io_capacity"
+	for current, want := range map[string]recommend.Confidence{
+		"1600": recommend.ConfidenceLow, "2000": recommend.ConfidenceLow,
+		"2001": recommend.ConfidenceMedium, "10000": recommend.ConfidenceMedium,
+	} {
+		in := fixture(t)
+		in.HostInfo.Storage = hostinfo.StorageHDD
+		set(&in, io, current)
+		got := run(t, in)[io]
+		noted := slices.ContainsFunc(got.Notes, func(n string) bool { return strings.Contains(n, "RAID") })
+		if got.Recommended != "200" || got.Confidence != want || noted != (want == recommend.ConfidenceLow) {
+			t.Errorf("%s: %+v", current, got)
+		}
 	}
 }

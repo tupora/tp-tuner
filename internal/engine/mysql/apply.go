@@ -300,20 +300,27 @@ func (a *Adapter) unheld(ctx context.Context, size string) string {
 
 // byHand is what to do about a pool that reads size and holds something else.
 func byHand(size int64) string {
-	return fmt.Sprintf("setting %d again would not resize it, so by hand set a size other than %d (during a "+
-		"rollback, one between the applied and the earlier size), or restart the server", size, size)
+	return fmt.Sprintf("setting %d again would not resize it; %s", size, handAdvice(size))
+}
+
+// handAdvice is how to get past a size that setting would not bring. SET
+// PERSIST would make a rollback take the pool for someone else's.
+func handAdvice(size int64) string {
+	return fmt.Sprintf("by hand use SET GLOBAL, not SET PERSIST, to set %s to a size other than %d, or restart "+
+		"the server; for a rollback take a size between the applied and the earlier one, and run the rollback "+
+		"again afterwards", bufferPool, size)
 }
 
 // stuck reports whether no rerun can bring the pool to size: it does not hold
-// it, and what it holds rounds up to it, so that there is nothing else to set
-// first.
+// it, and there is nothing else to set first, as what it holds rounds up to
+// size, or past it while the pool is short of it.
 func (a *Adapter) stuck(ctx context.Context, size string) (int64, bool) {
 	n, err := strconv.ParseInt(size, 10, 64)
 	if err != nil {
 		return 0, false
 	}
 	p, err := a.poolSize(ctx)
-	return n, err == nil && !p.matches(n) && p.size() == n
+	return n, err == nil && !p.matches(n) && (p.size() == n || p.size() > n && p.held < n)
 }
 
 // beforeResize returns the resize status before a SET of the pool to target,
@@ -354,8 +361,7 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 	}
 	if size < p.held {
 		return "", engine.NoRerunError{Reason: fmt.Sprintf("%s: nothing was set, as %d bytes, the size to set "+
-			"first, is less than the %d the pool holds; by hand set a size other than %d (during a rollback, one "+
-			"between the applied and the earlier size), or restart the server", name, size, p.held, want)}
+			"first, is less than the %d the pool holds; %s", name, size, p.held, handAdvice(want))}
 	}
 	if err := a.unchanged(ctx, name, live, persisted, p.held); err != nil {
 		return "", err
@@ -413,17 +419,33 @@ func (a *Adapter) unchanged(ctx context.Context, name, live, persisted string, h
 // asLeft reads the pool again after the SET of the size held, so that the
 // statements that follow do not undo what someone else has set since. The
 // server writes the variable before it reports the end of a resize. The pool
-// may have grown towards size, where instances differed.
+// may have grown towards size, where instances differed. live is the variable
+// expected.
 func (a *Adapter) asLeft(ctx context.Context, name, live, persisted string, held, size int64) error {
 	now, err := a.poolAgain(ctx, name)
 	if err != nil {
 		return fmt.Errorf("nothing more was set: %w", err)
 	}
-	if !now.done || now.live != live || now.persisted != persisted ||
+	// After a size the server refused, the variable expected is the old one.
+	asSet := now.live == live ||
+		live == strconv.FormatInt(size, 10) && now.size.endedShort(now.live, size, held)
+	if !now.done || !asSet || now.persisted != persisted ||
 		!now.size.matches(min(max(now.size.held, held), size)) {
 		return fmt.Errorf("%s: the pool changed meanwhile, so nothing more was set; run the command again", name)
 	}
 	return nil
+}
+
+// endedShort reports whether shown, below the size set by whole steps, is what
+// the server writes for the pool it now holds. With very many chunks the pages
+// that each one loses add up to a step, and buf_pool_resize() writes the size
+// held, rounded up, to the variable. A pool that holds about a chunk less than
+// before is someone else's doing.
+func (p poolSize) endedShort(shown string, size, before int64) bool {
+	n, err := strconv.ParseInt(shown, 10, 64)
+	step := p.chunk * p.instances
+	return err == nil && n < size && (size-n)%step == 0 && n == (p.held+step-1)/step*step &&
+		before-p.held < p.chunk-p.page
 }
 
 // persisted is the value stored by SET PERSIST, empty when there is none.

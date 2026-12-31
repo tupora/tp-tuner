@@ -594,7 +594,8 @@ func TestRestoreMarker(t *testing.T) {
 		len(res.unsaved) != 2 {
 		t.Errorf("unsaved marker: %v, %+v", err, res)
 	}
-	if want := "set " + pool + " to " + r.Changes[0].PreviousLive + " by hand"; !strings.Contains(err.Error(), want) {
+	if want := "SET GLOBAL " + pool + " = " + r.Changes[0].PreviousLive; !strings.Contains(err.Error(), want) ||
+		!strings.Contains(err.Error(), "run the rollback again, which finishes the restore") {
 		t.Errorf("unsaved marker does not say %q: %v", want, err)
 	}
 }

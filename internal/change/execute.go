@@ -502,8 +502,9 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 		c.RestoreBegun = on
 		if err := r.save(dir); err != nil {
 			if on {
-				err = fmt.Errorf("%w; if this restore ends part way, a rerun may not recognise the pool: then set "+
-					"%s to %s by hand", err, c.Knob, c.PreviousLive)
+				err = fmt.Errorf("%w; if this restore ends part way, a rerun may not recognise the pool: then run "+
+					"SET GLOBAL %s = %s by hand; MySQL may then only show that size, so run the rollback again, "+
+					"which finishes the restore", err, c.Knob, c.PreviousLive)
 			}
 			res.unsaved = append(res.unsaved, fmt.Errorf("%s: %w", c.Knob, err))
 		}

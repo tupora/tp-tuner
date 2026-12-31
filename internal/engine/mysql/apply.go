@@ -33,10 +33,13 @@ FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
 
 	poolResetPrivilege = "PERSIST_RO_VARIABLES_ADMIN"
 
-	bufferPool    = "innodb_buffer_pool_size"
-	poolChunkKey  = "innodb_buffer_pool_chunk_size"
-	ioCapacityKey = "innodb_io_capacity"
-	ioMaxKey      = "innodb_io_capacity_max"
+	// The final status of a resize that failed, from buf_pool_resize() in
+	// storage/innobase/buf/buf0buf.cc of MySQL 8.0 and 8.4.
+	poolResizeFailed = "Resizing buffer pool failed, finished resizing at "
+	bufferPool       = "innodb_buffer_pool_size"
+	poolChunkKey     = "innodb_buffer_pool_chunk_size"
+	ioCapacityKey    = "innodb_io_capacity"
+	ioMaxKey         = "innodb_io_capacity_max"
 )
 
 // How long a change may take to show. Replaced in tests.
@@ -311,10 +314,14 @@ func (a *Adapter) Set(ctx context.Context, name, value string) error {
 	if err := a.checkIOPair(ctx, name, value); err != nil {
 		return err
 	}
+	before, err := a.statusBefore(ctx, name)
+	if err != nil {
+		return err
+	}
 	if err := a.set(ctx, "PERSIST", name, value); err != nil {
 		return err
 	}
-	return a.await(ctx, name, value)
+	return a.await(ctx, name, value, before)
 }
 
 // Restore brings back the earlier global value. A variable that was not
@@ -322,6 +329,10 @@ func (a *Adapter) Set(ctx context.Context, name, value string) error {
 // removed.
 func (a *Adapter) Restore(ctx context.Context, name string, to engine.SettingState) error {
 	if err := a.checkIOPair(ctx, name, to.Live); err != nil {
+		return err
+	}
+	before, err := a.statusBefore(ctx, name)
+	if err != nil {
 		return err
 	}
 	if to.Persisted != nil {
@@ -338,7 +349,7 @@ func (a *Adapter) Restore(ctx context.Context, name string, to engine.SettingSta
 				return err
 			}
 		}
-		return a.await(ctx, name, to.Live)
+		return a.await(ctx, name, to.Live, before)
 	}
 	if err := a.set(ctx, "GLOBAL", name, to.Live); err != nil {
 		return err
@@ -347,7 +358,7 @@ func (a *Adapter) Restore(ctx context.Context, name string, to engine.SettingSta
 	if _, err := a.q.Query(ctx, q); err != nil {
 		return fmt.Errorf("%s: %w", q, err)
 	}
-	return a.await(ctx, name, to.Live)
+	return a.await(ctx, name, to.Live, before)
 }
 
 // resizeDone reports whether no buffer pool resize is running.
@@ -360,21 +371,34 @@ func (a *Adapter) resizeDone(ctx context.Context) (bool, string, error) {
 	if len(rows) > 0 {
 		status = text(rows[0]["Value"])
 	}
-	done := status == "" || strings.HasPrefix(status, "Completed") || strings.HasPrefix(status, "Size did not change")
+	done := status == "" || strings.HasPrefix(status, "Completed") ||
+		strings.HasPrefix(status, "Size did not change") || strings.HasPrefix(status, poolResizeFailed)
 	return done, status, nil
+}
+
+// statusBefore is the resize status before a SET, to tell an old failure from
+// one of that SET. It is empty for other variables.
+func (a *Adapter) statusBefore(ctx context.Context, name string) (string, error) {
+	if name != bufferPool {
+		return "", nil
+	}
+	_, status, err := a.resizeDone(ctx)
+	return status, err
 }
 
 // await polls until the variable has the value. The buffer pool shows its new
 // size before it has it, so there the resize must have finished too, on two
-// reads in a row as it starts in the background.
-func (a *Adapter) await(ctx context.Context, name, value string) error {
+// reads in a row as it starts in the background. A failed resize ends the wait
+// at once. The status before the SET tells it from an earlier failure, which
+// stays until the next resize starts; its text ends with the time, in seconds.
+func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 	limit := applyDeadline
 	if name == bufferPool {
 		limit = resizeDeadline
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	finished := 0
+	finished, resized := 0, false
 	var chunk int64
 	if name == bufferPool {
 		chunk = a.poolChunk(ctx)
@@ -385,16 +409,22 @@ func (a *Adapter) await(ctx context.Context, name, value string) error {
 			return err
 		}
 		// The server may leave the pool a few chunks short.
-		ok, status := engine.Reached(live, value, chunk), ""
-		if ok && name == bufferPool {
-			if ok, status, err = a.resizeDone(ctx); err != nil {
+		ok, running, status := engine.Reached(live, value, chunk), false, ""
+		if name == bufferPool {
+			var done bool
+			if done, status, err = a.resizeDone(ctx); err != nil {
 				return err
 			}
-			if ok {
+			running, resized = !done, resized || !done
+			if strings.HasPrefix(status, poolResizeFailed) && (resized || status != before) {
+				return fmt.Errorf("%s: the server could not resize the buffer pool (%q); it reports %q instead of %s",
+					name, status, live, value)
+			}
+			if ok && done {
 				finished++
 				ok = finished >= 2
 			} else {
-				finished = 0
+				ok, finished = false, 0
 			}
 		}
 		if ok {
@@ -402,7 +432,7 @@ func (a *Adapter) await(ctx context.Context, name, value string) error {
 		}
 		select {
 		case <-ctx.Done():
-			if status != "" {
+			if running {
 				return fmt.Errorf("%s: the resize did not finish within %s (%q)", name, limit, status)
 			}
 			return fmt.Errorf("%s: the server reports %q instead of %s after %s", name, live, value, limit)

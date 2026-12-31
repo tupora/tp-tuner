@@ -238,7 +238,8 @@ func TestBufferPoolWaitsForTheResize(t *testing.T) {
 	fast(t)
 	ctx := context.Background()
 	v := vars()
-	v.resize = []string{"", "Resizing buffer pool from 134217728 to 268435456.", "Completed resizing buffer pool at x."}
+	// Before the SET, and before the resize has started.
+	v.resize = []string{"", "", "Resizing buffer pool from 134217728 to 268435456.", "Completed resizing buffer pool at x."}
 	a := adapter(v)
 	if err := a.Set(ctx, bufferPool, "268435456"); err != nil {
 		t.Fatal(err)
@@ -249,6 +250,54 @@ func TestBufferPoolWaitsForTheResize(t *testing.T) {
 	v.resize = []string{"Resizing buffer pool from a to b."}
 	if err := a.Set(ctx, bufferPool, "134217728"); err == nil || !strings.Contains(err.Error(), "did not finish") {
 		t.Errorf("an unfinished resize: %v", err)
+	}
+}
+
+// The text is that of buf_pool_resize() in storage/innobase/buf/buf0buf.cc of
+// MySQL 8.0 and 8.4; the time is as ut_sprintf_timestamp writes it. The server
+// then reports the size it reached, not the one asked for.
+func TestFailedResize(t *testing.T) {
+	fast(t)
+	resizeDeadline = time.Hour
+	ctx := context.Background()
+	const (
+		old    = "Resizing buffer pool failed, finished resizing at 261230 09:00:00."
+		failed = "Resizing buffer pool failed, finished resizing at 261231 10:00:00."
+	)
+	server := func(statuses ...string) (*variables, *Adapter) {
+		v := vars()
+		v.stuck, v.resize = true, statuses
+		return v, adapter(v)
+	}
+	for name, statuses := range map[string][]string{
+		"first failure":   {"", failed},
+		"after another":   {old, old, failed},
+		"seen running":    {failed, "Resizing hash tables.", failed},
+		"after a success": {"Completed resizing buffer pool at 261230 09:00:00.", failed},
+	} {
+		_, a := server(statuses...)
+		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := a.Set(bounded, bufferPool, "268435456")
+		if err == nil || !strings.Contains(err.Error(), "could not resize") || bounded.Err() != nil {
+			t.Errorf("%s: Set = %v", name, err)
+		}
+		cancel()
+	}
+
+	// It is over: the pool is not busy, and can be set back.
+	v, a := server(failed)
+	s, err := a.State(ctx, bufferPool)
+	if err != nil || s.Busy != "" || s.Problem != "" && strings.Contains(s.Problem, "in progress") {
+		t.Errorf("state = %+v, %v", s, err)
+	}
+	// An old failure does not fail a later change that the pool shows.
+	v.stuck = false
+	if err := a.Set(ctx, bufferPool, "268435456"); err != nil {
+		t.Errorf("Set after an old failure: %v", err)
+	}
+	// Nor one that needs no resize.
+	if err := a.Restore(ctx, bufferPool, engine.SettingState{Live: "268435456"}); err != nil {
+		t.Errorf("Restore after an old failure: %v", err)
 	}
 }
 

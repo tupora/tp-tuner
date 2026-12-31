@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -246,6 +247,24 @@ func TestLoadRefusesOthersWriting(t *testing.T) {
 		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Another user's directory or file could hold what that user chose. A test
+// cannot give a file away, so it runs as another user instead.
+func TestRefusesAnotherUsersFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes and owners say nothing there")
+	}
+	req, _, res := applied(t, fake.New())
+	current := currentUser
+	t.Cleanup(func() { currentUser = current })
+	currentUser = func() int { return os.Geteuid() + 1 }
+	if _, err := Load(req.Dir, res.ID); err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Errorf("load: %v", err)
+	}
+	if err := ensureDir(req.Dir); err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Errorf("write: %v", err)
 	}
 }
 

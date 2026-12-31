@@ -115,6 +115,10 @@ func DefaultDir() (string, error) {
 // nothing about who may write.
 var checkDir = checkOwnerOnlyWrite
 
+// currentUser is the effective user, who must own the rollback files. Replaced
+// in tests.
+var currentUser = os.Geteuid
+
 // ensureDir creates dir for its owner alone. A directory that others may write
 // to could hold planted rollback files.
 func ensureDir(dir string) error {

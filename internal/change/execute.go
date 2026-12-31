@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -412,6 +413,14 @@ func restoreAll(ctx context.Context, a engine.Adapter, r *Record, dir string, re
 	return nil
 }
 
+// between reports whether the number v is a, b, or lies between them.
+func between(v, a, b string) bool {
+	x, okX := new(big.Int).SetString(v, 10)
+	y, okY := new(big.Int).SetString(a, 10)
+	z, okZ := new(big.Int).SetString(b, 10)
+	return okX && okY && okZ && (x.Cmp(y) >= 0 && x.Cmp(z) <= 0 || x.Cmp(z) >= 0 && x.Cmp(y) <= 0)
+}
+
 // owned is what of the server's persisted settings a change may have written.
 // A planned setting was never touched.
 func owned(r *Record) engine.Owned {
@@ -454,9 +463,11 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	}
 	liveKnown := state.Is(c.New) || state.Is(c.PreviousLive)
 	persistedKnown := samePersisted(state.Persisted, c.PreviousPersisted) || samePersisted(state.Persisted, &c.New)
-	// A buffer pool resize can end anywhere, or not at all, while the value
-	// it was asked for stays persisted. That value says the setting is ours.
-	ours := c.Knob == bufferPool && samePersisted(state.Persisted, &c.New)
+	// A buffer pool resize can stop anywhere on its way, or not start, while
+	// the value it was asked for stays persisted. A size outside that way was
+	// set by someone else.
+	ours := c.Knob == bufferPool && samePersisted(state.Persisted, &c.New) &&
+		between(state.Live, c.PreviousLive, c.New)
 	if !ours && (!liveKnown || !persistedKnown) {
 		res.LeftAlone = append(res.LeftAlone, fmt.Sprintf("%s (%s; applied %q)", c.Knob, describe(state), c.New))
 		return nil

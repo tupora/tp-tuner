@@ -376,6 +376,34 @@ func TestRollbackOfTheBufferPool(t *testing.T) {
 	}
 }
 
+// With the applied value still persisted, a running size is ours only on the
+// way between the two, whichever way the change went.
+func TestRollbackOfAPoolSetToAnotherSize(t *testing.T) {
+	const gib4, gib8, gib16, gib32 = "4294967296", "8589934592", "17179869184", "34359738368"
+	for _, tt := range []struct {
+		name, previous, applied, live string
+		ours                          bool
+	}{
+		{"below a raise", gib8, gib16, gib4, false},
+		{"above a raise", gib8, gib16, gib32, false},
+		{"at the earlier end", gib8, gib16, gib8, true},
+		{"slightly short of the earlier one", gib8, gib16, "8573157376", true},
+		{"on the way down", gib16, gib8, "12884901888", true},
+		{"below a cut", gib16, gib8, gib4, false},
+		{"above a cut", gib16, gib8, gib32, false},
+	} {
+		a, r, dir := poolRecord(t, tt.live, tt.applied)
+		r.Changes[0].PreviousLive, r.Changes[0].New = tt.previous, tt.applied
+		res, err := Rollback(context.Background(), a, r, dir)
+		if tt.ours && (err != nil || len(res.Restored) != 1) {
+			t.Errorf("%s: %v, %+v", tt.name, err, res)
+		}
+		if !tt.ours && (err == nil || len(res.LeftAlone) != 1 || len(a.Calls) != 0) {
+			t.Errorf("%s: %v, %+v, calls %q", tt.name, err, res, a.Calls)
+		}
+	}
+}
+
 // A raise a configuration file may hold already is warned of, not refused.
 func TestReloadIsWarnedOf(t *testing.T) {
 	for reloaded, warned := range map[time.Duration]bool{time.Hour: true, 100 * time.Hour: false, 0: false} {

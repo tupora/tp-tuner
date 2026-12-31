@@ -47,6 +47,10 @@ type SettingState struct {
 	Chunk int64
 	// Busy says that the server is still putting a value into effect.
 	Busy string
+	// Unheld says why Live cannot be taken for what the server really holds, as
+	// it holds something else or does not say; empty otherwise. The setting is
+	// then not in any earlier state, whatever Live reads.
+	Unheld string
 }
 
 // Is reports whether the running value is value, as far as the server can make

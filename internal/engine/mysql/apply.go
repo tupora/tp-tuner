@@ -3,6 +3,7 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,11 @@ const (
 	persistedLoadSQL   = `SHOW GLOBAL VARIABLES WHERE Variable_name = 'persisted_globals_load'`
 	poolResizeStateSQL = `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_resize_status'`
 	grantsSQL          = `SHOW GRANTS`
+	// The frames the pool holds, which takes PROCESS to read.
+	poolHeldSQL = `SELECT SUM(POOL_SIZE) AS pages, @@GLOBAL.innodb_page_size AS page,
+@@GLOBAL.innodb_buffer_pool_chunk_size AS chunk, @@GLOBAL.innodb_buffer_pool_instances AS instances,
+IF(@@GLOBAL.large_pages, @@GLOBAL.large_page_size, 0) AS large_page
+FROM information_schema.INNODB_BUFFER_POOL_STATS`
 	// Computed by the server, free of its time zone.
 	storedAgeSQL = `SELECT VARIABLE_SOURCE AS source, UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP(SET_TIME) AS age
 FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
@@ -130,6 +136,8 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 		}
 		if !done {
 			s.Busy = fmt.Sprintf("a buffer pool resize is in progress (%q)", status)
+		} else {
+			s.Unheld = a.unheld(ctx, s.Live)
 		}
 	}
 	switch {
@@ -145,6 +153,8 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 			return s, err
 		}
 	}
+	// The running value of such a pool is not one that could be restored.
+	s.Problem = cmp.Or(s.Problem, s.Unheld)
 	return s, nil
 }
 
@@ -216,6 +226,137 @@ func (a *Adapter) poolChunk(ctx context.Context) int64 {
 		return 0
 	}
 	return n
+}
+
+// poolSize is what the pool really holds, and the steps it is sized in. The
+// variable, and Innodb_buffer_pool_pages_total which follows it, can read a
+// size the pool never reached: after a failed resize the server still has the
+// size asked for as its own, so setting that again writes the variable and
+// resizes nothing.
+type poolSize struct {
+	held, page, chunk, instances, largePage int64
+}
+
+func (a *Adapter) poolSize(ctx context.Context) (poolSize, error) {
+	row, err := a.one(ctx, poolHeldSQL)
+	if err != nil {
+		return poolSize{}, err
+	}
+	var n [5]int64
+	for i, column := range []string{"pages", "page", "chunk", "instances", "large_page"} {
+		v, ok := number(row[column])
+		if !ok {
+			return poolSize{}, fmt.Errorf("the server gives no %s", column)
+		}
+		n[i] = int64(v)
+	}
+	p := poolSize{held: n[0] * n[1], page: n[1], chunk: n[2], instances: n[3], largePage: n[4]}
+	if p.held <= 0 || p.page <= 0 || p.chunk <= p.page || p.instances <= 0 {
+		return poolSize{}, fmt.Errorf("the server gives impossible sizes: %v", n)
+	}
+	return p, nil
+}
+
+// matches reports whether a pool that holds this much can have the size the
+// variable reads. buf_chunk_init() in buf0buf.cc adds pages for the block
+// descriptors to each chunk and takes them out again, but may lose one page to
+// align the first frame, so a healthy pool is at most a page per chunk short
+// (measured: 8161 of 8192 pages with 1M chunks, 8190 with 32M). With chunks as
+// small as that, that allowance can also hide a resize that fell short by less
+// than a page per chunk. It may hold more: an allocation is rounded up to the
+// page size of the system, 64K at most, or to that of the large pages.
+func (p poolSize) matches(size int64) bool {
+	chunks := (size + p.chunk - 1) / p.chunk
+	short := size - p.held
+	return short <= chunks*p.page && -short <= chunks*max(p.largePage, 64<<10)
+}
+
+// size is the value to set so that the server takes the pool for what it
+// holds: the whole chunks held, rounded up as the server rounds, so that
+// setting it shrinks nothing.
+func (p poolSize) size() int64 {
+	step := p.chunk * p.instances
+	return (p.held/(p.chunk-p.page)*p.chunk + step - 1) / step * step
+}
+
+// unheld says why size, as the variable reads it, cannot be taken for what the
+// pool holds; empty when it can.
+func (a *Adapter) unheld(ctx context.Context, size string) string {
+	n, err := strconv.ParseInt(size, 10, 64)
+	if err != nil {
+		return ""
+	}
+	p, err := a.poolSize(ctx)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("the size the pool holds cannot be read (it takes PROCESS): %v", err)
+	case !p.matches(n):
+		return fmt.Sprintf("the pool holds %d bytes, not %d; setting %d again would not resize it, so restart "+
+			"the server or set another size first", p.held, n, n)
+	}
+	return ""
+}
+
+// beforeResize returns the resize status before a SET of the pool to target,
+// which tells an old failure from one of that SET. When the last resize failed,
+// or the pool does not hold what the variable reads, the server's own size may
+// be the target already, and that SET would do nothing. It is then first told
+// the size held, which makes its own size differ from the target. A run that
+// ends after this has changed neither the persisted value nor what is held.
+func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string, error) {
+	if name != bufferPool {
+		return "", nil
+	}
+	_, status, err := a.resizeDone(ctx)
+	if err != nil {
+		return "", err
+	}
+	live, err := a.live(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	now, errNow := strconv.ParseInt(live, 10, 64)
+	want, errWant := strconv.ParseInt(target, 10, 64)
+	p, err := a.poolSize(ctx)
+	// Without the size held there is nothing to tell the server, and await
+	// claims no success.
+	if err != nil || errNow != nil || errWant != nil || !resizeFailed(status) && p.matches(now) {
+		return status, nil
+	}
+	// A size past the target of a pool that is short of it would grow the pool
+	// further than asked.
+	size := p.size()
+	if size == want || size > want && p.held < want {
+		return status, nil
+	}
+	if err := a.set(ctx, "GLOBAL", name, strconv.FormatInt(size, 10)); err != nil {
+		return "", err
+	}
+	return a.settle(ctx, name)
+}
+
+// settle waits until no resize is running, on two reads in a row, and returns
+// the status it ended with, a failure or not.
+func (a *Adapter) settle(ctx context.Context, name string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, resizeDeadline)
+	defer cancel()
+	for finished := 0; ; {
+		done, status, err := a.resizeDone(ctx)
+		if err != nil {
+			return "", err
+		}
+		if finished++; !done {
+			finished = 0
+		}
+		if finished >= 2 {
+			return status, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("%s: the resize did not finish within %s (%q)", name, resizeDeadline, status)
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 // poolProblem says why the buffer pool cannot safely be changed right now.
@@ -326,7 +467,7 @@ func (a *Adapter) Set(ctx context.Context, name, value string) error {
 	if err := a.checkIOPair(ctx, name, value); err != nil {
 		return err
 	}
-	before, err := a.statusBefore(ctx, name)
+	before, err := a.beforeResize(ctx, name, value)
 	if err != nil {
 		return err
 	}
@@ -343,7 +484,11 @@ func (a *Adapter) Restore(ctx context.Context, name string, to engine.SettingSta
 	if err := a.checkIOPair(ctx, name, to.Live); err != nil {
 		return err
 	}
-	before, err := a.statusBefore(ctx, name)
+	first := to.Live
+	if to.Persisted != nil {
+		first = *to.Persisted
+	}
+	before, err := a.beforeResize(ctx, name, first)
 	if err != nil {
 		return err
 	}
@@ -394,16 +539,6 @@ func resizeFailed(status string) bool {
 	return strings.HasPrefix(status, poolResizeFailed) || status == poolSizeRefused
 }
 
-// statusBefore is the resize status before a SET, to tell an old failure from
-// one of that SET. It is empty for other variables.
-func (a *Adapter) statusBefore(ctx context.Context, name string) (string, error) {
-	if name != bufferPool {
-		return "", nil
-	}
-	_, status, err := a.resizeDone(ctx)
-	return status, err
-}
-
 // await polls until the variable has the value. The buffer pool shows its new
 // size before it has it, so there the resize must have finished too, on two
 // reads in a row as it starts in the background. A failed resize ends the wait
@@ -439,8 +574,12 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 			// A failure in the words of before may yet be replaced.
 			late := !engine.Reached(live, value, chunk) && time.Since(began) >= resizeGrace
 			if resizeFailed(status) && (resized || status != before || late) {
-				return fmt.Errorf("%s: the server could not resize the buffer pool (%q); it reports %q instead of %s",
+				reason := fmt.Sprintf("%s: the server could not resize the buffer pool (%q); it reports %q instead of %s",
 					name, status, live, value)
+				if why := a.unheld(ctx, live); why != "" {
+					reason += ", and " + why
+				}
+				return errors.New(reason)
 			}
 			if ok && done {
 				finished++
@@ -450,6 +589,12 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 			}
 		}
 		if ok {
+			// The variable is what was asked for, not what the pool holds.
+			if name == bufferPool {
+				if why := a.unheld(ctx, live); why != "" {
+					return fmt.Errorf("%s: the server reports %s, but %s", name, live, why)
+				}
+			}
 			return nil
 		}
 		select {

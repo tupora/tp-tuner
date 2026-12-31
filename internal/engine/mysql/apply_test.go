@@ -3,6 +3,7 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/engine"
@@ -40,6 +43,64 @@ type variables struct {
 	short             int    // what SET leaves the running value below the one asked for
 	stopAt            string // the size a resize of the pool fails at
 	onStatus          func(status string)
+	pool              *poolModel // nil for a pool that holds what the variable reads
+}
+
+// poolModel keeps apart what a server does with the buffer pool: the size it
+// takes for its own, what the pool holds, and what the variable reads, which
+// stays in variables.global. See innodb_buffer_pool_size_validate() and
+// buf_pool_resize().
+type poolModel struct {
+	requested, held  int64
+	chunk, instances int64   // 128M and one when zero
+	lost             int64   // pages each chunk is short of
+	fail             []int64 // what the next resizes that grow stop at, 0 for none
+	sizes            int     // SETs seen
+}
+
+const poolPage = 16 << 10
+
+func (v *variables) poolRow() map[string]any {
+	p := v.pool
+	if p == nil {
+		p = &poolModel{}
+		p.held, _ = strconv.ParseInt(v.global[bufferPool], 10, 64)
+	}
+	chunk, instances := cmp.Or(p.chunk, 128<<20), cmp.Or(p.instances, 1)
+	chunks := (p.held + chunk - 1) / chunk
+	return map[string]any{
+		"pages": p.held/poolPage - p.lost*chunks, "page": int64(poolPage),
+		"chunk": chunk, "instances": instances, "large_page": int64(0),
+	}
+}
+
+// resizePool is what a SET of the pool does. A size the server already takes
+// for its own is written to the variable, and nothing else happens.
+func (v *variables) resizePool(value string) {
+	p := v.pool
+	n, _ := strconv.ParseInt(value, 10, 64)
+	step := cmp.Or(p.chunk, 128<<20) * cmp.Or(p.instances, 1)
+	align := func(size int64) int64 { return (size + step - 1) / step * step }
+	n = align(n)
+	v.global[bufferPool] = strconv.FormatInt(n, 10)
+	p.sizes++
+	if n == p.requested {
+		v.resize = []string{fmt.Sprintf("Size did not change (old size = new size = %d. Nothing to do.", n)}
+		return
+	}
+	p.requested = n
+	stop := int64(0)
+	if n > p.held && len(p.fail) > 0 {
+		stop, p.fail = p.fail[0], p.fail[1:]
+	}
+	if stop == 0 {
+		p.held = n
+		v.resize = []string{fmt.Sprintf("Completed resizing buffer pool at 261231 11:00:%02d.", p.sizes)}
+		return
+	}
+	p.held = stop
+	v.global[bufferPool] = strconv.FormatInt(align(stop), 10)
+	v.resize = []string{fmt.Sprintf("%s261231 11:00:%02d.", poolResizeFailed, p.sizes)}
 }
 
 var setRE = regexp.MustCompile("^SET (PERSIST|GLOBAL) `([a-z_]+)` = ([0-9]+)$")
@@ -66,6 +127,8 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 		return rows{variable("Uptime", v.uptime)}, nil
 	case q == persistedReadSQL:
 		return rows{}, nil
+	case q == poolHeldSQL:
+		return rows{v.poolRow()}, nil
 	case q == grantsSQL:
 		return rows{{"Grants for t@%": v.grants}}, nil
 	case q == poolResizeStateSQL:
@@ -85,6 +148,10 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 	if m := setRE.FindStringSubmatch(q); m != nil {
 		if m[1] == "PERSIST" {
 			v.persisted[m[2]] = m[3]
+		}
+		if m[2] == bufferPool && v.pool != nil {
+			v.resizePool(m[3])
+			return nil, nil
 		}
 		if !v.stuck {
 			n, _ := strconv.Atoi(m[3])
@@ -299,6 +366,8 @@ func TestFailedResize(t *testing.T) {
 	const (
 		old    = "Resizing buffer pool failed, finished resizing at 261230 09:00:00."
 		failed = "Resizing buffer pool failed, finished resizing at 261231 10:00:00."
+		// What the SET that goes before one after a failure ends with.
+		unchanged = "Size did not change (old size = new size = 134217728. Nothing to do."
 	)
 	server := func(statuses ...string) (*variables, *Adapter) {
 		v := vars()
@@ -307,8 +376,8 @@ func TestFailedResize(t *testing.T) {
 	}
 	for name, statuses := range map[string][]string{
 		"first failure":   {"", failed},
-		"after another":   {old, old, failed},
-		"seen running":    {failed, "Resizing hash tables.", failed},
+		"after another":   {old, unchanged, unchanged, failed},
+		"seen running":    {failed, unchanged, unchanged, "Resizing hash tables.", failed},
 		"after a success": {"Completed resizing buffer pool at 261230 09:00:00.", failed},
 	} {
 		_, a := server(statuses...)
@@ -464,5 +533,249 @@ func TestPreflight(t *testing.T) {
 	v.global["persisted_globals_load"] = "OFF"
 	if err := adapter(v).Preflight(ctx); err == nil || !strings.Contains(err.Error(), "persisted_globals_load") {
 		t.Errorf("Preflight = %v", err)
+	}
+}
+
+const (
+	pool2G = "2147483648"
+	pool3G = "3221225472"
+	pool4G = "4294967296"
+	gib    = 1 << 30
+)
+
+func setPool(scope, value string) string {
+	return "SET " + scope + " `" + bufferPool + "` = " + value
+}
+
+// pooled is a server whose pool is modelled: it takes requested for its own
+// size, holds held, and its variable reads shown.
+func pooled(shown string, requested, held int64) *variables {
+	v := vars()
+	v.global[bufferPool] = shown
+	v.pool = &poolModel{requested: requested, held: held, lost: 1}
+	return v
+}
+
+// rollbackOfPool is a rollback of a change that lowered the pool from 4 GiB to
+// 2 GiB, with nothing persisted before.
+func rollbackOfPool(t *testing.T, v *variables) func() (change.Restored, error) {
+	t.Helper()
+	const id = "20260102T150405Z-0a1b2c3d4e5f"
+	dir := filepath.Join(t.TempDir(), "changes")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"format":1,"id":"` + id + `","target":"prod","engine":"mysql","server_version":"8.4.3",` +
+		`"created":"2026-01-02T15:04:05Z","server":{"id":"1","endpoint":"h:1","role":"primary","instance":""},` +
+		`"changes":[{"knob":"` + bufferPool + `","previous_live":"` + pool4G + `","previous_persisted":null,` +
+		`"new":"` + pool2G + `","status":"applied"}]}`
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() (change.Restored, error) {
+		r, err := change.Load(dir, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return change.Rollback(context.Background(), adapter(v), r, dir)
+	}
+}
+
+// restoredPool fails the test unless the run restored a pool that holds 4 GiB.
+func restoredPool(t *testing.T, v *variables, res change.Restored, err error) {
+	t.Helper()
+	_, persisted := v.persisted[bufferPool]
+	if err != nil || len(res.Restored) != 1 || v.pool.held != 4*gib || v.global[bufferPool] != pool4G || persisted {
+		t.Errorf("Rollback = %+v, %v; held %d, variable %s, persisted %v", res, err, v.pool.held,
+			v.global[bufferPool], v.persisted)
+	}
+}
+
+// A resize that stops at 3 GiB leaves the server taking 4 GiB for its own, so
+// that setting 4 GiB again writes the variable and nothing else.
+func TestPoolRestoreRunAgainReallyResizes(t *testing.T) {
+	fast(t)
+	v := pooled(pool2G, 2*gib, 2*gib)
+	v.persisted[bufferPool] = pool2G
+	v.pool.fail = []int64{3 * gib, 3 * gib}
+	rollback := rollbackOfPool(t, v)
+	for _, run := range []string{"first", "second"} {
+		v.ran = nil
+		res, err := rollback()
+		if err == nil || !strings.Contains(err.Error(), "could not resize") || len(res.Restored) != 0 {
+			t.Fatalf("%s run: %+v, %v", run, res, err)
+		}
+		if v.pool.held != 3*gib || v.global[bufferPool] != pool3G {
+			t.Fatalf("%s run: held %d, variable %s", run, v.pool.held, v.global[bufferPool])
+		}
+	}
+	if want := []string{setPool("GLOBAL", pool3G), setPool("GLOBAL", pool4G),
+		"RESET PERSIST IF EXISTS `" + bufferPool + "`"}; !slices.Equal(v.ran, want) {
+		t.Errorf("the second run ran %q", v.ran)
+	}
+	res, err := rollback()
+	restoredPool(t, v, res, err)
+}
+
+func TestPoolRestoreEndedAfterTellingTheSizeHeld(t *testing.T) {
+	fast(t)
+	v := pooled(pool2G, 2*gib, 2*gib)
+	v.persisted[bufferPool] = pool2G
+	v.pool.fail = []int64{3 * gib}
+	rollback := rollbackOfPool(t, v)
+	if _, err := rollback(); err == nil {
+		t.Fatal("the first run did not fail")
+	}
+	v.fail[setPool("GLOBAL", pool4G)] = errors.New("lost")
+	if _, err := rollback(); err == nil || v.pool.requested != 3*gib || v.pool.held != 3*gib {
+		t.Fatalf("second run: %v, requested %d, held %d", err, v.pool.requested, v.pool.held)
+	}
+	clear(v.fail)
+	res, err := rollback()
+	restoredPool(t, v, res, err)
+}
+
+// Someone else set 4 GiB twice after a resize to it had stopped at 3 GiB.
+func TestPoolVariableThePoolDoesNotHold(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	phantom := func() *variables {
+		v := pooled(pool4G, 4*gib, 3*gib)
+		v.persisted[bufferPool] = pool2G
+		v.resize = []string{"Size did not change (old size = new size = " + pool4G + ". Nothing to do."}
+		return v
+	}
+
+	v := phantom()
+	delete(v.persisted, bufferPool)
+	v.grants = "GRANT PERSIST_RO_VARIABLES_ADMIN ON *.* TO `t`@`%`"
+	s, err := adapter(v).State(ctx, bufferPool)
+	if err != nil || !strings.Contains(s.Unheld, "holds 3220832256") || s.Problem != s.Unheld {
+		t.Errorf("State = %+v, %v", s, err)
+	}
+
+	// The variable reads the earlier value, which the pool does not have.
+	v = phantom()
+	res, err := rollbackOfPool(t, v)()
+	restoredPool(t, v, res, err)
+
+	v = phantom()
+	if err := adapter(v).Set(ctx, bufferPool, pool4G); err != nil || v.pool.held != 4*gib {
+		t.Errorf("Set = %v, held %d", err, v.pool.held)
+	}
+}
+
+// A rollback that stopped at 3 GiB has removed the persisted entry, so that the
+// server reads as before the change once someone sets 4 GiB again.
+func TestPoolRestoreNotTakenForDone(t *testing.T) {
+	fast(t)
+	v := pooled(pool2G, 2*gib, 2*gib)
+	v.persisted[bufferPool] = pool2G
+	v.pool.fail = []int64{3 * gib}
+	rollback := rollbackOfPool(t, v)
+	if _, err := rollback(); err == nil {
+		t.Fatal("the first run did not fail")
+	}
+	v.resizePool(pool4G)
+	res, err := rollback()
+	restoredPool(t, v, res, err)
+}
+
+func TestPoolShrinkThatDidNotHappen(t *testing.T) {
+	fast(t)
+	v := pooled(pool2G, 2*gib, 3*gib)
+	if err := adapter(v).Set(context.Background(), bufferPool, pool2G); err != nil || v.pool.held != 2*gib {
+		t.Errorf("Set = %v, held %d", err, v.pool.held)
+	}
+	if want := []string{setPool("GLOBAL", pool3G), setPool("PERSIST", pool2G)}; !slices.Equal(v.ran, want) {
+		t.Errorf("ran %q", v.ran)
+	}
+}
+
+// A healthy pool is a little short of the variable, and is told nothing before
+// its SET.
+func TestPoolHealthy(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	for name, chunk := range map[string]int64{"1M chunks": 1 << 20, "128M chunks": 128 << 20} {
+		v := pooled("134217728", 128<<20, 128<<20)
+		v.pool.chunk = chunk
+		a := adapter(v)
+		if err := a.Set(ctx, bufferPool, "268435456"); err != nil {
+			t.Errorf("%s: Set = %v", name, err)
+		}
+		if err := a.Restore(ctx, bufferPool, engine.SettingState{Live: "134217728"}); err != nil {
+			t.Errorf("%s: Restore = %v", name, err)
+		}
+		want := []string{setPool("PERSIST", "268435456"), setPool("GLOBAL", "134217728"),
+			"RESET PERSIST IF EXISTS `" + bufferPool + "`"}
+		if !slices.Equal(v.ran, want) {
+			t.Errorf("%s: ran %q", name, v.ran)
+		}
+		if s, err := a.State(ctx, bufferPool); err != nil || s.Unheld != "" {
+			t.Errorf("%s: State = %+v, %v", name, s, err)
+		}
+	}
+}
+
+// The pages and sizes are those measured on MySQL 8.0.46 and 8.4.13.
+func TestPoolSizeMatches(t *testing.T) {
+	for name, tt := range map[string]struct {
+		pages, chunk, largePage, size int64
+		want                          bool
+	}{
+		"1M chunks, healthy":            {pages: 8161, chunk: 1 << 20, size: 128 << 20, want: true},
+		"1M chunks, healthy at 256M":    {pages: 16320, chunk: 1 << 20, size: 256 << 20, want: true},
+		"32M chunks, healthy":           {pages: 8190, chunk: 32 << 20, size: 128 << 20, want: true},
+		"the failed resize as it reads": {pages: 14216, chunk: 1 << 20, size: 233832448, want: true},
+		"and the same size set again":   {pages: 14216, chunk: 1 << 20, size: 512 << 20},
+		"one 32M chunk missing":         {pages: 6144, chunk: 32 << 20, size: 128 << 20},
+		"more held than asked":          {pages: 16384, chunk: 32 << 20, size: 128 << 20},
+		"rounded up to large pages":     {pages: 8300, chunk: 128 << 20, largePage: 2 << 20, size: 128 << 20, want: true},
+		"the same without large pages":  {pages: 8300, chunk: 128 << 20, size: 128 << 20},
+	} {
+		p := poolSize{held: tt.pages * poolPage, page: poolPage, chunk: tt.chunk, instances: 1, largePage: tt.largePage}
+		if got := p.matches(tt.size); got != tt.want {
+			t.Errorf("%s: matches = %v", name, got)
+		}
+	}
+}
+
+// Without PROCESS nothing tells what the pool holds, so nothing is a success.
+func TestPoolSizeUnreadable(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	v := pooled(pool4G, 4*gib, 4*gib)
+	v.persisted[bufferPool] = pool4G
+	v.fail[poolHeldSQL] = &mysqldriver.MySQLError{Number: 1227, Message: "Access denied"}
+	a := adapter(v)
+	s, err := a.State(ctx, bufferPool)
+	if err != nil || !strings.Contains(s.Problem, "PROCESS") || s.Problem != s.Unheld {
+		t.Errorf("State = %+v, %v", s, err)
+	}
+	if err := a.Set(ctx, bufferPool, pool4G); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		t.Errorf("Set = %v", err)
+	}
+	// The variable reads the earlier value, and that is not enough.
+	delete(v.persisted, bufferPool)
+	res, err := rollbackOfPool(t, v)()
+	if err == nil || len(res.Already)+len(res.Restored) != 0 {
+		t.Errorf("Rollback = %+v, %v", res, err)
+	}
+}
+
+// With several instances the size held can round up to the size asked for, and
+// then no size that shrinks nothing differs from it.
+func TestPoolShortByLessThanAStep(t *testing.T) {
+	fast(t)
+	const eight = "8589934592"
+	v := pooled(eight, 8*gib, 8*gib-4*128<<20)
+	v.pool.instances = 8
+	err := adapter(v).Set(context.Background(), bufferPool, eight)
+	if err == nil || !strings.Contains(err.Error(), "the pool holds 8052080640 bytes, not "+eight) {
+		t.Errorf("Set = %v", err)
+	}
+	if want := []string{setPool("PERSIST", eight)}; !slices.Equal(v.ran, want) {
+		t.Errorf("ran %q", v.ran)
 	}
 }

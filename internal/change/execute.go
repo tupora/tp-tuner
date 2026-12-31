@@ -323,6 +323,9 @@ func describe(s engine.SettingState) string {
 	if s.Persisted != nil {
 		persisted = fmt.Sprintf("%q", *s.Persisted)
 	}
+	if s.Unheld != "" {
+		persisted += "; " + s.Unheld
+	}
 	return fmt.Sprintf("running %q, persisted %s", s.Live, persisted)
 }
 
@@ -448,7 +451,7 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 		return fmt.Errorf("%s; run the rollback again once it has finished", state.Busy)
 	}
 	original := func(s engine.SettingState) bool {
-		return s.Is(c.PreviousLive) && samePersisted(s.Persisted, c.PreviousPersisted)
+		return s.Unheld == "" && s.Is(c.PreviousLive) && samePersisted(s.Persisted, c.PreviousPersisted)
 	}
 	done := func(list *[]string) {
 		*list = append(*list, c.Knob)

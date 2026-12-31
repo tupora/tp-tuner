@@ -385,7 +385,7 @@ func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Res
 			strings.Join(res.Conflicting, "; ")))
 	}
 	if len(res.unsaved) > 0 {
-		errs = append(errs, fmt.Errorf("restored on the server, but the rollback file could not be updated: %w",
+		errs = append(errs, fmt.Errorf("the rollback file could not be updated: %w",
 			errors.Join(res.unsaved...)))
 	}
 	return res, errors.Join(errs...)
@@ -467,10 +467,12 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	liveKnown := state.Is(c.New) || state.Is(c.PreviousLive)
 	persistedKnown := samePersisted(state.Persisted, c.PreviousPersisted) || samePersisted(state.Persisted, &c.New)
 	// A buffer pool resize can stop anywhere on its way, or not start, while
-	// the value it was asked for stays persisted. A size outside that way was
-	// set by someone else.
-	ours := c.Knob == bufferPool && samePersisted(state.Persisted, &c.New) &&
-		between(state.Live, c.PreviousLive, c.New)
+	// the value it was asked for stays persisted, and so can the resize of a
+	// restore that has put the earlier persisted value back. A size outside
+	// that way was set by someone else.
+	ours := c.Knob == bufferPool && between(state.Live, c.PreviousLive, c.New) &&
+		(samePersisted(state.Persisted, &c.New) ||
+			c.RestoreBegun && samePersisted(state.Persisted, c.PreviousPersisted))
 	if !ours && (!liveKnown || !persistedKnown) {
 		res.LeftAlone = append(res.LeftAlone, fmt.Sprintf("%s (%s; applied %q)", c.Knob, describe(state), c.New))
 		return nil
@@ -484,12 +486,26 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	if warning != "" && !slices.Contains(res.Warnings, warning) {
 		res.Warnings = append(res.Warnings, warning)
 	}
+	// Saved before the server is touched, so that a run that ends part way can
+	// be repeated. A file that cannot be written does not stop the restore.
+	begun := c.RestoreBegun
+	mark := func(on bool) {
+		if c.Knob != bufferPool || c.RestoreBegun == on {
+			return
+		}
+		c.RestoreBegun = on
+		if err := r.save(dir); err != nil {
+			res.unsaved = append(res.unsaved, fmt.Errorf("%s: %w", c.Knob, err))
+		}
+	}
+	mark(true)
 	err = a.Restore(ctx, c.Knob, engine.SettingState{Live: c.PreviousLive, Persisted: c.PreviousPersisted})
 	after, stateErr := a.State(ctx, c.Knob)
 	var coupled engine.CoupledError
 	switch {
 	case errors.As(err, &coupled):
 		// Nothing was changed; the other settings can still be restored.
+		mark(begun)
 		res.Conflicting = append(res.Conflicting, fmt.Sprintf("%s (%s)", c.Knob, coupled.Reason))
 		return nil
 	case stateErr != nil:

@@ -468,6 +468,134 @@ func TestRollbackOfAPoolSetToAnotherSize(t *testing.T) {
 	}
 }
 
+// decreaseRecord is a pool lowered from 4 GiB to 2 GiB whose persisted value
+// is back at previousPersisted, nil for none, while it runs at live.
+func decreaseRecord(t *testing.T, live string, previousPersisted *string) (*fake.Adapter, *Record, string) {
+	t.Helper()
+	a, r, dir := poolRecord(t, live, "")
+	r.Changes[0].PreviousLive, r.Changes[0].New = "4294967296", "2147483648"
+	r.Changes[0].PreviousPersisted = previousPersisted
+	a.Persisted = map[string]string{}
+	if previousPersisted != nil {
+		a.Persisted[pool] = *previousPersisted
+	}
+	r.Target, r.Server.ID = "prod", "1"
+	if err := r.save(dir); err != nil {
+		t.Fatal(err)
+	}
+	return a, r, dir
+}
+
+// Once a restore has begun, the earlier persisted value may be back while the
+// pool is still on its way. Only then is a size between the two ours.
+func TestRollbackOfAPoolWhoseRestoreBegan(t *testing.T) {
+	const gib1, gib2, gib3, gib4, gib5 = "1073741824", "2147483648", "3221225472", "4294967296", "5368709120"
+	earlier := gib4
+	for name, previous := range map[string]*string{"with a persisted value": &earlier, "without one": nil} {
+		for _, tt := range []struct {
+			live, persisted string // persisted "" is the earlier state
+			begun           bool
+			want            string
+		}{
+			{gib3, "", true, "restored"},
+			{gib2, "", true, "restored"},
+			{gib4, "", true, "already"},
+			{gib3, "", false, "left alone"},
+			{gib1, "", true, "left alone"},
+			{gib5, "", true, "left alone"},
+			{gib3, gib3, true, "left alone"},
+		} {
+			a, r, dir := decreaseRecord(t, tt.live, previous)
+			r.Changes[0].RestoreBegun = tt.begun
+			if tt.persisted != "" {
+				a.Persisted[pool] = tt.persisted
+			}
+			res, err := Rollback(context.Background(), a, r, dir)
+			got := "left alone"
+			switch {
+			case len(res.Restored) == 1:
+				got = "restored"
+			case len(res.Already) == 1:
+				got = "already"
+			}
+			if got != tt.want || (err == nil) == (tt.want == "left alone") ||
+				tt.want != "restored" && len(a.Calls) != 0 {
+				t.Errorf("%s, %+v: %s, %v", name, tt, got, err)
+			}
+		}
+	}
+}
+
+// restoreSpy looks at the rollback file as the first statement is sent.
+type restoreSpy struct {
+	*fake.Adapter
+	before func()
+}
+
+func (s restoreSpy) Restore(ctx context.Context, name string, to engine.SettingState) error {
+	s.before()
+	return s.Adapter.Restore(ctx, name, to)
+}
+
+func TestRestoreMarker(t *testing.T) {
+	ctx := context.Background()
+	const gib2 = "2147483648"
+	load := func(dir, id string) Entry {
+		t.Helper()
+		r, err := Load(dir, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Changes[0]
+	}
+
+	// Saved before the server is touched, and kept when the restore fails.
+	a, r, dir := decreaseRecord(t, gib2, nil)
+	a.Persisted[pool] = gib2
+	a.RestoreErr = map[string]error{pool: errors.New("boom")}
+	if load(dir, r.ID).RestoreBegun {
+		t.Error("a marker before the rollback")
+	}
+	seen := false
+	spy := restoreSpy{a, func() { seen = load(dir, r.ID).RestoreBegun }}
+	if _, err := Rollback(ctx, spy, r, dir); err == nil || !seen || !load(dir, r.ID).RestoreBegun {
+		t.Errorf("failed restore: %v, marked %t before", err, seen)
+	}
+
+	// A refusal that changed nothing leaves none.
+	a, r, dir = decreaseRecord(t, gib2, nil)
+	a.Persisted[pool] = gib2
+	a.RestoreErr = map[string]error{pool: engine.CoupledError{Reason: "x"}}
+	if _, err := Rollback(ctx, a, r, dir); err == nil || load(dir, r.ID).RestoreBegun {
+		t.Errorf("refused restore: %v, %+v", err, load(dir, r.ID))
+	}
+
+	// A record that stays open ends cleanly when it is run again.
+	a, r, dir = decreaseRecord(t, gib2, nil)
+	a.Persisted[pool] = gib2
+	r.KeepOpen = true
+	if res, err := Rollback(ctx, a, r, dir); err != nil || len(res.Restored) != 1 {
+		t.Fatalf("keep open: %v, %+v", err, res)
+	}
+	if res, err := Rollback(ctx, a, r, dir); err != nil || len(res.Already) != 1 ||
+		load(dir, r.ID).Status != StatusApplied {
+		t.Errorf("keep open again: %v, %+v", err, res)
+	}
+
+	// A marker that cannot be saved does not stop the restore.
+	a, r, dir = decreaseRecord(t, gib2, nil)
+	a.Persisted[pool] = gib2
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	res, err := Rollback(ctx, a, r, dir)
+	if len(res.Restored) != 1 || err == nil || !strings.Contains(err.Error(), "could not be updated") ||
+		len(res.unsaved) != 2 {
+		t.Errorf("unsaved marker: %v, %+v", err, res)
+	}
+}
+
 // A raise a configuration file may hold already is warned of, not refused.
 func TestReloadIsWarnedOf(t *testing.T) {
 	for reloaded, warned := range map[time.Duration]bool{time.Hour: true, 100 * time.Hour: false, 0: false} {

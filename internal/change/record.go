@@ -48,6 +48,10 @@ type Entry struct {
 	PreviousPersisted *string `json:"previous_persisted"`
 	New               string  `json:"new"`
 	Status            Status  `json:"status"`
+	// RestoreBegun is saved before a rollback sends the first statement that
+	// restores the buffer pool, after which it can be found anywhere between
+	// the two sizes with the earlier persisted value back in place.
+	RestoreBegun bool `json:"restore_begun,omitempty"`
 }
 
 // Server is the engine.Identity of the changed server.

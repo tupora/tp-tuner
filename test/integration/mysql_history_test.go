@@ -204,8 +204,8 @@ func hold(ctx context.Context, t *testing.T, server mysqlServer, sessions int) (
 func TestMySQLThreadCacheHeldAndChurn(t *testing.T) {
 	t.Parallel()
 	const knob = "thread_cache_size"
-	// Twice as many held threads as two runs could take off by their peaks
-	// would still outnumber those the short connections create.
+	// Enough that taking off the peak once for each of the two runs would leave
+	// nothing of the threads the short connections create.
 	const held = 200
 	for _, image := range mysqlImages {
 		t.Run(image, func(t *testing.T) {
@@ -223,6 +223,9 @@ func TestMySQLThreadCacheHeldAndChurn(t *testing.T) {
 			}
 
 			release()
+			// A restart moves the server start by at least the uptime, and
+			// within 5 seconds it counts as a statistics reset.
+			waitUptimeAtLeast(ctx, t, server.root(ctx, t), 15)
 			restart(ctx, t, server)
 			// Docker maps another port.
 			address.point(ctx, t, server)

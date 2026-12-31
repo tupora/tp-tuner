@@ -1,6 +1,6 @@
 # tp-tuner
 
-A command-line tool that analyzes a running PostgreSQL or MySQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. It connects in read-only mode and never changes the server.
+A command-line tool that analyzes a running PostgreSQL or MySQL server and recommends configuration changes, with the evidence, confidence and risk behind each one. Its sessions are read-only, and it changes a server only when you run `apply --yes` or `rollback`.
 
 ## Status
 
@@ -10,17 +10,17 @@ tp-tuner is in early development and has no release yet. It analyzes PostgreSQL 
 |---|---|
 | `tp-tuner inspect <target>` | Check connectivity, version, topology, managed service and privileges |
 | `tp-tuner recommend <target>` | Analyze the server and print recommendations |
+| `tp-tuner diff <target>` | Show current against recommended values |
+| `tp-tuner apply <target>` | Apply recommendations; a dry run unless `--yes` |
+| `tp-tuner rollback <change-id>` | Restore the values recorded before an apply |
 | `tp-tuner collect <target>` | Save metric snapshots to a local store |
 | `tp-tuner snapshots <target>` | List the stored snapshots |
 | `tp-tuner knobs list --engine <engine>` | List the settings that tp-tuner knows, for `postgres` or `mysql` |
 | `tp-tuner version` | Print the version |
 
-Planned, and not available yet:
+Planned, and not available yet: ClickHouse, MongoDB and Elasticsearch support.
 
-- ClickHouse, MongoDB and Elasticsearch support
-- the `diff`, `apply` and `rollback` commands
-
-The [v1 spec](docs/SPEC.md) describes the full plan, including these features.
+The [v1 spec](docs/SPEC.md) describes the full plan, including these engines.
 
 ## Targets
 
@@ -58,7 +58,7 @@ targets:
 - `prefer` uses TLS if the server offers it, without verifying the certificate.
 - `disable` opts out of TLS.
 
-The session is read-only. A least-privilege user needs these grants:
+The session is read-only, which does not prevent `apply` and `rollback` from changing global settings. To analyze only, a least-privilege user needs these grants; see [Privileges](#privileges) for the rest:
 
 ```sql
 GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'tuner'@'%';
@@ -67,6 +67,103 @@ GRANT SELECT ON sys.* TO 'tuner'@'%';
 ```
 
 When `performance_schema` is OFF, statement digests, wait summaries, redo log files and `sys` views are not read, and tp-tuner says how to turn it on.
+
+## Apply and roll back
+
+```sh
+tp-tuner diff prod --ram 16GB --cpus 4 --storage ssd          # current beside recommended
+tp-tuner apply prod --ram 16GB --cpus 4 --storage ssd         # dry run
+tp-tuner apply prod --ram 16GB --cpus 4 --storage ssd --yes   # change the server
+tp-tuner rollback <change-id>                                 # put the earlier values back
+```
+
+`diff` and `apply` take the analysis flags of `recommend`, without `--format`. Without `--yes`, `apply` only reads: it prints the statements it would run, the config fragment it would write and what it refuses and why, and changes nothing on the server or on your machine. `rollback` acts at once; it has no `--yes`.
+
+Read the dry run first. It shows the confidence, risk, reason and notes of each recommendation, the server's role, what `--yes` would skip or refuse and why, and the command that does what it showed.
+
+### What is skipped or refused unless a flag says otherwise
+
+- Advice of low confidence, which is all of it on a server that has run for less than 24 hours, unless `--allow-low-confidence` is given. It is left out before the memory budget, and out of the config fragment too. The flag lifts nothing else; where another reason applies as well, that one is shown.
+- Without `--ram`: every increase of a memory setting, and every change that rests on the RAM of the host. Without `--cpus`: every change that rests on its CPU count. Detected values are those of the machine tp-tuner runs on, which through a tunnel, a virtual machine or a published port is not the database host. `recommend` and `diff` use them as before.
+- Everything, the fragment included, when the server is a replica or its role is unknown, unless `--allow-replica` is given.
+- An increase of a setting that was set before, when a counter behind the advice began before that may have been, or either time is unknown: the same activity would raise it twice. Set before means: it has a persisted entry, or, on MySQL, it was set at runtime, `SET GLOBAL` included. MySQL may also move that time at a `SET SESSION`, so a session that sets the variable may hold the advice back. For a value that is not persisted, a time no later than about a minute after the start counts as the start, not as a change. A persisted value with such a time has been in place since the start: the counters of a live read pass, and stored samples are compared with the time itself, so samples from before it hold the advice back. Where `performance_schema.variables_info` cannot be read, no setting is raised on counters. Run `tp-tuner collect` after the change and use `--source snapshots` with a window that starts after it. The time is that of `postgresql.auto.conf` on PostgreSQL, and the variable's `SET_TIME` on MySQL. MySQL's `table_open_cache`, `thread_cache_size`, `tmp_table_size` and `max_heap_table_size` are judged by their own rules instead; a raise of one that was set before is held back only when its time cannot be read. PostgreSQL's database counters are sums over all databases, so for them the counting began with the earliest reset among the databases with activity, and is unknown when one of them was never reset. From PostgreSQL 15 a database has no reset time until `pg_stat_reset()` is run in it, `template1` included, so there a repeat raise of `work_mem` or `autovacuum_vacuum_cost_limit` on a live read is normally held back: use `--source snapshots`. One limit: resetting the statistics of a single table or function (`pg_stat_reset_single_table_counters`, `pg_stat_reset_single_function_counters`) moves the database's `stats_reset` too, while its other counters go on. A raise can then repeat on older counters. A configuration file edited so that it keeps an old modification time is not detected. PostgreSQL also gives no time per setting for values from other configuration files, only when the files were last loaded, which every reload moves, tp-tuner's own included. `apply` does not refuse the raise of such a value: when the files were loaded after the counting began, it warns, and you have to check that the value was not already raised there. A later reload can hide an earlier one. On MySQL a value of an option file or the command line is read at the start only, so the warning comes when the counting, as of stored samples, began before the server last started.
+- With `--source snapshots` or `prometheus`: everything, when the newest sample is older than the larger of 1 hour and twice the usual sampling interval, and never more than 24 hours. Its age is shown.
+- With `--source prometheus`: everything, unless `--confirm-selector` repeats the configured selector exactly; the dry run prints it. On MySQL, if any sample the analysis rests on, the one just before the window included, names a `server_id` other than the connected server's, nothing is applied, whatever is confirmed; the message suggests a `--window` that starts after the switch. So does a window in which some samples name the connected server's `server_id` and others name none, as a sample without one cannot be told from another server's: use a `--window` that holds only samples that name it, or fix the exporter. If no sample names one, and always on PostgreSQL, the server behind the selector cannot be verified, and `apply` says so.
+
+For `max_connections`, `max_worker_processes`, `max_wal_senders`, `max_prepared_transactions` and `max_locks_per_transaction` on PostgreSQL, raise the value on every standby first and then on the primary, and lower it on the primary first. The fragment says so, and `diff` and `apply` warn when the server has standbys.
+
+### What `apply --yes` does
+
+- A setting that can change online is persisted and put into effect: `ALTER SYSTEM` and `pg_reload_conf()` on PostgreSQL, `SET PERSIST` on MySQL. Settings are changed one at a time, decreases first, and each is read back before the next.
+- A setting that needs a restart goes into a fragment (`<change-id>.postgresql.conf` or `<change-id>.my.cnf`). tp-tuner does not install it or restart anything. A value stored by `ALTER SYSTEM` or `SET PERSIST` overrides the file.
+- Before the first change, a rollback file is written, and the advice with its confidence and reasons, what is skipped, all warnings and the command that rolls back are printed. If the file cannot be written, nothing is changed.
+- Before each change, the checks of the server are made again.
+- At the first failure it stops and does not roll back by itself. The error lists what changed, what failed and its state, what was not attempted, and the rollback command. An interrupt (Ctrl-C, `SIGTERM`, or `SIGHUP` unless the command was started to ignore it, as under `nohup`) stops before the next change; a change already begun is finished, checked and recorded. A second interrupt ends the process at once.
+- A finished buffer pool resize that ends short of the size asked for by whole chunks, at most 0.5%, counts as applied, and the size it has is shown.
+
+What is changed now stays within the memory budget on its own, so a value may be smaller than `recommend` shows until a restart has applied a reduction.
+
+### What is refused
+
+- Everything on a managed service (RDS, Aurora, Cloud SQL and the like).
+- `innodb_redo_log_capacity`, always. tp-tuner cannot verify the free disk space over SQL, and raising it on a volume that is too small has crashed MySQL 8.0 and 8.4. Check the free space and set it by hand. No flag overrides this.
+- Durability settings, unless `--allow-durability-tradeoffs` is given.
+- An increase of a memory setting without `--ram`, as above.
+- A setting whose current state could not be restored: on PostgreSQL, one set on the command line, in the environment, for the database or role, or by the session; on MySQL, one whose persisted value differs from the running one. A persisted or running value that tp-tuner cannot write back safely is refused too.
+- On MySQL, `innodb_io_capacity` above the `innodb_io_capacity_max` that will be in effect, because the server would cap it.
+- On MySQL, `innodb_buffer_pool_size` while `large_pages` is `ON` or cannot be read, in the dry run too. Each chunk of such a pool holds more than its size, so a resized pool reads a step more than it was set to. `rollback` does not refuse for this.
+- All online changes, if a setting changed while it was being analyzed.
+
+PostgreSQL: `pg_reload_conf()` also activates edits that others made to the configuration files and never loaded. So `apply` changes nothing while `pg_file_settings` shows an error, or while a configuration file is newer than the last reload or missing. File times are compared by the second: an edit reloaded within the second in which it was made still counts, and another `SELECT pg_reload_conf()` clears it. Files that `pg_hba.conf` includes are not checked, and `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` values of other roles or databases, which override the new value for them, are not detected.
+
+MySQL: `apply` changes nothing while `persisted_globals_load` is not `ON`, as the server would not load the values at its next start.
+
+`max_wal_size` is a soft limit on disk use: raising it lets the WAL grow to that size, so check the free space.
+
+### Rollback files
+
+They go to the directory named by `TP_TUNER_CHANGES`, else `$XDG_DATA_HOME/tp-tuner/changes`, else `~/.local/share/tp-tuner/changes`. The files have mode `0600`. A directory that tp-tuner creates has mode `0700`; an existing one keeps its mode, and one that others may write is refused. `rollback` also refuses a file, or its directory, that the group or others may write. Both must be owned by the user tp-tuner runs as, root included, so run `apply` and `rollback` as the same user. On Windows neither `apply` nor `rollback` checks who owns or may write them. Each file holds the target name, the server's identity, the knobs, their earlier running and persisted values, the new values and how far each got, never user names or passwords. Keep it: without it `rollback` cannot run, and it lives only on the machine that ran `apply`.
+
+`rollback` connects to the target of that name and refuses another server. MySQL needs the same `server_uuid` and the same host and port; the role may have changed, so a rollback works after a failover. PostgreSQL needs the same system identifier and role, and the same host and port or server process; a standby changed with `--allow-replica` and then promoted without a restart is the same server process, and is accepted.
+
+It restores the running and the persisted value and checks both. A setting that had no persisted entry has none afterwards. A setting that someone else changed since is left alone and reported. So is, on MySQL, `innodb_io_capacity` or `innodb_io_capacity_max` when restoring it would cap it or move the other one, because that other one was changed since; the rest is restored, and the command exits with an error. If it fails part way, run it again, unless the message says what to do by hand instead.
+
+On PostgreSQL the restore ends in `pg_reload_conf()`, which would also activate edits that others made to the configuration files. So `rollback` refuses, before it changes anything, while a file other than `postgresql.auto.conf` is newer than the last reload or missing, while a file has an error, or while it cannot check either. Review the edits and run `SELECT pg_reload_conf()`, or fix the errors, then run the rollback again; the rollback file stays usable. `postgresql.auto.conf` alone may be newer, as an apply whose reload failed leaves it, but only when nothing of anyone else waits in it. Waiting is: an entry, or a removed entry, of a setting outside this change, or an entry of a setting of this change with neither the applied nor the earlier stored value, that is not provably in effect. An entry is in effect when the running value comes from that file and equals it as text, as a number or as a memory size; anything else counts as waiting, and settings that need a restart are ignored. The refusal names the settings, never their values. A missing `postgresql.auto.conf` that supplies no running value is not an edit. When nothing is left to restore on the server, these checks are not made. On MySQL, what would stop `apply` only warns.
+
+In an urgent case: a refused rollback changes nothing, and after a review and a `SELECT pg_reload_conf()` it can be run again at once.
+
+- If the PostgreSQL server process is not the one that was changed (a restart, or a standby promoted behind the same name, which cannot be told apart), `rollback` restores what is ours but leaves the record open and says so. Running it again works; check the server that was changed.
+- If the rollback file cannot be updated, the remaining settings are still restored, and the command ends with an error that says what could not be saved.
+- `apply` and `rollback` of one change lock it (`<change-id>.lock`), so they cannot run together while the lock file can be opened. The lock goes when the process ends. When the lock file cannot even be opened, `rollback` warns and goes on without the lock, so make sure that nothing else is applying or rolling back that change; `apply` refuses.
+- For `innodb_buffer_pool_size`, while the applied value is still persisted, any running size from the earlier one to the applied one, both included, is ours, as a resize can stop on the way; a size outside that range is left alone and reported. While a resize is running, `rollback` says so; run it again once it has finished. A resize that the server reports as failed, or a size it refuses (`Failed to validate requested buffer pool size.`), is over: `apply` stops, and `rollback` can follow. It stops at once unless the status already said the same before, and then after 30 seconds without a resize or the new size. A rollback notes in the rollback file that it has begun to restore the pool. From then on, with the earlier persisted value back in place, a size between the two is ours too, so a restore that ends part way can be run again. On MySQL a pool size counts only when the pool holds it, by `INNODB_BUFFER_POOL_STATS` (which takes `PROCESS`), as the variable can read a size that a failed resize never reached (without `PROCESS`, `rollback` still sends the restore, but ends with an error until the size can be read); before setting such a size again, `apply` and `rollback` set the size held, and where that cannot make the server resize, they report an error: set by hand a size other than that one (during a rollback, one between the applied and the earlier size), or restart the server.
+- Before it sets the size held, and again before it sets the target, tp-tuner reads the pool and the persisted value again and stops if they changed, but SQL cannot close the gap between a read and the `SET` after it, so what someone else does in that gap can be undone.
+- With buffer pool chunks of 1M or 2M, a rollback that is run again can report a restore while up to about 1.6% of the size is missing.
+- With very many small chunks, after an earlier failed resize, an `apply` cut off between two statements can leave the pool a few chunks larger, and `rollback` then takes that for a change by someone else.
+
+### Privileges
+
+MySQL needs, besides the grants for reading:
+
+```sql
+GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'tuner'@'%';
+-- only to change innodb_buffer_pool_size when it has no persisted entry
+GRANT PERSIST_RO_VARIABLES_ADMIN ON *.* TO 'tuner'@'%';
+```
+
+MySQL asks for `PERSIST_RO_VARIABLES_ADMIN` to remove a persisted `innodb_buffer_pool_size`, though not to add one. Without it, that setting is refused.
+
+PostgreSQL 15 and later:
+
+```sql
+GRANT pg_monitor TO tuner;
+GRANT ALTER SYSTEM ON PARAMETER work_mem, random_page_cost TO tuner;   -- each setting to be changed
+GRANT EXECUTE ON FUNCTION pg_reload_conf() TO tuner;
+GRANT SELECT ON pg_file_settings TO tuner;
+GRANT EXECUTE ON FUNCTION pg_show_all_file_settings() TO tuner;
+GRANT EXECUTE ON FUNCTION pg_stat_file(text, boolean) TO tuner;
+```
+
+The functions are granted per database, so grant them in the database the target connects to. A configuration file outside the data directory also needs `pg_read_server_files`. These grants are powerful: keep the role for tp-tuner only. Before PostgreSQL 15, `ALTER SYSTEM` needs a superuser. Without the grant on `pg_stat_file`, `apply` cannot tell how old `postgresql.auto.conf` is, and does not raise a setting that has an entry in it on the strength of counters.
 
 ## Host hardware
 
@@ -83,7 +180,7 @@ Free disk space is not checked either. For a larger MySQL redo log, the recommen
 
 MySQL rounds `innodb_buffer_pool_size`, and may refuse a change to it or take another size at the next start. So tp-tuner recommends a size only when it can tell that the server keeps it, both when set online and after a restart. On a very large pool the server may show up to a few chunks less after the online change, until the next restart, and a note says so.
 
-Otherwise tp-tuner gives a warning instead. The warning says why and, where it can, what to set. More setups are tracked in [issue 70](https://github.com/tupora/tp-tuner/issues/70). tp-tuner never changes the server: you apply the settings yourself.
+Otherwise tp-tuner gives a warning instead. The warning says why and, where it can, what to set. More setups are tracked in [issue 70](https://github.com/tupora/tp-tuner/issues/70). A warning changes nothing: what it names you set yourself.
 
 Whether the data already fits is judged by the free pages: more than a fifth free and no waits for a free page means no raise. This can mislead. The server itself keeps up to `innodb_lru_scan_depth` pages free in each pool instance, which in a small pool of large pages is over a fifth (1024 of the 4096 pages of a 128 MB pool with 32 KB pages), so a run at such a moment gives no advice. And pages of a large table that was since dropped can go on counting as used.
 
@@ -146,7 +243,7 @@ tp-tuner recommend prod --source prometheus --window 7d --ram 16GB --cpus 4 --st
 
 A `*_env` setting that names a variable which is unset or empty is an error, here and for the target's own `password_env`. The selector must match one server. The URL must not contain a user name or password. Without `step`, the larger of 60s and a 500th of the window is used. The queries run on a grid that starts at or before the start of the window, spans at least the window and ends at most one step before now.
 
-Prometheus history is not checked against the identity of the connected server: the selector alone says which server it is.
+For `recommend` and `diff`, Prometheus history is not checked against the identity of the connected server: the selector alone says which server it is. `apply` asks you to confirm the selector, and compares MySQL's `server_id` where the samples give it.
 
 Only the `datid` and `datname` labels of `pg_stat_database` metrics are added up, and the `state` label of the MySQL buffer pool pages for their total. If series still differ in any other label, such as `job`, `instance`, `replica` or `cluster`, the command fails and names those labels and their values. This also happens when a label of the one server changed within the window.
 

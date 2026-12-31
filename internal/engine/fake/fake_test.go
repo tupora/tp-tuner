@@ -4,7 +4,6 @@ package fake_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/tupora/tp-tuner/internal/engine"
@@ -25,8 +24,8 @@ func TestOpenThroughRegistry(t *testing.T) {
 	if info, err := a.Inspect(ctx); err != nil || info.Version != "16.4" {
 		t.Fatalf("Inspect = %+v, %v", info, err)
 	}
-	if err := a.Apply(ctx, nil); !errors.Is(err, engine.ErrNotImplemented) {
-		t.Fatalf("Apply = %v, want ErrNotImplemented", err)
+	if err := a.Preflight(ctx); err != nil {
+		t.Fatalf("Preflight = %v", err)
 	}
 	if _, err := engine.Open(ctx, "nope", engine.Params{}); err == nil {
 		t.Fatal("want error for unknown engine")

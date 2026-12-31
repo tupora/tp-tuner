@@ -1,0 +1,14 @@
+# tp-tuner change 20260102T150405Z-0a1b2c3d4e5f
+# These settings take effect only after a server RESTART.
+# tp-tuner did not install this file: add the settings to the server's configuration yourself.
+# A value stored by ALTER SYSTEM overrides the configuration file; remove it with ALTER SYSTEM RESET <name>.
+
+# previous value: 100
+# raise on every standby first, then the primary; lower on the primary first
+max_connections = '200'
+
+# previous value: 128MB
+shared_buffers = '256MB'
+
+# previous value: 1kB
+wal_buffers = '3kB'

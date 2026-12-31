@@ -5,21 +5,16 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
-// ErrNotImplemented is returned for operations an adapter does not support yet.
-var ErrNotImplemented = errors.New("not implemented")
-
-// Adapter is one connection to one database server.
+// Adapter is one connection to one database server. Only the methods of
+// Changer change it.
 type Adapter interface {
 	// Inspect checks connectivity and describes the server.
 	Inspect(ctx context.Context) (InspectResult, error)
@@ -27,8 +22,7 @@ type Adapter interface {
 	Collect(ctx context.Context) (Snapshot, error)
 	// CurrentConfig reads the current settings.
 	CurrentConfig(ctx context.Context) (Config, error)
-	// Apply puts recommendations into effect.
-	Apply(ctx context.Context, recs []recommend.Recommendation) error
+	Changer
 }
 
 // Replication roles reported in Topology.Role.
@@ -121,6 +115,10 @@ type Snapshot struct {
 	// unknown, which caps confidence at medium. A source without an entry is
 	// covered by Window and Uptime. History sources set none.
 	Windows map[string]time.Duration
+	// OldestWindows holds, for a source whose counters are summed over parts
+	// with their own start, how long ago the earliest of them began; zero means
+	// that one is unknown. Windows has the latest. History sources set none.
+	OldestWindows map[string]time.Duration
 }
 
 // Setting is one server setting as reported by the engine.

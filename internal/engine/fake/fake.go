@@ -6,18 +6,49 @@ package fake
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"strconv"
 	"time"
 
 	"github.com/tupora/tp-tuner/internal/engine"
-	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
-// Adapter returns the values held in its fields.
+// Adapter returns the values held in its fields. Set and Restore change
+// Config and Persisted.
 type Adapter struct {
 	Info     engine.InspectResult
 	Snapshot engine.Snapshot
 	Config   engine.Config
-	Err      error // returned by every method when set
+	Err      error // returned by every reading method when set
+
+	Persisted    map[string]string // stored values, as by ALTER SYSTEM
+	Problems     map[string]string // State reports these
+	PreflightErr error
+	// OnPreflight runs in Preflight, after the analysis has read the server.
+	OnPreflight func()
+	// What RestorePreflight returns, and what it was last given.
+	RestoreWarning string
+	RestoreRefusal error
+	RestoreOwned   engine.Owned
+	StateErr       map[string]error
+	// SetErr and RestoreErr make Set and Restore of a setting fail without
+	// changing it.
+	SetErr, RestoreErr map[string]error
+	// OnSet is called before Set changes anything.
+	OnSet func(ctx context.Context, name, value string)
+	// Calls records the Set and Restore calls, such as "set work_mem 8192".
+	Calls []string
+	// StoredAges is the age State reports for a persisted value. Set stores
+	// one as just written.
+	StoredAges map[string]time.Duration
+	// Chunks and Busy are reported by State. Short makes Set and Restore leave
+	// the running value that much below the one asked for.
+	// Changed and Reloaded are reported by State, as for a value set at runtime
+	// and one from a configuration file.
+	Changed, Reloaded map[string]time.Duration
+	Chunks, Short     map[string]int64
+	Busy              map[string]string
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -85,12 +116,98 @@ func (a *Adapter) Collect(context.Context) (engine.Snapshot, error) {
 	return a.Snapshot, a.Err
 }
 
-// CurrentConfig returns a.Config.
+// CurrentConfig returns a copy of a.Config, so that later changes do not show
+// in it.
 func (a *Adapter) CurrentConfig(context.Context) (engine.Config, error) {
-	return a.Config, a.Err
+	return engine.Config{Settings: maps.Clone(a.Config.Settings)}, a.Err
 }
 
-// Apply reports that applying is not implemented.
-func (a *Adapter) Apply(context.Context, []recommend.Recommendation) error {
-	return engine.ErrNotImplemented
+// Preflight calls a.OnPreflight and returns a.PreflightErr.
+func (a *Adapter) Preflight(context.Context) error {
+	if a.OnPreflight != nil {
+		a.OnPreflight()
+	}
+	return a.PreflightErr
+}
+
+// RestorePreflight keeps own in a.RestoreOwned and returns a.RestoreWarning
+// and a.RestoreRefusal.
+func (a *Adapter) RestorePreflight(_ context.Context, own engine.Owned) (string, error) {
+	a.RestoreOwned = own
+	return a.RestoreWarning, a.RestoreRefusal
+}
+
+// State returns the running and the persisted value.
+func (a *Adapter) State(_ context.Context, name string) (engine.SettingState, error) {
+	if err := a.StateErr[name]; err != nil {
+		return engine.SettingState{}, err
+	}
+	s, ok := a.Config.Settings[name]
+	if !ok {
+		return engine.SettingState{}, fmt.Errorf("no setting %s", name)
+	}
+	state := engine.SettingState{Live: s.Value, Problem: a.Problems[name], Chunk: a.Chunks[name], Busy: a.Busy[name],
+		ReloadedAge: a.Reloaded[name]}
+	if age, ok := a.Changed[name]; ok {
+		state.Changed, state.StoredAge = true, age
+	}
+	if p, ok := a.Persisted[name]; ok {
+		state.Persisted, state.StoredAge = &p, a.StoredAges[name]
+	}
+	return state, nil
+}
+
+// SetStatement renders like PostgreSQL.
+func (a *Adapter) SetStatement(name, value string) (string, error) {
+	return fmt.Sprintf("ALTER SYSTEM SET %q TO '%s'", name, value), nil
+}
+
+func (a *Adapter) put(name, live string) {
+	if short := a.Short[name]; short != 0 {
+		if n, err := strconv.ParseInt(live, 10, 64); err == nil {
+			live = strconv.FormatInt(n-short, 10)
+		}
+	}
+	s := a.Config.Settings[name]
+	s.Value = live
+	a.Config.Settings[name] = s
+}
+
+// Set stores and applies value.
+func (a *Adapter) Set(ctx context.Context, name, value string) error {
+	if a.OnSet != nil {
+		a.OnSet(ctx, name, value)
+	}
+	a.Calls = append(a.Calls, "set "+name+" "+value)
+	if err := a.SetErr[name]; err != nil {
+		return err
+	}
+	if a.Persisted == nil {
+		a.Persisted = map[string]string{}
+	}
+	a.Persisted[name] = value
+	if a.StoredAges == nil {
+		a.StoredAges = map[string]time.Duration{}
+	}
+	a.StoredAges[name] = time.Nanosecond
+	a.put(name, value)
+	return nil
+}
+
+// Restore brings back an earlier state.
+func (a *Adapter) Restore(_ context.Context, name string, to engine.SettingState) error {
+	a.Calls = append(a.Calls, "restore "+name+" "+to.Live)
+	if err := a.RestoreErr[name]; err != nil {
+		return err
+	}
+	if to.Persisted == nil {
+		delete(a.Persisted, name)
+	} else {
+		if a.Persisted == nil {
+			a.Persisted = map[string]string{}
+		}
+		a.Persisted[name] = *to.Persisted
+	}
+	a.put(name, to.Live)
+	return nil
 }

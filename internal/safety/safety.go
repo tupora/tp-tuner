@@ -34,6 +34,10 @@ type Context struct {
 	// keyed by recommend.Evidence.Source. Zero means the start is unknown,
 	// which caps confidence at medium.
 	SourceWindows map[string]time.Duration
+	// OldestWindows is the age of the earliest part of a summed source, zero
+	// when unknown. The guardrails judge by SourceWindows; apply reads this one
+	// to see whether counting began before a setting was last raised.
+	OldestWindows map[string]time.Duration
 }
 
 type guard func([]recommend.Recommendation, Context) ([]recommend.Recommendation, []string)

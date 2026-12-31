@@ -2,6 +2,9 @@
 
 // Package postgres implements the engine adapter and tuning rules for
 // PostgreSQL 13 and later.
+//
+// The session is read-only. ALTER SYSTEM and pg_reload_conf(), which only apply
+// and rollback run, work in it.
 package postgres
 
 import (
@@ -17,7 +20,6 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/hostinfo"
-	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
 // Name is the engine name used in target configuration.
@@ -43,7 +45,7 @@ func (q pgxQuerier) Query(ctx context.Context, sql string, args ...any) ([]map[s
 	return pgx.CollectRows(rows, pgx.RowToMap)
 }
 
-// Adapter reads one PostgreSQL server.
+// Adapter reads and, for apply and rollback, changes one PostgreSQL server.
 type Adapter struct {
 	q        querier
 	host     string
@@ -211,11 +213,6 @@ func (a *Adapter) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 	defer cancel()
 	return a.close(ctx)
-}
-
-// Apply is not supported yet.
-func (a *Adapter) Apply(context.Context, []recommend.Recommendation) error {
-	return fmt.Errorf("applying changes to PostgreSQL is not supported in this release: %w", engine.ErrNotImplemented)
 }
 
 // one runs a query that must return exactly one row.

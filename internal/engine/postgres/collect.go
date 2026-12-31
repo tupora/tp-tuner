@@ -36,6 +36,11 @@ const (
                               <= now() - interval '24 hours', true) THEN 0
             ELSE coalesce(extract(epoch FROM now() - max(stats_reset) FILTER (WHERE datid <> 0)), 0)
        END::float8 AS stats_age_seconds,
+       CASE WHEN coalesce(bool_or(stats_reset IS NULL) FILTER (WHERE datid <> 0
+                         AND xact_commit + xact_rollback + blks_hit + blks_read > 0), true) THEN 0
+            ELSE extract(epoch FROM now() - min(stats_reset) FILTER (WHERE datid <> 0
+                         AND xact_commit + xact_rollback + blks_hit + blks_read > 0))
+       END::float8 AS oldest_age_seconds,
        coalesce(extract(epoch FROM now() - max(stats_reset)
            FILTER (WHERE datname = current_database())), 0)::float8 AS current_age_seconds
 FROM pg_stat_database`
@@ -96,6 +101,11 @@ FROM %s`
 // tables' counters stamps it while the databases keep their age.
 const ageColumn = "stats_age_seconds"
 
+// oldestAgeColumn is how long ago the earliest of the databases with activity
+// was reset, zero when one of them never was. It becomes
+// Snapshot.OldestWindows.
+const oldestAgeColumn = "oldest_age_seconds"
+
 // resetColumn is when a cluster-wide view was reset, in seconds since the
 // epoch. It is what recognizes crash recovery; see crashAge.
 const resetColumn = "reset_at"
@@ -144,7 +154,8 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 	if err != nil {
 		return engine.Snapshot{}, err
 	}
-	snap := engine.Snapshot{Metrics: map[string]float64{}, Windows: map[string]time.Duration{}, CollectedAt: a.now().UTC()}
+	snap := engine.Snapshot{Metrics: map[string]float64{}, Windows: map[string]time.Duration{},
+		OldestWindows: map[string]time.Duration{}, CollectedAt: a.now().UTC()}
 	up, err := a.one(ctx, uptimeSQL)
 	if err != nil {
 		return engine.Snapshot{}, fmt.Errorf("read uptime: %w", err)
@@ -165,6 +176,9 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		if age, ok := row[ageColumn]; ok {
 			snap.Windows[name] = seconds(age)
 		}
+		if age, ok := row[oldestAgeColumn]; ok {
+			snap.OldestWindows[name] = seconds(age)
+		}
 		if age, ok := row[currentAgeColumn]; ok {
 			snap.Window = seconds(age)
 		}
@@ -174,7 +188,7 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		}
 		for column, value := range row {
 			// Only the database age was ever a metric.
-			if column == currentAgeColumn || column == resetColumn || column == ageColumn && name != "pg_stat_database" {
+			if column == currentAgeColumn || column == oldestAgeColumn || column == resetColumn || column == ageColumn && name != "pg_stat_database" {
 				continue
 			}
 			if n, ok := number(value); ok {

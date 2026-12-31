@@ -38,6 +38,8 @@ type historyInput struct {
 	// identified says that the samples name their server, so that only those
 	// of the connected one are used.
 	identified bool
+	// used are the samples the analysis rests on, the lead-in included.
+	used []history.Sample
 }
 
 // openHistory opens the history source of a target.
@@ -120,7 +122,9 @@ func (h *historyInput) read(ctx context.Context, connected engine.Identity, pred
 			}
 		}
 	}
-	analysis, err := history.Analyze(series.LeadIn(from))
+	used := series.LeadIn(from)
+	h.used = used.Samples
+	analysis, err := history.Analyze(used)
 	if errors.Is(err, history.ErrNeedTwoSamples) {
 		if left != "" {
 			err = fmt.Errorf("%w; %s", err, left)

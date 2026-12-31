@@ -9,6 +9,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/recommend"
 	"github.com/tupora/tp-tuner/internal/rules"
+	"github.com/tupora/tp-tuner/internal/safety"
 )
 
 func init() { rules.Register(view{}) }
@@ -35,7 +36,7 @@ func (view) SourceWindows(in rules.Input) map[string]time.Duration {
 // carry a note.
 func (view) Warnings(in rules.Input) []string {
 	var out []string
-	if s, ok := in.Config.Settings[agesUnreadable]; ok {
+	if s, ok := in.Config.Settings[safety.MySQLAgesUnreadable]; ok {
 		out = append(out, "could not read when settings were changed: "+s.Value+
 			"; a value set recently is judged like an old one, so a raise may be repeated")
 	}

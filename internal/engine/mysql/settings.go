@@ -45,9 +45,6 @@ FROM performance_schema.events_statements_summary_by_digest
 WHERE DIGEST_TEXT LIKE 'SET %' AND COUNT_STAR > SUM_ERRORS
   AND (DIGEST_TEXT LIKE '%tmp_table_size%' OR DIGEST_TEXT LIKE '%max_heap_table_size%')`
 
-	// agesUnreadable holds why changeTimes could not read the settings' ages.
-	agesUnreadable = "variables_info.unreadable"
-
 	// persistedUnreadable holds why changeTimes could not read persistedSQL or
 	// setStatementsSQL.
 	persistedUnreadable = "persisted_variables.unreadable"
@@ -234,7 +231,7 @@ func (a *Adapter) changeTimes(ctx context.Context, vars map[string]string, c eng
 	rows, err := a.q.Query(ctx, variableAgesSQL)
 	if err != nil {
 		if !accessDenied(err) || !a.named([]string{grantPerfSchema}) {
-			c.Settings[agesUnreadable] = engine.Setting{Value: firstLine(err)}
+			c.Settings[safety.MySQLAgesUnreadable] = engine.Setting{Value: firstLine(err)}
 		}
 		return
 	}

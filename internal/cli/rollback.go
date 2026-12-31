@@ -20,6 +20,11 @@ func newRollbackCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "rollback <change-id>",
 		Short: "Restore the values recorded before an apply",
+		Long: "Restore the values recorded before an apply, on the server they were changed on.\n\n" +
+			"A setting changed by someone else since is left alone and reported, as is a MySQL I/O capacity\n" +
+			"setting whose earlier value would now move the other one; the rest is restored. The rollback file\n" +
+			"and its directory must be owned by the user tp-tuner runs as. When the lock file cannot be\n" +
+			"opened, the rollback warns and goes on without the lock.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir, err := change.DefaultDir()

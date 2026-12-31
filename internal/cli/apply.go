@@ -39,7 +39,8 @@ func newApplyCmd() *cobra.Command {
 			"are written to a config fragment beside it.\n\n" +
 			"Skipped are advice of low confidence (--allow-low-confidence), what rests on the RAM or CPUs of\n" +
 			"the database host unless --ram and --cpus state them, and a raise that stored counters may already\n" +
-			"have caused. A replica is refused (--allow-replica), as are stored samples that are old, and\n" +
+			"have caused, or counters whose start is unknown. A replica is refused (--allow-replica), as are\n" +
+			"stored samples that are old, and\n" +
 			"Prometheus samples unless --confirm-selector repeats the configured selector. On MySQL, samples of\n" +
 			"another server_id are refused, as are those naming none where others name one.",
 		Args: cobra.ExactArgs(1),

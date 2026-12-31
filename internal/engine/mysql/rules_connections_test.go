@@ -367,8 +367,11 @@ func TestMaxConnectionsByTheHighestPeak(t *testing.T) {
 		s := history.Series{Kinds: engine.MetricKinds(Name)}
 		for i, v := range values {
 			ago := time.Duration(len(values)-1-i) * 24 * time.Hour
-			s.Samples = append(s.Samples, history.Sample{At: end.Add(-ago), Uptime: 720*time.Hour - ago,
-				Metrics: map[string]float64{peak: v, "status.Connection_errors_max_connections": 0}})
+			m := map[string]float64{"status.Connection_errors_max_connections": 0}
+			if v >= 0 {
+				m[peak] = v
+			}
+			s.Samples = append(s.Samples, history.Sample{At: end.Add(-ago), Uptime: 720*time.Hour - ago, Metrics: m})
 		}
 		a, err := history.Analyze(s)
 		if err != nil {
@@ -392,6 +395,12 @@ func TestMaxConnectionsByTheHighestPeak(t *testing.T) {
 	// The raise is sized by the last sample: the peak of 300 would give 380.
 	if rec, ok := run(t, samples("151", 100, 300, 140))[knob]; !ok || rec.Recommended != "190" {
 		t.Errorf("raised by the last peak: %+v", rec)
+	}
+	// A negative value is a snapshot without the peak, which the window of the
+	// highest one does not reach back to.
+	e = evidenceOf(run(t, samples("1000", -1, 240, 100))[knob])[peak]
+	if e.Value != "240" || e.Window != "highest of the samples since 2026-01-03 00:00 UTC" {
+		t.Errorf("evidence without an early peak = %+v", e)
 	}
 	// The old peak of 140 would raise a limit of 151 again on every run.
 	if rec, ok := run(t, samples("151", 100, 140, 100))[knob]; ok {

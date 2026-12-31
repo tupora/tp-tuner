@@ -35,8 +35,9 @@ const (
 )
 
 // highestSince is the window of a level that is the highest a history sampled.
-func highestSince(s engine.Snapshot) string {
-	return "highest of the samples since " + s.From.UTC().Format("2006-01-02 15:04 MST")
+// It starts at the level's first sample: earlier ones may be without the gauge.
+func highestSince(level engine.Level) string {
+	return "highest of the samples since " + level.First.UTC().Format("2006-01-02 15:04 MST")
 }
 
 // roundUp10 rounds up to a multiple of ten.
@@ -55,8 +56,9 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 	}
 	refused, okRefused := metric(in, "status.Connection_errors_max_connections")
 	peak := used
-	if level, ok := in.Snapshot.Levels["status.Max_used_connections"]; ok {
-		peak = max(used, level.Max)
+	sampled, ok := in.Snapshot.Levels["status.Max_used_connections"]
+	if ok {
+		peak = max(used, sampled.Max)
 	}
 	// The peak starts again at FLUSH STATUS, however long the other data covers.
 	window := peakWindow(in.Snapshot)
@@ -86,7 +88,7 @@ func maxConnections(in rules.Input) []recommend.Recommendation {
 		if peak > used {
 			// The peak comes first in the evidence.
 			p.evidence[0].Value = recommend.FormatNumber(peak)
-			p.evidence[0].Window = highestSince(in.Snapshot)
+			p.evidence[0].Window = highestSince(sampled)
 		}
 		p.reason = "far fewer connections are used than allowed, and each one may need its own buffers"
 		p.confidence = recommend.ConfidenceLow
@@ -339,7 +341,7 @@ func threadCacheSize(in rules.Input) []recommend.Recommendation {
 	evidence := counters(in, "status.Threads_created", "status.Connections", "status.Max_used_connections")
 	if peak, _, ok := heldConnections(in.Snapshot); ok {
 		evidence = append(evidence, recommend.Evidence{Metric: "status.Threads_connected",
-			Value: recommend.FormatNumber(peak), Window: highestSince(in.Snapshot)})
+			Value: recommend.FormatNumber(peak), Window: highestSince(in.Snapshot.Levels["status.Threads_connected"])})
 	}
 	return build(in, proposal{
 		knob: "thread_cache_size", current: current, want: want,

@@ -98,6 +98,18 @@ func TestThreadCacheShowsThePeakItSubtracted(t *testing.T) {
 	}
 }
 
+// Snapshots from before the gauge was collected say nothing about its peak.
+func TestThreadCacheDatesThePeakByItsFirstSample(t *testing.T) {
+	in := threadHistory(t, "11", 202, threadSample{0, 16, 2, 31, -1},
+		threadSample{600, 616, 4, 33, 2}, threadSample{1200, 1216, 1002, 1231, 42})
+	e := evidenceOf(run(t, in)["thread_cache_size"])["status.Threads_connected"]
+	first := in.Snapshot.From.Add(600 * time.Second)
+	want := "highest of the samples since " + first.UTC().Format("2006-01-02 15:04 MST")
+	if e.Value != "42" || e.Window != want {
+		t.Errorf("evidence = %+v, want 42 %q", e, want)
+	}
+}
+
 // A live read judges the counters as they stand.
 func TestThreadCacheLiveIgnoresThreadsConnected(t *testing.T) {
 	in := fixture(t)

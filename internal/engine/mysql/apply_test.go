@@ -285,6 +285,8 @@ func TestFailedResize(t *testing.T) {
 	}
 
 	// It is over: the pool is not busy, and can be set back.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	v, a := server(failed)
 	s, err := a.State(ctx, bufferPool)
 	if err != nil || s.Busy != "" || s.Problem != "" && strings.Contains(s.Problem, "in progress") {

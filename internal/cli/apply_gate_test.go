@@ -120,7 +120,8 @@ func TestDetailsAndStandbyOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		contains(t, out, "raise on every standby first, then the primary")
+		// The warning itself, as the fragment of a dry run has the order too.
+		contains(t, out, "standby(s); for max_worker_processes, raise on every standby first, then the primary")
 	}
 }
 

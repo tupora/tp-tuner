@@ -28,6 +28,10 @@ type SettingState struct {
 	// may last have been set, by the server's clock: it was set no later than
 	// that. Zero is unknown.
 	StoredAge time.Duration
+	// SinceStart says that Persisted has been in place since the server
+	// started, so that no counter the server has counted since then is older.
+	// Only a server whose counters do not survive a restart may set it.
+	SinceStart bool
 	// ReloadedAge is set for a value from a configuration file or the command
 	// line, whose entries bear no time: counting that began longer ago than this
 	// began before the server last loaded them.

@@ -33,6 +33,10 @@ func staleEvidence(in Input, s Step, state engine.SettingState, unread bool) str
 	}
 	var why string
 	for _, e := range countersBehind(in, s.Knob) {
+		// Counters of a live read cannot predate the start.
+		if !unread && state.SinceStart && in.History == nil {
+			continue
+		}
 		age := evidenceAge(in, e)
 		switch {
 		case unread:

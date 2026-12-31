@@ -64,6 +64,18 @@ func TestUntouchedSettingIsRaised(t *testing.T) {
 		"persisted long ago, uptime unknown":  {source: "PERSISTED", age: "1000000", persisted: true, noUptime: true},
 		"persisted, history across the start": {source: "PERSISTED", age: "259200", persisted: true, history: up + time.Hour, want: refused},
 		"SET PERSIST":                         {source: "DYNAMIC", age: "3600", persisted: true, want: refused},
+
+		// Stored samples are compared with SET_TIME itself.
+		"persisted at the start, samples from just before": {source: "PERSISTED", age: "259200", persisted: true,
+			history: up + 30*time.Second, want: refused},
+		"persisted just before the start, samples before": {source: "PERSISTED", age: "259210", persisted: true,
+			history: up + 30*time.Second, want: refused},
+		"persisted at the start, samples well after": {source: "PERSISTED", age: "259200", persisted: true,
+			history: up - time.Hour},
+		"persisted before the samples": {source: "PERSISTED", age: "1000000", persisted: true,
+			history: up + time.Hour},
+		"SET PERSIST just after the start": {source: "DYNAMIC", age: "259195", persisted: true, want: refused},
+		"SET PERSIST long before":          {source: "DYNAMIC", age: "1000000", persisted: true},
 	} {
 		v := vars()
 		v.source, v.age = c.source, c.age

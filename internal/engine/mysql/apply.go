@@ -103,8 +103,8 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	if len(rows) > 0 {
 		v := text(rows[0]["value"])
 		s.Persisted = &v
-		_, s.StoredAge, _ = a.lastSet(ctx, name, true)
-	} else if changed, age, fileAge := a.lastSet(ctx, name, false); changed {
+		_, s.StoredAge, _, s.SinceStart = a.lastSet(ctx, name, true)
+	} else if changed, age, fileAge, _ := a.lastSet(ctx, name, false); changed {
 		s.Changed, s.StoredAge = true, age
 	} else {
 		s.ReloadedAge = fileAge
@@ -141,22 +141,25 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 // been. SET_TIME of a value that nobody set is NULL or the time of the start.
 // fileAge is set for a value of an option file or the command line, which an
 // edit and a restart may have raised: counting that began longer ago than that
-// spans the start.
-func (a *Adapter) lastSet(ctx context.Context, name string, persisted bool) (changed bool, age, fileAge time.Duration) {
+// spans the start. atStart says that the value has been in place since the
+// start: age is that of SET_TIME all the same.
+func (a *Adapter) lastSet(ctx context.Context, name string, persisted bool) (
+	changed bool, age, fileAge time.Duration, atStart bool,
+) {
 	rows, err := a.q.Query(ctx, storedAgeSQL, name)
 	if err != nil || len(rows) != 1 {
-		return true, 0, 0
+		return true, 0, 0, false
 	}
 	source := text(rows[0]["source"])
 	seconds, timed := number(rows[0]["age"])
 	if rows[0]["age"] != nil && (!timed || seconds < 0) {
-		return true, 0, 0
+		return true, 0, 0, false
 	}
 	if timed {
 		age = max(time.Duration(seconds*float64(time.Second)), time.Nanosecond)
 	}
 	if source == "DYNAMIC" {
-		return true, age, 0
+		return true, age, 0, false
 	}
 	uptime := a.uptime(ctx)
 	switch {
@@ -165,17 +168,14 @@ func (a *Adapter) lastSet(ctx context.Context, name string, persisted bool) (cha
 		if !persisted {
 			age = 0
 		}
-		return true, age, 0
+		return true, age, 0, false
 	case timed && age < uptime-startupSlack:
-		return true, age, 0
-	case timed:
-		// In place since the start, so no counting since then is older.
-		age = max(age, uptime+startupSlack)
+		return true, age, 0, false
 	}
 	if source != "COMPILED" && source != "PERSISTED" {
 		fileAge = uptime + startupSlack
 	}
-	return false, age, fileAge
+	return false, age, fileAge, timed
 }
 
 // uptime is how long the server has been running, zero when unknown.

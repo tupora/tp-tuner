@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/config"
+	"github.com/tupora/tp-tuner/internal/history"
 	"github.com/tupora/tp-tuner/internal/recommend"
 )
 
@@ -76,18 +78,56 @@ func historyGate(an *analysis, t config.Target, o recommendOptions, selector *st
 	}
 
 	// MySQL exporters name the server; no confirmation outweighs another name.
-	found, live := an.history.serverID, an.conf.Settings[serverIDSetting].Value
-	switch {
-	case found != "" && !sameInteger(found, live):
-		reasons = append(reasons, fmt.Errorf("the samples behind the selector are of server_id %s, "+
-			"the connected server has %q", plain(found), plain(live)))
-	case found != "" && !an.history.unnamedSince:
-		lines = append(lines, "The server behind the selector has the connected server's server_id, "+plain(found)+".")
-	default:
-		lines = append(lines, "The server behind the selector could not be verified: the newest samples "+
-			"do not name it.")
+	line, err := checkServerID(an.history.used, an.conf.Settings[serverIDSetting].Value, an.snapshot.Sampling)
+	if line != "" {
+		lines = append(lines, line)
 	}
-	return lines, errors.Join(reasons...)
+	return lines, errors.Join(append(reasons, err)...)
+}
+
+// checkServerID compares the server_id of every sample the analysis rests on
+// with that of the connected server. It returns what to say about it, or why
+// the samples must not be acted on.
+func checkServerID(samples []history.Sample, live string, sampling time.Duration) (string, error) {
+	var others []string
+	named, unnamed, last := 0, 0, -1 // last is the newest sample of another server
+	for i, s := range samples {
+		switch id := s.Server.ID; {
+		case id == "":
+			unnamed++
+		case sameInteger(id, live):
+			named++
+		default:
+			last = i
+			if !slices.Contains(others, plain(id)) {
+				others = append(others, plain(id))
+			}
+		}
+	}
+	switch {
+	case last >= 0:
+		return "", fmt.Errorf("the samples behind the selector include server_id %s, the connected server has %q; %s",
+			strings.Join(others, ", "), plain(live), afterSwitch(samples[last+1:], live, sampling))
+	case named == 0:
+		return "The server behind the selector could not be verified: the samples do not name it.", nil
+	case unnamed > 0:
+		return fmt.Sprintf("Verification of the server behind the selector is partial: %d of %d samples name no "+
+			"server_id; the others name the connected server's, %s.", unnamed, len(samples), plain(live)), nil
+	}
+	return "The server behind the selector has the connected server's server_id, " + plain(live) + ".", nil
+}
+
+// afterSwitch suggests a window that holds none of another server. rest are
+// the samples after the last one of another.
+func afterSwitch(rest []history.Sample, live string, sampling time.Duration) string {
+	if i := slices.IndexFunc(rest, func(s history.Sample) bool { return sameInteger(s.Server.ID, live) }); i >= 0 {
+		// Two intervals later, so that the sample before the window is new too.
+		if window := (now().Sub(rest[i].At) - 2*sampling).Truncate(time.Minute); window > 0 {
+			return "use a --window that starts after the switch, such as --window " +
+				strings.TrimSuffix(window.String(), "0s")
+		}
+	}
+	return "wait for more samples of the connected server, then use a --window that starts after the switch"
 }
 
 func sameInteger(a, b string) bool {

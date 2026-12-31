@@ -18,6 +18,7 @@ import (
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/engine/fake"
+	"github.com/tupora/tp-tuner/internal/history"
 	"github.com/tupora/tp-tuner/internal/store"
 )
 
@@ -259,9 +260,10 @@ func TestStaleSnapshotsAreNotApplied(t *testing.T) {
 	contains(t, out, "apply takes up to 24h0m0s", "would change nothing: the newest sample")
 }
 
-// exporter is a Prometheus with MySQL series. serverID zero means the exporter
-// gives none, and lag how old its newest sample is.
-func exporter(t *testing.T, serverID int, lag time.Duration) string {
+// exporter is a Prometheus with MySQL series. ids are the server_id of equal
+// parts of the range, one after the other; zero means the exporter gives none
+// there. lag is how old its newest sample is.
+func exporter(t *testing.T, ids []int, lag time.Duration) string {
 	t.Helper()
 	// Each series by a part of its query: where it starts and how it grows.
 	series := map[string][2]float64{
@@ -272,8 +274,8 @@ func exporter(t *testing.T, serverID int, lag time.Duration) string {
 		"mysql_global_status_max_used_connections":             {100, 0},
 		"clamp_min(mysql_global_status_uptime":                 {1_000_000, 0},
 	}
-	if serverID != 0 {
-		series["mysql_global_variables_server_id"] = [2]float64{float64(serverID), 0}
+	if slices.ContainsFunc(ids, func(id int) bool { return id != 0 }) {
+		series["mysql_global_variables_server_id"] = [2]float64{}
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -290,7 +292,13 @@ func exporter(t *testing.T, serverID int, lag time.Duration) string {
 			}
 			var values [][2]any
 			for at, i := start, 0; at <= end-lag.Seconds(); at, i = at+step, i+1 {
-				values = append(values, [2]any{at, strconv.FormatFloat(s[0]+s[1]*float64(i), 'f', -1, 64)})
+				v := s[0] + s[1]*float64(i)
+				if part == "mysql_global_variables_server_id" {
+					if v = float64(ids[min(int((at-start)/(end-start)*float64(len(ids))), len(ids)-1)]); v == 0 {
+						continue
+					}
+				}
+				values = append(values, [2]any{at, strconv.FormatFloat(v, 'f', -1, 64)})
 			}
 			result = append(result, map[string]any{"metric": map[string]string{}, "values": values})
 		}
@@ -306,11 +314,11 @@ const selector = `instance="db:9104"`
 
 // mysqlExported is a MySQL server with server_id 7 whose history is read from
 // an exporter.
-func mysqlExported(t *testing.T, serverID int, lag time.Duration) (*fake.Adapter, string) {
+func mysqlExported(t *testing.T, lag time.Duration, ids ...int) (*fake.Adapter, string) {
 	t.Helper()
 	a, dir := useChanges(t)
 	saveTarget(t, config.Target{Engine: "mysql", Host: "db.example.com",
-		Prometheus: &config.Prometheus{URL: exporter(t, serverID, lag), Selector: selector}})
+		Prometheus: &config.Prometheus{URL: exporter(t, ids, lag), Selector: selector}})
 	a.Info.Version = "8.4.3"
 	a.Config.Settings = map[string]engine.Setting{}
 	for name, value := range map[string]string{
@@ -330,7 +338,7 @@ func mysqlApply(t *testing.T, extra ...string) (string, error) {
 }
 
 func TestApplyPrometheusNeedsTheSelector(t *testing.T) {
-	a, _ := mysqlExported(t, 7, 0)
+	a, _ := mysqlExported(t, 0, 7)
 	out, err := mysqlApply(t)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -348,7 +356,7 @@ func TestApplyPrometheusNeedsTheSelector(t *testing.T) {
 	}
 
 	// Old samples are refused however the selector is confirmed.
-	a, _ = mysqlExported(t, 7, 3*time.Hour)
+	a, _ = mysqlExported(t, 3*time.Hour, 7)
 	if _, err := mysqlApply(t, "--confirm-selector", selector, "--yes"); err == nil ||
 		!strings.Contains(err.Error(), "the newest sample is") || len(a.Calls) != 0 {
 		t.Errorf("stale: %v, calls %q", err, a.Calls)
@@ -356,14 +364,14 @@ func TestApplyPrometheusNeedsTheSelector(t *testing.T) {
 }
 
 func TestApplyPrometheusServerID(t *testing.T) {
-	a, dir := mysqlExported(t, 8, 0)
+	a, dir := mysqlExported(t, 0, 8)
 	_, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
-	if err == nil || !strings.Contains(err.Error(), "server_id 8") || len(a.Calls) != 0 ||
+	if err == nil || !strings.Contains(err.Error(), "include server_id 8") || len(a.Calls) != 0 ||
 		len(files(t, dir, "*")) != 0 {
 		t.Errorf("another server: %v, calls %q", err, a.Calls)
 	}
 
-	a, _ = mysqlExported(t, 7, 0)
+	a, _ = mysqlExported(t, 0, 7)
 	out, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -389,10 +397,64 @@ func TestApplyPrometheusServerID(t *testing.T) {
 	}
 }
 
+// Every sample counts, not the newest alone: the counters of another server
+// would drive the advice.
+func TestApplyPrometheusMixedServerIDs(t *testing.T) {
+	firstOnly := make([]int, 500) // the sample before the window, or its first
+	for i := range firstOnly {
+		firstOnly[i] = 7
+	}
+	firstOnly[0] = 8
+	for name, ids := range map[string][]int{"8 then 7": {8, 7}, "7 then 8 then 7": {7, 8, 7}, "first": firstOnly} {
+		a, dir := mysqlExported(t, 0, ids...)
+		_, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
+		if err == nil || !strings.Contains(err.Error(), "include server_id 8,") || len(a.Calls) != 0 ||
+			len(files(t, dir, "*")) != 0 {
+			t.Errorf("%s: %v, calls %q", name, err, a.Calls)
+			continue
+		}
+		_, window, found := strings.Cut(err.Error(), "such as --window ")
+		if name == "first" || !found {
+			if name != "first" {
+				t.Errorf("%s: no window suggested: %v", name, err)
+			}
+			continue
+		}
+		window, _, _ = strings.Cut(window, "\n")
+		// The exporter lays the same ids over any range, so only the form of the
+		// suggestion can be checked here.
+		if d, err := time.ParseDuration(window); err != nil || d <= 0 || d >= 48*time.Hour/time.Duration(len(ids)) {
+			t.Errorf("%s: window %q: %v", name, window, err)
+		}
+	}
+
+	a, _ := mysqlExported(t, 0, 0, 7)
+	out, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
+	if err != nil || len(a.Calls) == 0 || !strings.Contains(out, "Verification of the server behind the selector "+
+		"is partial") || strings.Contains(out, "has the connected server's server_id") {
+		t.Errorf("some unnamed: %v, calls %q\n%s", err, a.Calls, out)
+	}
+}
+
+// The suggested window starts two sampling intervals after the switch.
+func TestAfterSwitch(t *testing.T) {
+	rest := []history.Sample{{At: now().Add(-3 * time.Hour)}, {At: now().Add(-2 * time.Hour),
+		Server: engine.Identity{ID: "7"}}}
+	got := afterSwitch(rest, "7", 5*time.Minute)
+	if !strings.HasSuffix(got, "--window 1h49m") && !strings.HasSuffix(got, "--window 1h50m") {
+		t.Errorf("suggestion %q", got)
+	}
+	for _, rest := range [][]history.Sample{nil, rest[:1]} {
+		if got := afterSwitch(rest, "7", time.Minute); !strings.HasPrefix(got, "wait for more samples") {
+			t.Errorf("none yet: %q", got)
+		}
+	}
+}
+
 // The counting of stored samples begins with the first one.
 func TestApplyPrometheusOnTheSameCounters(t *testing.T) {
 	for age, raised := range map[time.Duration]bool{time.Hour: false, 100 * time.Hour: true} {
-		a, _ := mysqlExported(t, 7, 0)
+		a, _ := mysqlExported(t, 0, 7)
 		a.Persisted = map[string]string{"max_connections": "100"}
 		a.StoredAges = map[string]time.Duration{"max_connections": age}
 		out, err := mysqlApply(t, "--confirm-selector", selector, "--yes")

@@ -306,6 +306,28 @@ func TestRollbackWaitsForTheLock(t *testing.T) {
 	}
 }
 
+// A lock file that cannot be opened at all does not stand in the way back. A
+// link into a directory that is not there stands for it, for root too.
+func TestRollbackWithoutALockFile(t *testing.T) {
+	a, dir := useChanges(t)
+	if out, err := apply(t, "--yes"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	id := changeID(t, dir)
+	lock := filepath.Join(dir, id+".lock")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "no-such", "lock"), lock); err != nil {
+		t.Skip(err)
+	}
+	out, err := run(t, "rollback", id)
+	if err != nil || liveValue(a, "work_mem") != "4096" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	contains(t, out, "Rolling back without the lock", "Restored and verified")
+}
+
 func TestRollbackBadID(t *testing.T) {
 	useChanges(t)
 	for _, id := range []string{"../../etc/passwd", "x"} {

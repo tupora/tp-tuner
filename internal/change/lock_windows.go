@@ -4,6 +4,7 @@ package change
 
 import (
 	"errors"
+	"fmt"
 	"syscall"
 )
 
@@ -18,11 +19,17 @@ func lockFile(path string) (func(), error) {
 	}
 	h, err := syscall.CreateFile(name, syscall.GENERIC_WRITE, 0, nil, syscall.OPEN_ALWAYS,
 		syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil && !errors.Is(err, sharingViolation) {
+		// An existing file opened for reading is shared with nobody too.
+		openErr := err
+		h, err = syscall.CreateFile(name, syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING,
+			syscall.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil && !errors.Is(err, sharingViolation) {
+			return nil, fmt.Errorf("%w: %w", ErrLockFile, openErr)
+		}
+	}
 	if errors.Is(err, sharingViolation) {
 		return nil, errLocked
-	}
-	if err != nil {
-		return nil, err
 	}
 	return func() { _ = syscall.CloseHandle(h) }, nil
 }

@@ -358,6 +358,27 @@ func TestRuleJudgedSettingWithAnUnreadTime(t *testing.T) {
 	}
 }
 
+// An existing lock file that cannot be written is still locked, and one that
+// cannot be opened says so.
+func TestLockOfAFileThatCannotBeWritten(t *testing.T) {
+	const id = "20260102T150405Z-0a1b2c3d4e5f"
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, id+".lock"), nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := Lock(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, err := Lock(dir, id); err == nil || errors.Is(err, ErrLockFile) || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("a second lock: %v", err)
+	}
+	if _, err := Lock(filepath.Join(dir, "no-such"), id); !errors.Is(err, ErrLockFile) {
+		t.Errorf("no file: %v", err)
+	}
+}
+
 const pool = "innodb_buffer_pool_size"
 
 // poolRecord is a pool raised from 1 GiB to 2 GiB, on a server that now holds

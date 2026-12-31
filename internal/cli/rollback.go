@@ -31,15 +31,21 @@ func newRollbackCmd() *cobra.Command {
 				return err
 			}
 			// Held until the end, and the file read again under it.
+			out := &lines{w: cmd.OutOrStdout()}
 			unlock, err := change.Lock(dir, r.ID)
-			if err != nil {
+			switch {
+			// A way back must not depend on the file system taking writes.
+			case errors.Is(err, change.ErrLockFile):
+				out.printf("Warning: %s. Rolling back without the lock: make sure that no other tp-tuner is "+
+					"applying or rolling back change %s.", plain(err.Error()), r.ID)
+			case err != nil:
 				return err
+			default:
+				defer unlock()
 			}
-			defer unlock()
 			if r, err = change.Load(dir, r.ID); err != nil {
 				return err
 			}
-			out := &lines{w: cmd.OutOrStdout()}
 			if !slices.ContainsFunc(r.Changes, func(c change.Entry) bool {
 				return c.Status == change.StatusStarted || c.Status == change.StatusApplied
 			}) {

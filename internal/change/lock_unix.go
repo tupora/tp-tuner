@@ -6,6 +6,7 @@ package change
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 )
@@ -13,7 +14,12 @@ import (
 func lockFile(path string) (func(), error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
-		return nil, err
+		// flock works on a file opened for reading too, as on a read-only
+		// file system.
+		var readErr error
+		if f, readErr = os.Open(path); readErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrLockFile, err)
+		}
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()

@@ -272,13 +272,18 @@ func (p poolSize) matches(size int64) bool {
 	return short <= chunks*p.page && -short <= chunks*max(p.largePage, 64<<10)
 }
 
+// chunked is the whole chunks held, in bytes: the size the advice is for. It is
+// not rounded to the instances, which would give back up to a step that is not
+// there, at times all that the variable reads.
+func (p poolSize) chunked() int64 { return p.held / (p.chunk - p.page) * p.chunk }
+
 // size is the value to set so that the server takes the pool for what it
 // holds: the whole chunks held, rounded up as the server rounds, so that
 // setting it shrinks the pool as a whole by nothing. With several instances
 // that hold unequal shares, one of them can shrink while another grows.
 func (p poolSize) size() int64 {
 	step := p.chunk * p.instances
-	return (p.held/(p.chunk-p.page)*p.chunk + step - 1) / step * step
+	return (p.chunked() + step - 1) / step * step
 }
 
 // unheld says why size, as the variable reads it, cannot be taken for what the
@@ -302,7 +307,7 @@ func (a *Adapter) unheld(ctx context.Context, size string) string {
 // holds came to. The zero value is agreement.
 type poolCheck struct {
 	// held is what the pool holds, in bytes, when that is not what is shown;
-	// pages is the same in pages, and size in whole steps.
+	// pages is the same in pages, and size in whole chunks.
 	held, pages, size int64
 	// unverified says why the size shown could not be checked.
 	unverified string
@@ -311,7 +316,7 @@ type poolCheck struct {
 // poolDiffers words a pool that does not hold what the variable reads.
 func poolDiffers(shown string, held, size int64) string {
 	return fmt.Sprintf("%s shows %s but the pool holds %d bytes, as after a resize that failed; tp-tuner uses "+
-		"%d, the size held in whole steps. Setting %s again resizes nothing: first set another size with SET "+
+		"%d, the size held in whole chunks. Setting %s again resizes nothing: first set another size with SET "+
 		"GLOBAL, or restart the server", bufferPool, shown, held, size, shown)
 }
 
@@ -374,7 +379,7 @@ func (a *Adapter) checkPool(ctx context.Context, shown string) poolCheck {
 	case p.agrees(n):
 		return poolCheck{}
 	}
-	return poolCheck{held: p.held, pages: p.held / p.page, size: p.size()}
+	return poolCheck{held: p.held, pages: p.held / p.page, size: p.chunked()}
 }
 
 // byHand is what to do about a pool that reads size and holds something else.
@@ -456,12 +461,13 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 	if status == poolSizeRefused {
 		left = live
 	}
-	return status, a.asLeft(ctx, name, left, persisted, p.held, size)
+	return status, a.asLeft(ctx, name, left, status, persisted, p.held, size)
 }
 
 // poolNow is the pool as read again.
 type poolNow struct {
 	done            bool // no resize is running
+	status          string
 	live, persisted string
 	size            poolSize
 }
@@ -469,7 +475,7 @@ type poolNow struct {
 func (a *Adapter) poolAgain(ctx context.Context, name string) (poolNow, error) {
 	var now poolNow
 	var err error
-	if now.done, _, err = a.resizeDone(ctx); err != nil {
+	if now.done, now.status, err = a.resizeDone(ctx); err != nil {
 		return now, err
 	}
 	if now.live, err = a.live(ctx, name); err != nil {
@@ -499,15 +505,17 @@ func (a *Adapter) unchanged(ctx context.Context, name, live, persisted string, h
 // statements that follow do not undo what someone else has set since. The
 // server writes the variable before it reports the end of a resize. The pool
 // may have grown towards size, where instances differed. live is the variable
-// expected.
-func (a *Adapter) asLeft(ctx context.Context, name, live, persisted string, held, size int64) error {
+// expected. One below it counts only while the resize status still reads as
+// settled, what settle returned for this SET: another resize writes another
+// text, unless it ends within the same second.
+func (a *Adapter) asLeft(ctx context.Context, name, live, settled, persisted string, held, size int64) error {
 	now, err := a.poolAgain(ctx, name)
 	if err != nil {
 		return fmt.Errorf("nothing more was set: %w", err)
 	}
 	// After a size the server refused, the variable expected is the old one.
 	asSet := now.live == live ||
-		live == strconv.FormatInt(size, 10) && now.size.endedShort(now.live, size, held)
+		live == strconv.FormatInt(size, 10) && now.status == settled && now.size.endedShort(now.live, size, held)
 	if !now.done || !asSet || now.persisted != persisted ||
 		!now.size.matches(min(max(now.size.held, held), size)) {
 		return fmt.Errorf("%s: the pool changed meanwhile, so nothing more was set; run the command again", name)

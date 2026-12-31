@@ -3,6 +3,7 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -994,6 +995,8 @@ type resizedServer struct {
 	held      []int64 // bytes
 	live      string  // the variable when read again
 	largePage int64
+	chunk     int64 // 128M and one instance when zero
+	instances int64
 	heldErr   error
 	heldReads int
 }
@@ -1026,8 +1029,8 @@ func (s *resizedServer) Query(ctx context.Context, q string, args ...any) ([]map
 		if len(s.held) > 1 {
 			s.held = s.held[1:]
 		}
-		return rows{{"pages": held / poolPage, "page": int64(poolPage), "chunk": int64(128 << 20),
-			"instances": int64(1), "large_page": s.largePage}}, nil
+		return rows{{"pages": held / poolPage, "page": int64(poolPage), "chunk": cmp.Or(s.chunk, 128<<20),
+			"instances": cmp.Or(s.instances, 1), "large_page": s.largePage}}, nil
 	case fmt.Sprintf(liveSQLFormat, bufferPool):
 		return rows{variable(bufferPool, s.live)}, nil
 	}
@@ -1153,6 +1156,91 @@ func TestPoolUnverifiedAfterTheGrantWasNamed(t *testing.T) {
 	why := conf.Settings[safety.MySQLPoolUnverified].Value
 	if err != nil || !strings.Contains(why, "unverified") || strings.Contains(why, "Access denied") {
 		t.Errorf("%q, %v", why, err)
+	}
+}
+
+// advised runs the rules and guardrails as recommend does, on the settings read
+// from the server laid over the fixture, on a host with ramMB of memory.
+func advised(t *testing.T, s *resizedServer, ramMB int64, over map[string]string) ([]recommend.Recommendation, []string) {
+	t.Helper()
+	conf, err := adapter(s).CurrentConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := fixture(t)
+	in.Version, in.HostInfo.RAMBytes = "8.4.3", ramMB<<20
+	for name, value := range over {
+		set(&in, name, value)
+	}
+	for key, setting := range conf.Settings {
+		if strings.HasPrefix(key, bufferPool) {
+			in.Config.Settings[key] = setting
+		}
+	}
+	current := map[string]safety.Setting{}
+	for name, setting := range in.Config.Settings {
+		current[name] = safety.Setting{Value: setting.Value, Unit: setting.Unit}
+	}
+	recs, warnings := safety.Apply(rules.Run(Name, in), safety.Context{Catalog: in.Catalog, Version: in.Version,
+		Host: in.HostInfo, Current: current, Uptime: in.Snapshot.Uptime})
+	return recs, append(rules.Warnings(Name, in), warnings...)
+}
+
+// Rounded up to the instances, 1152M held of 8 x 128M would be given as the 2
+// GiB shown, so that the warning denied itself and no raise was advised.
+func TestPoolSizeHeldWithSeveralInstances(t *testing.T) {
+	const held = 9 * (128*mib - poolPage)
+	s := newResizedServer("2147483648", held)
+	s.instances = 8
+	recs, warnings := advised(t, s, 16384, map[string]string{
+		"innodb_buffer_pool_chunk_size": "134217728", "innodb_buffer_pool_instances": "8",
+		safety.MySQLSizeSource: "DYNAMIC", safety.MySQLInstancesSource: "COMMAND_LINE",
+	})
+	pool := poolRec(recs)
+	if pool == nil || pool.Current != "1152" || pool.Recommended != "2048" ||
+		!strings.Contains(strings.Join(pool.Notes, "\n"), "shows 2147483648 bytes but does not hold them") {
+		t.Errorf("advice: %+v %q", pool, warnings)
+	}
+	if want := fmt.Sprintf("shows 2147483648 but the pool holds %d bytes, as after a resize that failed; "+
+		"tp-tuner uses 1207959552, the size held in whole chunks", held); !strings.Contains(
+		strings.Join(warnings, "\n"), want) {
+		t.Errorf("warnings: %q", warnings)
+	}
+}
+
+// Without large pages, a pool that holds less than is shown is always given
+// less than is shown.
+func TestPoolChunkedBelowShown(t *testing.T) {
+	for _, chunk := range []int64{mib, 8 * mib, 128 * mib} {
+		for _, chunks := range []int64{1, 9, 64, 2048} {
+			shown := chunks * chunk
+			p := poolSize{page: poolPage, chunk: chunk, instances: 8}
+			// The most held that does not count as what is shown, and less.
+			for _, short := range []int64{chunks*poolPage + poolPage, chunk, shown / 2} {
+				p.held = (shown - short) / poolPage * poolPage
+				if p.held <= 0 || p.matches(shown) {
+					continue
+				}
+				if got := p.chunked(); got >= shown {
+					t.Errorf("chunk %d x %d short %d: %d", chunk, chunks, short, got)
+				}
+			}
+		}
+	}
+}
+
+// recommend names no size to restart with for a pool that holds less than shown.
+func TestPoolNoRestartAdviceWhenShortOfShown(t *testing.T) {
+	s := newResizedServer("8589934592", 40*(128*mib-poolPage)) // 5 GiB of the 8 shown
+	s.instances = 8
+	recs, warnings := advised(t, s, 32768, map[string]string{
+		"innodb_buffer_pool_chunk_size": "134217728", "innodb_buffer_pool_instances": "8",
+		safety.MySQLSizeSource: "DYNAMIC", safety.MySQLChunkSource: "COMMAND_LINE",
+	})
+	all := strings.Join(warnings, "\n")
+	if poolRec(recs) != nil || strings.Contains(all, "PERSIST_ONLY") ||
+		!strings.Contains(all, "no size can be given yet: restart the server, or set another size with SET GLOBAL") {
+		t.Errorf("%+v %q", recs, warnings)
 	}
 }
 

@@ -427,6 +427,56 @@ func TestMySQLPoolRestartHint(t *testing.T) {
 	}
 }
 
+// A pool that does not hold what the variable reads is advised from the size it
+// holds. Persisting that size would make a failed resize permanent, so no size
+// to restart with is named for it.
+func TestMySQLPoolNoRestartSizeForAPoolNotHeld(t *testing.T) {
+	const less = "the pool holds less than the server shows, so no size can be given yet: restart the server, " +
+		"or set another size with SET GLOBAL first, then run again"
+	// shown says what the server shows, and held is the size it holds, in MB.
+	shown := func(c Context, shownMB, heldMB int) Context {
+		c.Current[MySQLPoolShown] = Setting{Value: strconv.Itoa(shownMB << 20), Unit: "B"}
+		c.Current[MySQLPoolHeld] = Setting{Value: strconv.Itoa(heldMB << 20), Unit: "B"}
+		return c
+	}
+	for _, version := range []string{"8.0.46", "8.4.13"} {
+		for _, c := range []struct{ ram, shown, held, proposed, chunk, instances int }{
+			{1536, 768, 480, 998, 32, 1}, {2048, 768, 480, 998, 32, 1}, {32768, 8192, 5120, 10240, 128, 8},
+		} {
+			for name, set := range map[string][2]string{
+				"self-managed": {},
+				"managed":      {MySQLManagedService, "Amazon RDS"},
+				"not loaded":   {"persisted_globals_load", "OFF"},
+			} {
+				name = fmt.Sprintf("%s %v %s", version, c, name)
+				ctx := poolContext(t, version, c.ram, c.held, c.chunk, c.instances, "DYNAMIC", file, compiled)
+				if set[0] != "" {
+					ctx.Current[set[0]] = Setting{Value: set[1]}
+				}
+				ctx.ManagedService = ctx.Current[MySQLManagedService].Value
+				// Without the shown size a restart with the size is asked for.
+				size := fmt.Sprintf("innodb_buffer_pool_size = %d, ", c.held<<20)
+				if _, warnings := guardPool(ctx, c.held, c.proposed); !contains(warnings, size) {
+					t.Errorf("%s: %q", name, warnings)
+				}
+				heldFor(t, name, shown(ctx, c.shown, c.held), c.held, c.proposed, less)
+			}
+		}
+	}
+
+	ctx := shown(poolContext(t, "8.4.13", 1536, 480, 32, 1, "DYNAMIC", file, compiled), 256, 480)
+	heldFor(t, "holds more", ctx, 480, 998, strings.Replace(less, "holds less", "holds more", 1))
+	// Only the budget stands in the way.
+	if why := mysqlPool(ctx).held(480<<20, 998<<20, 1536<<20, 480<<20, 480<<20); why != "" {
+		t.Errorf("no room: %q", why)
+	}
+	// What the user has to fix, and names no size, is still said.
+	delete(ctx.Current, MySQLPersistedRead)
+	if _, warnings := guardPool(ctx, 480, 998); !contains(warnings, "make both readable to the tp-tuner user") {
+		t.Errorf("unreadable: %q", warnings)
+	}
+}
+
 // R7: rather than below half of RAM, the next size above the target.
 func TestMySQLPoolNextSizeAboveTarget(t *testing.T) {
 	ctx := poolContext(t, "8.0.46", 1100, 1024, 256, 1, file, file, compiled)

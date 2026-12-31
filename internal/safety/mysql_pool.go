@@ -612,6 +612,22 @@ func (p MySQLPool) unknown(current, want float64) string {
 	return ""
 }
 
+// unheld says that no size can be given for a pool that does not hold what the
+// variable reads, or nothing. Every size here is worked out from the size held,
+// and persisting one would make a resize that failed permanent.
+func (p MySQLPool) unheld() string {
+	shown := p.number(MySQLPoolShown, 0)
+	if shown == 0 {
+		return ""
+	}
+	than := "more"
+	if p.number(MySQLPoolHeld, 0) < shown {
+		than = "less"
+	}
+	return "the pool holds " + than + " than the server shows, so no size can be given yet: restart the server, " +
+		"or set another size with SET GLOBAL first, then run again"
+}
+
 // held says why a change from current to want bytes may have no size, as far
 // as the settings tell, and what to do about it. No size named for a restart
 // raises the pool past room, what the memory budget leaves it now; the runs
@@ -622,6 +638,8 @@ func (p MySQLPool) unknown(current, want float64) string {
 // instances. A raise that this would round above both the running size and what
 // is left to it has only the budget in the way. A reduction that it would round
 // to a layout no start keeps, such as a size of zero, names no size.
+//
+// A pool that does not hold what the variable reads is named no size at all.
 func (p MySQLPool) held(current, want, ram, room, later float64) string {
 	wanted, limit := want, want
 	if want > current {
@@ -646,6 +664,9 @@ func (p MySQLPool) held(current, want, ram, room, later float64) string {
 				return ""
 			}
 		}
+		if why := p.unheld(); why != "" {
+			return why
+		}
 		const turnOn = "turn it ON in the startup options, "
 		request := turnOn + "restart, then run again"
 		// What allowing found is kept at a start; the fallback may not be.
@@ -656,12 +677,15 @@ func (p MySQLPool) held(current, want, ram, room, later float64) string {
 			"; that restart also loads every other setting in performance_schema.persisted_variables, " +
 			"so check those first"
 	}
-	if !ok {
-		if limit < want {
-			if _, _, _, unbounded := p.allowing(want, want, ram, math.Inf(1)); unbounded {
-				return ""
-			}
+	if !ok && limit < want {
+		if _, _, _, unbounded := p.allowing(want, want, ram, math.Inf(1)); unbounded {
+			return ""
 		}
+	}
+	if why := p.unheld(); why != "" {
+		return why
+	}
+	if !ok {
 		none := "no " + chunkVariable + " and " + instancesVariable + " were found that allow it"
 		if cause != "" {
 			none = cause + "; " + none

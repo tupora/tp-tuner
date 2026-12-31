@@ -1064,6 +1064,8 @@ func TestPoolEndsShortByAStep(t *testing.T) {
 		"a chunk less held":      func(v *variables) { v.pool.held, v.global[bufferPool] = 64*gib-chunk, step(-1) },
 		"persisted meanwhile":    func(v *variables) { v.persisted[bufferPool] = asked },
 		"what was held is shown": func(v *variables) { v.global[bufferPool] = asked },
+		// The same values, but not the resize that this SET ended with.
+		"resized since": func(v *variables) { v.resize = []string{"Completed resizing buffer pool at 261231 11:00:59."} },
 	} {
 		v := short()
 		afterSettled(v, do)

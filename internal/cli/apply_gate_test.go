@@ -283,8 +283,9 @@ func exporter(t *testing.T, serverID int, lag time.Duration) string {
 		result := []any{}
 		for part, s := range series {
 			query := q.Get("query")
-			if !strings.Contains(query, part+"{") && !strings.Contains(query, part+"}") &&
-				!(strings.HasPrefix(part, "clamp_min") && strings.Contains(query, part)) {
+			named := strings.Contains(query, part+"{") || strings.Contains(query, part+"}") ||
+				(strings.HasPrefix(part, "clamp_min") && strings.Contains(query, part))
+			if !named {
 				continue
 			}
 			var values [][2]any

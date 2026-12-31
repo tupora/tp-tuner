@@ -128,6 +128,13 @@ func TestLowConfidenceFlagLiftsNothingElse(t *testing.T) {
 		}
 	}
 
+	// So is one found only after the gate: here the budget cannot be checked.
+	in := input(t, "postgres", "16.4", map[string]engine.Setting{"work_mem": setting("4096", "kB")},
+		low(rec("work_mem", "4096", "8192", "kB")))
+	if reason := refusal(MakePlan(in), "work_mem"); !strings.Contains(reason, "memory budget not checked") {
+		t.Errorf("after the gate: %q", reason)
+	}
+
 	// What only the server knows is shown too.
 	a := fake.New()
 	a.Problems = map[string]string{"work_mem": "set for a role"}

@@ -316,6 +316,24 @@ func TestStoppedRollbackSaysWhatWasLeftAlone(t *testing.T) {
 	}
 }
 
+func TestRollbackGoesOnPastASettingThatWouldChangeAnother(t *testing.T) {
+	a := fake.New()
+	req, r, res := applied(t, a)
+	// The middle change, so that an older one comes after it.
+	a.RestoreErr = map[string]error{"max_wal_size": engine.CoupledError{Reason: "it would move the other one"}}
+	got, err := Rollback(context.Background(), a, r, req.Dir)
+	if err == nil || !strings.Contains(err.Error(), "max_wal_size (it would move the other one)") ||
+		strings.Contains(err.Error(), "stopped") {
+		t.Errorf("err = %v", err)
+	}
+	if len(got.Restored) != 2 || len(got.Conflicting) != 1 || values(a) != "4 2048 4096" {
+		t.Errorf("values %s, %+v", values(a), got)
+	}
+	if s := statuses(t, req.Dir, res.ID); s != "restored applied restored" {
+		t.Errorf("statuses %s", s)
+	}
+}
+
 const pool = "innodb_buffer_pool_size"
 
 // poolRecord is a pool raised from 1 GiB to 2 GiB, on a server that now holds

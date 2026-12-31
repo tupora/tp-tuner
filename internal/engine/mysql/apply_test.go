@@ -234,6 +234,30 @@ func TestIOPairGuard(t *testing.T) {
 	}
 }
 
+// Only the conflict of the two I/O capacity settings is marked as one.
+func TestRestoreThatWouldChangeAnotherSetting(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	v := vars()
+	a := adapter(v)
+	var coupled engine.CoupledError
+	v.global["innodb_io_capacity"] = "3000"
+	err := a.Restore(ctx, "innodb_io_capacity_max", engine.SettingState{Live: "2000"})
+	if !errors.As(err, &coupled) || len(v.ran) != 0 {
+		t.Errorf("below the capacity: %v, ran %q", err, v.ran)
+	}
+	v.global["innodb_io_capacity"] = "200"
+	err = a.Restore(ctx, "innodb_io_capacity", engine.SettingState{Live: "3000"})
+	if !errors.As(err, &coupled) || len(v.ran) != 0 {
+		t.Errorf("above the maximum: %v, ran %q", err, v.ran)
+	}
+	v.global["innodb_io_capacity"] = "unknown"
+	err = a.Restore(ctx, "innodb_io_capacity_max", engine.SettingState{Live: "2000"})
+	if err == nil || errors.As(err, &coupled) {
+		t.Errorf("a value that cannot be compared: %v", err)
+	}
+}
+
 func TestBufferPoolWaitsForTheResize(t *testing.T) {
 	fast(t)
 	ctx := context.Background()

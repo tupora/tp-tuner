@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+// CoupledError is returned by Set and Restore, before they change anything,
+// when the server would change another setting, or cap this one, to go with it.
+type CoupledError struct{ Reason string }
+
+func (e CoupledError) Error() string { return e.Reason }
+
 // SettingState is one setting as the server holds it now.
 type SettingState struct {
 	// Live is the value in effect, raw and in the server's own unit, in the

@@ -350,6 +350,9 @@ type Restored struct {
 	Already  []string // found as they were
 	// LeftAlone names settings changed by someone else since, with their state.
 	LeftAlone []string
+	// Conflicting names settings whose earlier value would now change another
+	// one, which someone else set since, with the reason.
+	Conflicting []string
 	// Warnings are what a restore does besides bringing settings back.
 	Warnings []string
 	// unsaved are the restores the rollback file could not be told of.
@@ -372,6 +375,10 @@ func Rollback(ctx context.Context, a engine.Adapter, r *Record, dir string) (Res
 	if len(res.LeftAlone) > 0 {
 		errs = append(errs, fmt.Errorf("not rolled back, because someone else changed them since: %s",
 			strings.Join(res.LeftAlone, "; ")))
+	}
+	if len(res.Conflicting) > 0 {
+		errs = append(errs, fmt.Errorf("left alone, because another setting has been changed since: %s",
+			strings.Join(res.Conflicting, "; ")))
 	}
 	if len(res.unsaved) > 0 {
 		errs = append(errs, fmt.Errorf("restored on the server, but the rollback file could not be updated: %w",
@@ -465,7 +472,12 @@ func rollbackOne(ctx context.Context, a engine.Adapter, r *Record, c *Entry, dir
 	}
 	err = a.Restore(ctx, c.Knob, engine.SettingState{Live: c.PreviousLive, Persisted: c.PreviousPersisted})
 	after, stateErr := a.State(ctx, c.Knob)
+	var coupled engine.CoupledError
 	switch {
+	case errors.As(err, &coupled):
+		// Nothing was changed; the other settings can still be restored.
+		res.Conflicting = append(res.Conflicting, fmt.Sprintf("%s (%s)", c.Knob, coupled.Reason))
+		return nil
 	case stateErr != nil:
 		return errors.Join(err, fmt.Errorf("the state afterwards is unknown: %w", stateErr))
 	case err != nil:

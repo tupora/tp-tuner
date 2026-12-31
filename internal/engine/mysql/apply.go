@@ -302,9 +302,11 @@ func (a *Adapter) checkIOPair(ctx context.Context, name, value string) error {
 	case !okV || !okO:
 		return fmt.Errorf("cannot compare %s %q with %s %q", name, value, other, live)
 	case above && v < o:
-		return fmt.Errorf("%s %s is below %s %s: the server would change it too", name, value, other, live)
+		return engine.CoupledError{Reason: fmt.Sprintf("%s %s is below %s %s: the server would change it too",
+			name, value, other, live)}
 	case !above && v > o:
-		return fmt.Errorf("%s %s is above %s %s: the server would cap it", name, value, other, live)
+		return engine.CoupledError{Reason: fmt.Sprintf("%s %s is above %s %s: the server would cap it",
+			name, value, other, live)}
 	}
 	return nil
 }

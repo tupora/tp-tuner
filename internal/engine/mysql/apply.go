@@ -36,10 +36,15 @@ FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
 	// The final status of a resize that failed, from buf_pool_resize() in
 	// storage/innobase/buf/buf0buf.cc of MySQL 8.0 and 8.4.
 	poolResizeFailed = "Resizing buffer pool failed, finished resizing at "
-	bufferPool       = "innodb_buffer_pool_size"
-	poolChunkKey     = "innodb_buffer_pool_chunk_size"
-	ioCapacityKey    = "innodb_io_capacity"
-	ioMaxKey         = "innodb_io_capacity_max"
+	// The status of a size the server did not accept, which leaves the pool as
+	// it was, from innodb_buffer_pool_size_update() in
+	// storage/innobase/handler/ha_innodb.cc of MySQL 8.0 and 8.4. The SET
+	// itself succeeds, and the text is the same every time.
+	poolSizeRefused = "Failed to validate requested buffer pool size."
+	bufferPool      = "innodb_buffer_pool_size"
+	poolChunkKey    = "innodb_buffer_pool_chunk_size"
+	ioCapacityKey   = "innodb_io_capacity"
+	ioMaxKey        = "innodb_io_capacity_max"
 )
 
 // How long a change may take to show. Replaced in tests.
@@ -47,7 +52,12 @@ var (
 	applyDeadline = 10 * time.Second
 	// A buffer pool is resized in the background.
 	resizeDeadline = 10 * time.Minute
-	pollInterval   = 500 * time.Millisecond
+	// The server replaces the status within the SET that starts a resize, so a
+	// failure that is still the one read before it, with the size not reached
+	// and no resize seen, is its answer to this SET in the same words. The
+	// grace allows for a resize that shows late all the same.
+	resizeGrace  = 30 * time.Second
+	pollInterval = 500 * time.Millisecond
 )
 
 // Preflight refuses a server on which a persisted value would not survive a
@@ -374,8 +384,14 @@ func (a *Adapter) resizeDone(ctx context.Context) (bool, string, error) {
 		status = text(rows[0]["Value"])
 	}
 	done := status == "" || strings.HasPrefix(status, "Completed") ||
-		strings.HasPrefix(status, "Size did not change") || strings.HasPrefix(status, poolResizeFailed)
+		strings.HasPrefix(status, "Size did not change") || resizeFailed(status)
 	return done, status, nil
+}
+
+// resizeFailed reports whether status is the final one of a resize that did
+// not happen, or not in full.
+func resizeFailed(status string) bool {
+	return strings.HasPrefix(status, poolResizeFailed) || status == poolSizeRefused
 }
 
 // statusBefore is the resize status before a SET, to tell an old failure from
@@ -392,7 +408,8 @@ func (a *Adapter) statusBefore(ctx context.Context, name string) (string, error)
 // size before it has it, so there the resize must have finished too, on two
 // reads in a row as it starts in the background. A failed resize ends the wait
 // at once. The status before the SET tells it from an earlier failure, which
-// stays until the next resize starts; its text ends with the time, in seconds.
+// stays until the next resize starts. One with the same words is given
+// resizeGrace.
 func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 	limit := applyDeadline
 	if name == bufferPool {
@@ -401,6 +418,7 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	finished, resized := 0, false
+	began := time.Now()
 	var chunk int64
 	if name == bufferPool {
 		chunk = a.poolChunk(ctx)
@@ -418,7 +436,9 @@ func (a *Adapter) await(ctx context.Context, name, value, before string) error {
 				return err
 			}
 			running, resized = !done, resized || !done
-			if strings.HasPrefix(status, poolResizeFailed) && (resized || status != before) {
+			// A failure in the words of before may yet be replaced.
+			late := !engine.Reached(live, value, chunk) && time.Since(began) >= resizeGrace
+			if resizeFailed(status) && (resized || status != before || late) {
 				return fmt.Errorf("%s: the server could not resize the buffer pool (%q); it reports %q instead of %s",
 					name, status, live, value)
 			}

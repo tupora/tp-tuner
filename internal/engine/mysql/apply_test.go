@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/engine"
 )
 
@@ -35,6 +38,8 @@ type variables struct {
 	source            string // of the value, as variables_info names it
 	uptime            string // of the server, in seconds
 	short             int    // what SET leaves the running value below the one asked for
+	stopAt            string // the size a resize of the pool fails at
+	onStatus          func(status string)
 }
 
 var setRE = regexp.MustCompile("^SET (PERSIST|GLOBAL) `([a-z_]+)` = ([0-9]+)$")
@@ -71,6 +76,9 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 				v.resize = v.resize[1:]
 			}
 		}
+		if v.onStatus != nil {
+			v.onStatus(status)
+		}
 		return rows{variable("Innodb_buffer_pool_resize_status", status)}, nil
 	}
 	v.ran = append(v.ran, q)
@@ -81,6 +89,10 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 		if !v.stuck {
 			n, _ := strconv.Atoi(m[3])
 			v.global[m[2]] = strconv.Itoa(n - v.short)
+		}
+		if m[2] == bufferPool && v.stopAt != "" {
+			v.global[m[2]] = v.stopAt
+			v.resize = []string{poolResizeFailed + "261231 11:00:00."}
 		}
 		return nil, nil
 	}
@@ -324,6 +336,118 @@ func TestFailedResize(t *testing.T) {
 	// Nor one that needs no resize.
 	if err := a.Restore(ctx, bufferPool, engine.SettingState{Live: "268435456"}); err != nil {
 		t.Errorf("Restore after an old failure: %v", err)
+	}
+}
+
+// A pool lowered from 4 GiB to 2 GiB whose rollback ends part way, after each
+// of its steps, is restored by running the rollback again.
+func TestRestoreOfThePoolRunAgain(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	const gib2, gib3, gib4 = "2147483648", "3221225472", "4294967296"
+	const id = "20260102T150405Z-0a1b2c3d4e5f"
+	set := "SET GLOBAL `innodb_buffer_pool_size` = " + gib4
+	reset := "RESET PERSIST IF EXISTS `innodb_buffer_pool_size`"
+	for name, tt := range map[string]struct {
+		persisted    bool // before the change
+		fail, stopAt string
+	}{
+		"persisted before, the resize fails":             {persisted: true, stopAt: gib3},
+		"SET GLOBAL fails":                               {fail: set},
+		"RESET PERSIST fails":                            {fail: reset},
+		"the resize fails":                               {stopAt: gib3},
+		"nothing persisted, RESET after a failed resize": {fail: reset, stopAt: gib3},
+	} {
+		v := vars()
+		v.global[bufferPool], v.persisted[bufferPool] = gib2, gib2
+		previous := "null"
+		if tt.persisted {
+			previous = `"` + gib4 + `"`
+		}
+		dir := filepath.Join(t.TempDir(), "changes")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		record := `{"format":1,"id":"` + id + `","target":"prod","engine":"mysql","server_version":"8.4.3",` +
+			`"created":"2026-01-02T15:04:05Z","server":{"id":"1","endpoint":"h:1","role":"primary","instance":""},` +
+			`"changes":[{"knob":"` + bufferPool + `","previous_live":"` + gib4 + `","previous_persisted":` +
+			previous + `,"new":"` + gib2 + `","status":"applied"}]}`
+		if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rollback := func() error {
+			r, err := change.Load(dir, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = change.Rollback(ctx, adapter(v), r, dir)
+			return err
+		}
+		v.fail[tt.fail], v.stopAt = errors.New("lost"), tt.stopAt
+		if tt.fail == "" {
+			delete(v.fail, tt.fail)
+		}
+		if err := rollback(); err == nil {
+			t.Errorf("%s: the first run did not fail", name)
+		}
+		clear(v.fail)
+		v.stopAt, v.resize = "", nil
+		err := rollback()
+		kept, persisted := v.persisted[bufferPool]
+		if err != nil || v.global[bufferPool] != gib4 || persisted != tt.persisted || persisted && kept != gib4 {
+			t.Errorf("%s: %v, live %s, persisted %v", name, err, v.global[bufferPool], v.persisted)
+		}
+	}
+}
+
+// The text is that of innodb_buffer_pool_size_update() in
+// storage/innobase/handler/ha_innodb.cc of MySQL 8.0 and 8.4. It is the same
+// every time, so it may be what the status said before the SET.
+func TestRefusedPoolSize(t *testing.T) {
+	fast(t)
+	grace := resizeGrace
+	t.Cleanup(func() { resizeGrace = grace })
+	resizeDeadline, resizeGrace = time.Hour, 20*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const refused = "Failed to validate requested buffer pool size."
+	for name, statuses := range map[string][]string{
+		"new":      {"", refused},
+		"repeated": {refused},
+	} {
+		v := vars()
+		v.stuck, v.resize = true, statuses
+		bounded, stop := context.WithTimeout(ctx, 5*time.Second)
+		err := adapter(v).Set(bounded, bufferPool, "268435456")
+		if err == nil || !strings.Contains(err.Error(), "could not resize") || bounded.Err() != nil {
+			t.Errorf("%s: Set = %v", name, err)
+		}
+		stop()
+	}
+
+	v := vars()
+	v.resize = []string{refused}
+	if s, err := adapter(v).State(ctx, bufferPool); err != nil || s.Busy != "" {
+		t.Errorf("state = %+v, %v", s, err)
+	}
+
+	// The old words, then a resize that shows late and works: the running
+	// value follows only when it has.
+	resizeGrace = 5 * time.Second
+	for name, statuses := range map[string][]string{
+		"seen running":     {refused, refused, refused, "Resizing hash tables.", "Completed resizing buffer pool at x."},
+		"never seen at it": {refused, refused, refused, "Completed resizing buffer pool at x."},
+	} {
+		v := vars()
+		v.stuck, v.resize = true, statuses
+		v.onStatus = func(status string) {
+			if strings.HasPrefix(status, "Completed") {
+				v.global[bufferPool] = "268435456"
+			}
+		}
+		if err := adapter(v).Set(ctx, bufferPool, "268435456"); err != nil {
+			t.Errorf("%s: Set = %v", name, err)
+		}
 	}
 }
 

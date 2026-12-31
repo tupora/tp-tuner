@@ -21,9 +21,16 @@ type SettingState struct {
 	// Problem says why this setting cannot safely be changed right now; empty
 	// when it can.
 	Problem string
-	// StoredAge is how long ago Persisted may last have been stored, by the
-	// server's clock: it was stored no later than that. Zero is unknown.
+	// Changed says that a value that is not persisted may have been set since
+	// the server started, which only some servers tell.
+	Changed bool
+	// StoredAge is how long ago Persisted, or the value of a Changed setting,
+	// may last have been set, by the server's clock: it was set no later than
+	// that. Zero is unknown.
 	StoredAge time.Duration
+	// ReloadedAge is set for a value from a configuration file whose entries
+	// bear no time: how long ago the server last loaded its configuration.
+	ReloadedAge time.Duration
 	// Chunk is set for a setting the server may leave short of the value asked
 	// for by whole chunks of this size.
 	Chunk int64

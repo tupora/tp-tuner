@@ -44,8 +44,11 @@ type Adapter struct {
 	StoredAges map[string]time.Duration
 	// Chunks and Busy are reported by State. Short makes Set and Restore leave
 	// the running value that much below the one asked for.
-	Chunks, Short map[string]int64
-	Busy          map[string]string
+	// Changed and Reloaded are reported by State, as for a value set at runtime
+	// and one from a configuration file.
+	Changed, Reloaded map[string]time.Duration
+	Chunks, Short     map[string]int64
+	Busy              map[string]string
 }
 
 var _ engine.Adapter = (*Adapter)(nil)
@@ -143,7 +146,11 @@ func (a *Adapter) State(_ context.Context, name string) (engine.SettingState, er
 	if !ok {
 		return engine.SettingState{}, fmt.Errorf("no setting %s", name)
 	}
-	state := engine.SettingState{Live: s.Value, Problem: a.Problems[name], Chunk: a.Chunks[name], Busy: a.Busy[name]}
+	state := engine.SettingState{Live: s.Value, Problem: a.Problems[name], Chunk: a.Chunks[name], Busy: a.Busy[name],
+		ReloadedAge: a.Reloaded[name]}
+	if age, ok := a.Changed[name]; ok {
+		state.Changed, state.StoredAge = true, age
+	}
 	if p, ok := a.Persisted[name]; ok {
 		state.Persisted, state.StoredAge = &p, a.StoredAges[name]
 	}

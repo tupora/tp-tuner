@@ -99,10 +99,10 @@ func newApplyCmd() *cobra.Command {
 			for _, line := range history {
 				out.printf("%s", line)
 			}
+			if len(in.Recs) > 0 && out.err == nil {
+				out.err = report.Details(out.w, in.Recs)
+			}
 			if !yes {
-				if len(in.Recs) > 0 && out.err == nil {
-					out.err = report.Details(out.w, in.Recs)
-				}
 				dryRun(cmd.Context(), out, an, in, dir, stale, yesCommand(cmd, args[0]))
 				return out.err
 			}
@@ -110,9 +110,13 @@ func newApplyCmd() *cobra.Command {
 				printRefused(out, change.MakePlan(in))
 				return errors.Join(fmt.Errorf("nothing was changed: %w", stale), out.err)
 			}
-			req.Begin = func(res change.Result) { printBegun(out, res) }
+			listed := false // the skipped settings are printed once
+			req.Begin = func(res change.Result) {
+				listed = true
+				printBegun(out, res)
+			}
 			res, err := change.Apply(cmd.Context(), req)
-			printResult(out, res, err == nil)
+			printResult(out, res, err == nil, listed)
 			return errors.Join(err, out.err)
 		},
 	}
@@ -212,6 +216,7 @@ func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir 
 		printRefused(out, p)
 		return
 	}
+	printWarnings(out, checked.Warnings)
 	if len(p.Apply) > 0 {
 		out.printf("Would apply now, in this order:")
 		for _, s := range p.Apply {
@@ -254,8 +259,10 @@ func dryRun(ctx context.Context, out *lines, an *analysis, in change.Input, dir 
 
 // printResult reports an apply. On failure the error says what changed, so
 // only the rest is printed.
-func printResult(out *lines, res change.Result, ok bool) {
-	printRefused(out, res.Plan)
+func printResult(out *lines, res change.Result, ok, listed bool) {
+	if !listed {
+		printRefused(out, res.Plan)
+	}
 	if res.ID == "" {
 		switch {
 		case !ok:
@@ -274,7 +281,8 @@ func printResult(out *lines, res change.Result, ok bool) {
 	if len(res.Applied) > 0 {
 		out.printf("Applied and verified:")
 		for _, s := range res.Applied {
-			out.printf("  %s: %s -> %s%s", s.Knob, plain(s.From), plain(s.To), unitSuffix(plain(s.Unit)))
+			out.printf("  %s: %s -> %s%s%s", s.Knob, plain(s.From), plain(s.Now()), unitSuffix(plain(s.Unit)),
+				plain(s.Shortfall()))
 		}
 	}
 	if res.Fragment != "" {
@@ -288,9 +296,11 @@ func printResult(out *lines, res change.Result, ok bool) {
 	}
 }
 
-// printBegun says how to undo a change before anything is changed, in case
-// the run does not get to its end.
+// printBegun says what is skipped, what to weigh, and how to undo the change,
+// before anything is changed.
 func printBegun(out *lines, res change.Result) {
+	printRefused(out, res.Plan)
+	printWarnings(out, res.Warnings)
 	if raisesMaxWAL(res.Plan.Apply) {
 		out.printf(maxWALNote)
 	}

@@ -24,7 +24,7 @@ const (
 	poolResizeStateSQL = `SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_resize_status'`
 	grantsSQL          = `SHOW GRANTS`
 	// Computed by the server, free of its time zone.
-	storedAgeSQL = `SELECT UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP(SET_TIME) AS age
+	storedAgeSQL = `SELECT VARIABLE_SOURCE AS source, UNIX_TIMESTAMP(NOW(6)) - UNIX_TIMESTAMP(SET_TIME) AS age
 FROM performance_schema.variables_info WHERE VARIABLE_NAME = ?`
 
 	poolResetPrivilege = "PERSIST_RO_VARIABLES_ADMIN"
@@ -99,7 +99,9 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	if len(rows) > 0 {
 		v := text(rows[0]["value"])
 		s.Persisted = &v
-		s.StoredAge = a.storedAge(ctx, name)
+		_, s.StoredAge = a.lastSet(ctx, name)
+	} else if changed, age := a.lastSet(ctx, name); changed {
+		s.Changed, s.StoredAge = true, age
 	}
 	if name == bufferPool {
 		s.Chunk = a.poolChunk(ctx)
@@ -127,18 +129,23 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	return s, nil
 }
 
-// storedAge is how long ago a persisted variable was set, zero when the server
-// does not say.
-func (a *Adapter) storedAge(ctx context.Context, name string) time.Duration {
+// lastSet says whether a variable may have been set since the server started,
+// by SET PERSIST, SET GLOBAL or, which moves the time too, SET SESSION, and how
+// long ago; zero is unknown. When the server does not say, it may have been.
+func (a *Adapter) lastSet(ctx context.Context, name string) (changed bool, age time.Duration) {
 	rows, err := a.q.Query(ctx, storedAgeSQL, name)
 	if err != nil || len(rows) != 1 {
-		return 0
+		return true, 0
 	}
-	age, ok := number(rows[0]["age"])
-	if !ok || age < 0 {
-		return 0
+	if rows[0]["age"] == nil {
+		// Set at startup or never, unless the server says it was set since.
+		return text(rows[0]["source"]) == "DYNAMIC", 0
 	}
-	return max(time.Duration(age*float64(time.Second)), time.Nanosecond)
+	seconds, ok := number(rows[0]["age"])
+	if !ok || seconds < 0 {
+		return true, 0
+	}
+	return true, max(time.Duration(seconds*float64(time.Second)), time.Nanosecond)
 }
 
 // poolChunk is the step the buffer pool is sized in, zero when unknown.

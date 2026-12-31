@@ -47,7 +47,10 @@ ORDER BY file`
 	stateSQLFormat = `SELECT setting, source, context, %s AS may_alter,
        (SELECT f.setting FROM pg_file_settings f
         WHERE lower(f.name) = $1 AND f.sourcefile = current_setting('data_directory') || '/postgresql.auto.conf'
-        ORDER BY f.seqno DESC LIMIT 1) AS persisted
+        ORDER BY f.seqno DESC LIMIT 1) AS persisted,
+       CASE WHEN source = 'configuration file'
+         AND sourcefile IS DISTINCT FROM current_setting('data_directory') || '/postgresql.auto.conf'
+         THEN EXTRACT(EPOCH FROM clock_timestamp() - pg_conf_load_time())::float8 END AS reloaded
 FROM pg_settings WHERE name = $1`
 
 	parameterPrivilege = `current_setting('is_superuser') = 'on' OR has_parameter_privilege($1, 'ALTER SYSTEM')`
@@ -210,6 +213,9 @@ func (a *Adapter) State(ctx context.Context, name string) (engine.SettingState, 
 	if p, ok := r["persisted"].(string); ok {
 		s.Persisted = &p
 		s.StoredAge = a.storedAge(ctx)
+	}
+	if age, ok := number(r["reloaded"]); ok {
+		s.ReloadedAge = max(time.Duration(age*float64(time.Second)), time.Nanosecond)
 	}
 	source, settingContext := text(r["source"]), text(r["context"])
 	mayAlter, _ := r["may_alter"].(bool)

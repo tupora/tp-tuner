@@ -109,6 +109,9 @@ func TestStoredValueIsNotRaisedOnTheSameCounters(t *testing.T) {
 		"history before":           {window(0, 0, &History{Age: 3 * time.Hour}), state(2 * time.Hour), true},
 		"history after":            {window(0, 0, &History{Age: time.Hour}), state(2 * time.Hour), false},
 		"history of unknown start": {window(72*time.Hour, 0, &History{}), state(2 * time.Hour), true},
+		"set at runtime before":    {in, engine.SettingState{Live: "1024", Changed: true, StoredAge: time.Hour}, true},
+		"set at runtime after":     {in, engine.SettingState{Live: "1024", Changed: true, StoredAge: 100 * time.Hour}, false},
+		"set at an unknown time":   {in, engine.SettingState{Live: "1024", Changed: true}, true},
 	} {
 		if why := staleEvidence(c.in, step, c.state, false); (why != "") != c.refused {
 			t.Errorf("%s: %q", name, why)
@@ -355,6 +358,22 @@ func TestRollbackOfTheBufferPool(t *testing.T) {
 	}
 }
 
+// A raise a configuration file may hold already is warned of, not refused.
+func TestReloadIsWarnedOf(t *testing.T) {
+	for reloaded, warned := range map[time.Duration]bool{time.Hour: true, 100 * time.Hour: false, 0: false} {
+		a := fake.New()
+		a.Reloaded = map[string]time.Duration{"max_wal_size": reloaded}
+		req := request(t, a)
+		req.Input.Recs[1] = because(req.Input.Recs[1], "checkpoints", "since statistics reset")
+		var begun []string
+		req.Begin = func(res Result) { begun = res.Warnings }
+		res, err := Apply(context.Background(), req)
+		if err != nil || values(a) != "2 2048 8192" || (len(begun) == 1) != warned || len(begun) != len(res.Warnings) {
+			t.Errorf("loaded %s ago: %v, values %s, warnings %q", reloaded, err, values(a), begun)
+		}
+	}
+}
+
 func TestPoolThatEndsSlightlyShort(t *testing.T) {
 	ctx := context.Background()
 	a := fake.New()
@@ -380,6 +399,11 @@ func TestPoolThatEndsSlightlyShort(t *testing.T) {
 	res, err := Apply(ctx, req)
 	if err != nil || len(res.Applied) != 1 {
 		t.Fatalf("apply: %v, %+v", err, res)
+	}
+	// What was reached is told, not only what was asked for.
+	if s := res.Applied[0]; s.Reached != "2145386496" || s.Now() != s.Reached ||
+		s.Shortfall() != ", requested "+s.To+", within 0.5%" {
+		t.Errorf("applied %+v, %q", s, s.Shortfall())
 	}
 	r, err := Load(req.Dir, res.ID)
 	if err != nil {

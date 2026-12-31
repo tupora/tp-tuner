@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tupora/tp-tuner/internal/change"
 	"github.com/tupora/tp-tuner/internal/config"
 	"github.com/tupora/tp-tuner/internal/engine"
 	"github.com/tupora/tp-tuner/internal/engine/fake"
@@ -477,6 +478,64 @@ func TestAfterSwitch(t *testing.T) {
 			t.Errorf("none yet: %q", got)
 		}
 	}
+}
+
+// A value set with SET GLOBAL has a time too, and is not raised twice either.
+func TestRuntimeValueIsNotRaisedOnTheSameCounters(t *testing.T) {
+	for age, raised := range map[time.Duration]bool{time.Hour: false, 100 * time.Hour: true, 0: false} {
+		a, _ := mysqlExported(t, 0, 7)
+		a.Changed = map[string]time.Duration{"max_connections": age}
+		out, err := mysqlApply(t, "--confirm-selector", selector, "--yes")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if got := liveValue(a, "max_connections") != "100"; got != raised {
+			t.Errorf("set %s ago: raised %v\n%s", age, got, out)
+		}
+	}
+}
+
+// Under --yes the advice and what is skipped come before the first change, and
+// once.
+func TestYesSaysEverythingBeforeTheFirstChange(t *testing.T) {
+	a, _ := useChanges(t)
+	a.Problems = map[string]string{"random_page_cost": "set for a role"}
+	a.Reloaded = map[string]time.Duration{"work_mem": time.Minute}
+	out, err := apply(t, "--yes")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	begins := strings.Index(out, " begins. Roll back with")
+	for _, want := range []string{
+		"work_mem: confidence medium, risk caution", "queries spill sorts or hashes to temporary files",
+		"note: capped to 2x per run", "random_page_cost: set for a role", "comes from a configuration file",
+	} {
+		if at := strings.Index(out, want); at < 0 || at > begins {
+			t.Errorf("%q is not before the first change:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "Refused:") != 1 || strings.Count(out, "Details:") != 1 {
+		t.Errorf("printed twice:\n%s", out)
+	}
+}
+
+// The dry run warns of the same.
+func TestDryRunWarnsOfAReload(t *testing.T) {
+	a, _ := useChanges(t)
+	a.Reloaded = map[string]time.Duration{"work_mem": time.Minute}
+	out, err := apply(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "work_mem: its value comes from a configuration file")
+}
+
+// A pool that ends short is reported with the size it has.
+func TestAppliedShowsTheSizeReached(t *testing.T) {
+	var b strings.Builder
+	step := change.Step{Knob: "innodb_buffer_pool_size", From: "1024", To: "2048", Reached: "2040", Unit: "B"}
+	printResult(&lines{w: &b}, change.Result{ID: "x", Applied: []change.Step{step}}, true, true)
+	contains(t, b.String(), "innodb_buffer_pool_size: 1024 -> 2040 (unit B), requested 2048, within 0.5%")
 }
 
 // The counting of stored samples begins with the first one.

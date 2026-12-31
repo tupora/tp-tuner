@@ -24,6 +24,8 @@ const changeTimeout = 15 * time.Minute
 type Checked struct {
 	Plan   Plan
 	States map[string]engine.SettingState // of each setting to apply
+	// Warnings are to be weighed before anything is changed.
+	Warnings []string
 }
 
 // Check makes a plan and reads the state of every setting to be applied,
@@ -73,7 +75,13 @@ func Check(ctx context.Context, c engine.Changer, in Input, strict bool) (Checke
 			continue
 		}
 		if in.AllowLowConfidence == allowLow {
-			return Checked{Plan: p, States: states}, nil
+			out := Checked{Plan: p, States: states}
+			for _, s := range slices.Concat(p.Apply, p.Static) {
+				if w := reloadWarning(in, s, states[s.Knob]); w != "" {
+					out.Warnings = append(out.Warnings, w)
+				}
+			}
+			return out, nil
 		}
 		in.AllowLowConfidence = allowLow
 	}
@@ -107,8 +115,7 @@ type Request struct {
 	Now     time.Time
 	// AllowReplica lets a server that is not the primary be changed.
 	AllowReplica bool
-	// Begin is called once the rollback file is written, before the first
-	// change.
+	// Begin is called once the files are written, before the first change.
 	Begin func(Result)
 }
 
@@ -130,9 +137,10 @@ func NotPrimary(role string) error {
 type Result struct {
 	ID       string // empty when there was nothing to do
 	Plan     Plan
-	Applied  []Step // verified on the server
-	Record   string // path of the rollback file, empty when nothing is applied
-	Fragment string // path of the fragment, empty when there is none
+	Applied  []Step   // verified on the server
+	Record   string   // path of the rollback file, empty when nothing is applied
+	Fragment string   // path of the fragment, empty when there is none
+	Warnings []string // of the server, see Checked
 }
 
 // Apply carries out the plan. It writes the rollback file before the first
@@ -167,6 +175,7 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 			return res, fmt.Errorf("nothing was changed: %w", err)
 		}
 		res.Plan = checked.Plan
+		res.Warnings = checked.Warnings
 		if err := checked.Drift(); err != nil {
 			return res, err
 		}
@@ -211,7 +220,7 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 			return res, fmt.Errorf("nothing was changed: the config fragment cannot be written: %w", err)
 		}
 	}
-	if r.Begin != nil && res.Record != "" {
+	if r.Begin != nil {
 		r.Begin(res)
 	}
 
@@ -219,45 +228,47 @@ func Apply(ctx context.Context, r Request) (Result, error) {
 		if err := ctx.Err(); err != nil {
 			return res, stopped(res, i, fmt.Errorf("interrupted before %s", s.Knob), "")
 		}
-		now, err := applyOne(ctx, a, record, i, r.Dir)
+		now, reached, err := applyOne(ctx, a, record, i, r.Dir)
 		if err != nil {
 			return res, stopped(res, i, fmt.Errorf("%s: %w", s.Knob, err), now)
 		}
+		s.Reached = reached
 		res.Applied = append(res.Applied, s)
 	}
 	return res, nil
 }
 
 // applyOne changes the setting of record.Changes[i] and verifies it. On
-// failure it also says what the server holds now, if the setting was touched.
-func applyOne(ctx context.Context, a engine.Adapter, record *Record, i int, dir string) (now string, err error) {
+// failure it also says what the server holds now, if the setting was touched,
+// and on success the running value when that ended short of the new one.
+func applyOne(ctx context.Context, a engine.Adapter, record *Record, i int, dir string) (now, reached string, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeTimeout)
 	defer cancel()
 	c := &record.Changes[i]
 	// Before each change: the server may have been edited since the last.
 	if err := a.Preflight(ctx); err != nil {
-		return "", fmt.Errorf("not changed: %w", err)
+		return "", "", fmt.Errorf("not changed: %w", err)
 	}
 	before, err := a.State(ctx, c.Knob)
 	if err != nil {
-		return "", fmt.Errorf("not changed: %w", err)
+		return "", "", fmt.Errorf("not changed: %w", err)
 	}
 	if !engine.SameValue(before.Live, c.PreviousLive) || !samePersisted(before.Persisted, c.PreviousPersisted) {
-		return "", fmt.Errorf("not changed: it was changed by someone else, now %s", describe(before))
+		return "", "", fmt.Errorf("not changed: it was changed by someone else, now %s", describe(before))
 	}
 	if before.Problem != "" {
-		return "", fmt.Errorf("not changed: %s", before.Problem)
+		return "", "", fmt.Errorf("not changed: %s", before.Problem)
 	}
 	c.Status = StatusStarted
 	if err := record.save(dir); err != nil {
 		c.Status = StatusPlanned
-		return "", fmt.Errorf("not changed: the rollback file cannot be updated: %w", err)
+		return "", "", fmt.Errorf("not changed: the rollback file cannot be updated: %w", err)
 	}
 
 	setErr := a.Set(ctx, c.Knob, c.New)
 	after, stateErr := a.State(ctx, c.Knob)
 	if stateErr != nil {
-		return "unknown: " + stateErr.Error(), errors.Join(setErr,
+		return "unknown: " + stateErr.Error(), "", errors.Join(setErr,
 			fmt.Errorf("the change could not be verified: %w", stateErr))
 	}
 	if setErr == nil && (!after.Is(c.New) || after.Persisted == nil ||
@@ -265,14 +276,17 @@ func applyOne(ctx context.Context, a engine.Adapter, record *Record, i int, dir 
 		setErr = fmt.Errorf("the server does not report %s after the change", c.New)
 	}
 	if setErr != nil {
-		return describe(after), setErr
+		return describe(after), "", setErr
 	}
 	c.Status = StatusApplied
 	if err := record.save(dir); err != nil {
-		return describe(after), fmt.Errorf("changed and verified, but the rollback file cannot be updated "+
+		return describe(after), "", fmt.Errorf("changed and verified, but the rollback file cannot be updated "+
 			"(rollback still covers it): %w", err)
 	}
-	return "", nil
+	if !engine.SameValue(after.Live, c.New) {
+		return "", after.Live, nil
+	}
+	return "", "", nil
 }
 
 // stopped explains an apply that ended at step i.
@@ -285,7 +299,7 @@ func stopped(res Result, i int, cause error, now string) error {
 		}
 		out := make([]string, len(steps))
 		for i, s := range steps {
-			out[i] = fmt.Sprintf("%s (%s -> %s)", s.Knob, s.From, s.To)
+			out[i] = fmt.Sprintf("%s (%s -> %s%s)", s.Knob, s.From, s.Now(), s.Shortfall())
 		}
 		return strings.Join(out, ", ")
 	}

@@ -31,7 +31,8 @@ type variables struct {
 	stuck             bool // SET changes nothing that is running
 	ran               []string
 	grants            string // what SHOW GRANTS returns
-	age               any    // seconds since SET PERSIST
+	age               any    // seconds since the variable was set, nil when never
+	source            string // of the value, as variables_info names it
 	short             int    // what SET leaves the running value below the one asked for
 }
 
@@ -54,7 +55,7 @@ func (v *variables) Query(_ context.Context, q string, args ...any) ([]map[strin
 		}
 		return rows{}, nil
 	case q == storedAgeSQL:
-		return rows{{"age": v.age}}, nil
+		return rows{{"source": v.source, "age": v.age}}, nil
 	case q == persistedReadSQL:
 		return rows{}, nil
 	case q == grantsSQL:

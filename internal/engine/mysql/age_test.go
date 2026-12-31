@@ -32,6 +32,34 @@ func TestStoredAge(t *testing.T) {
 	}
 }
 
+// A value set at runtime is known to have changed, persisted or not.
+func TestValueSetAtRuntime(t *testing.T) {
+	for name, c := range map[string]struct {
+		source  string
+		age     any
+		fail    bool
+		changed bool
+		stored  time.Duration
+	}{
+		"SET GLOBAL":           {"DYNAMIC", "90", false, true, 90 * time.Second},
+		"SET SESSION moves it": {"COMPILED", "90", false, true, 90 * time.Second},
+		"never set":            {"COMPILED", nil, false, false, 0},
+		"set at startup":       {"COMMAND_LINE", nil, false, false, 0},
+		"set, time unknown":    {"DYNAMIC", nil, false, true, 0},
+		"unreadable":           {"", nil, true, true, 0},
+	} {
+		v := vars()
+		v.source, v.age = c.source, c.age
+		if c.fail {
+			v.fail[storedAgeSQL] = errors.New("denied")
+		}
+		s, err := adapter(v).State(context.Background(), "thread_cache_size")
+		if err != nil || s.Persisted != nil || s.Changed != c.changed || s.StoredAge != c.stored {
+			t.Errorf("%s: %+v, %v", name, s, err)
+		}
+	}
+}
+
 // A finished resize may leave the pool short by whole chunks, at most 0.5%.
 func TestPoolShortByChunks(t *testing.T) {
 	fast(t)

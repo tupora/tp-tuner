@@ -10,6 +10,24 @@ import (
 	"time"
 )
 
+// A value from a configuration file has no time of its own; the server says
+// when it last loaded the files.
+func TestReloadedAge(t *testing.T) {
+	query := fmt.Sprintf(stateSQLFormat, parameterPrivilege)
+	for _, c := range []struct {
+		reloaded any
+		want     time.Duration
+	}{{90.5, 90500 * time.Millisecond}, {nil, 0}} {
+		q := healthy(16)
+		q.results[query] = rows{{"setting": "4096", "source": "configuration file", "context": "user",
+			"may_alter": true, "reloaded": c.reloaded}}
+		s, err := adapter(q).State(context.Background(), "work_mem")
+		if err != nil || s.ReloadedAge != c.want || s.Changed {
+			t.Errorf("%v: %+v, %v", c.reloaded, s, err)
+		}
+	}
+}
+
 func TestStoredAge(t *testing.T) {
 	ctx := context.Background()
 	query := fmt.Sprintf(stateSQLFormat, parameterPrivilege)

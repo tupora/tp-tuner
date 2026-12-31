@@ -39,6 +39,21 @@ type Step struct {
 	From, To string
 	Unit     string // the server's unit, such as "8kB" or "B"; empty for none
 	Increase bool
+	// Reached is the running value of an applied step that ended short of To,
+	// as a buffer pool may; empty otherwise.
+	Reached string
+}
+
+// Now is the running value of an applied step.
+func (s Step) Now() string { return cmp.Or(s.Reached, s.To) }
+
+// Shortfall tells that an applied step ended short of the value asked for;
+// empty when it did not.
+func (s Step) Shortfall() string {
+	if s.Reached == "" {
+		return ""
+	}
+	return fmt.Sprintf(", requested %s, within 0.5%%", s.To)
 }
 
 // Refusal is a recommendation that is not carried out.

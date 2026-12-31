@@ -24,40 +24,66 @@ type History struct {
 	Age time.Duration // of the first sample behind it; zero is unknown
 }
 
-// staleEvidence says why a stored setting must not be raised again: the
+// staleEvidence says why a setting that was set before must not be raised: the
 // counters behind the advice may have begun before it was last raised. It is
 // empty when the step may go on.
 func staleEvidence(in Input, s Step, state engine.SettingState, unread bool) string {
-	if !s.Increase || judgedByRules[s.Knob] || (state.Persisted == nil && !unread) {
+	if !s.Increase || judgedByRules[s.Knob] || (state.Persisted == nil && !state.Changed && !unread) {
 		return ""
 	}
 	var why string
+	for _, e := range countersBehind(in, s.Knob) {
+		age := evidenceAge(in, e)
+		switch {
+		case unread:
+			why = "what was set on the server could not be read"
+		case age <= 0:
+			why = fmt.Sprintf("when the counting of %s began is unknown", e.Metric)
+		case state.StoredAge <= 0:
+			why = "when the server's value was set is unknown"
+		case age > state.StoredAge:
+			why = fmt.Sprintf("%s has been counted for longer than the server's value may have been in place", e.Metric)
+		default:
+			continue
+		}
+		return why + ", so this may raise it twice for the same activity; collect snapshots after the change, " +
+			"then use --source snapshots with a window that starts after it"
+	}
+	return why
+}
+
+// countersBehind is the evidence of the advice on knob that was counted over
+// time, and is not a present value.
+func countersBehind(in Input, knob string) []recommend.Evidence {
+	var out []recommend.Evidence
 	for _, r := range in.Recs {
-		if r.Knob != s.Knob {
+		if r.Knob != knob {
 			continue
 		}
 		for _, e := range r.Evidence {
-			if e.Window == currentWindow {
-				continue
+			if e.Window != currentWindow {
+				out = append(out, e)
 			}
-			age := evidenceAge(in, e)
-			switch {
-			case unread:
-				why = "the server's stored value could not be read"
-			case age <= 0:
-				why = fmt.Sprintf("when the counting of %s began is unknown", e.Metric)
-			case state.StoredAge <= 0:
-				why = "when the server's stored value was set is unknown"
-			case age > state.StoredAge:
-				why = fmt.Sprintf("%s has been counted for longer than the stored value may have been in place", e.Metric)
-			default:
-				continue
-			}
-			return why + ", so this may raise it twice for the same activity; collect snapshots after the change, " +
-				"then use --source snapshots with a window that starts after it"
 		}
 	}
-	return why
+	return out
+}
+
+// reloadWarning warns of a raise that a configuration file may hold already.
+// The file gives no time per entry, and the time the server loaded it moves at
+// every reload, tp-tuner's own included, so it is no ground to refuse.
+func reloadWarning(in Input, s Step, state engine.SettingState) string {
+	if !s.Increase || state.ReloadedAge <= 0 {
+		return ""
+	}
+	for _, e := range countersBehind(in, s.Knob) {
+		if age := evidenceAge(in, e); age <= 0 || age > state.ReloadedAge {
+			return fmt.Sprintf("%s: its value comes from a configuration file, and the counting of %s began before "+
+				"the server last loaded it, %s ago; if the value was raised there in between, this raises it again "+
+				"for the same activity", s.Knob, e.Metric, state.ReloadedAge.Round(time.Second))
+		}
+	}
+	return ""
 }
 
 // evidenceAge is how long ago the counting behind a piece of evidence began,

@@ -336,10 +336,13 @@ func samePersisted(a, b *string) bool {
 // SameServer says why the connected server is not the one of the record; empty
 // when it is. A MySQL server_uuid belongs to one server, so a role changed by
 // a failover does not matter. PostgreSQL replicas share the system identifier,
-// so there the role must match.
+// so there the role must match, except for a standby that was promoted without
+// a restart: the same server process is the same server.
 func SameServer(r *Record, connected engine.Identity) string {
 	recorded := engine.Identity(r.Server)
-	if r.Engine == "mysql" {
+	promoted := recorded.Role == engine.RoleReplica && connected.Role == engine.RolePrimary &&
+		recorded.Instance != "" && recorded.Instance == connected.Instance
+	if r.Engine == "mysql" || promoted {
 		connected.Role = recorded.Role
 	}
 	return recorded.Mismatch(connected)

@@ -495,6 +495,27 @@ func TestSameServer(t *testing.T) {
 	}
 }
 
+// A standby that was promoted is still the server the change was made on, as
+// long as it is the same process.
+func TestSameServerAfterPromotion(t *testing.T) {
+	standby := server
+	standby.Role = engine.RoleReplica
+	r := &Record{Engine: "postgres", Server: Server(standby)}
+	if why := SameServer(r, server); why != "" {
+		t.Errorf("promoted: %q", why)
+	}
+	other := server
+	other.Instance = "another"
+	if why := SameServer(r, other); why == "" {
+		t.Error("another process of another role was taken for the same server")
+	}
+	other = server
+	other.ID = "1"
+	if why := SameServer(r, other); why == "" {
+		t.Error("another system was taken for the same server")
+	}
+}
+
 func TestLoadRejects(t *testing.T) {
 	dir := t.TempDir()
 	for _, id := range []string{

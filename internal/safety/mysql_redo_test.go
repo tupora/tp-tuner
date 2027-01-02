@@ -16,6 +16,11 @@ const diskCheck = "tp-tuner cannot see free disk space: before applying, check t
 const diskRisk = " free, because data, undo and binary logs can also grow there " +
 	"while the log is resized; without that room MySQL can crash and may not start again"
 
+// Before 8.0.30 the redo log is resized at the next start, so the risk differs.
+const diskRiskAtStart = " free, because data, undo and binary logs can also grow there; " +
+	"without that room MySQL can refuse to start with the new size; " +
+	"if that happens, put the old innodb_log_file_size back in my.cnf and start it again"
+
 // diskNotes are the notes about disk space on every recommendation of out.
 func diskNotes(out []recommend.Recommendation) []string {
 	return slices.DeleteFunc(notes(out), func(n string) bool { return !strings.Contains(n, "disk space") })
@@ -35,11 +40,14 @@ func TestMySQLRedoDiskNote(t *testing.T) {
 		"capped":          {capacity, "100", "4096", "", "200", step("200 MB", "100 MB")},
 		"uncapped":        {capacity, "1024", "1536", "", "1536", step("1536 MB", "512 MB")},
 		"catalog maximum": {capacity, "100000", "131072", "", "131072", step("131072 MB", "31072 MB")},
-		"two files":       {fileSize, "48", "512", "2", "96", step("192 MB", "96 MB")},
+		"two files": {fileSize, "48", "512", "2", "96",
+			"this step puts the redo log at 192 MB on disk, about 96 MB more than now; " + diskCheck +
+				"96 MB" + diskRiskAtStart},
 		"unknown file count": {fileSize, "48", "512", "", "96",
 			"this step makes each redo log file 96 MB, about 48 MB more than now; " + diskCheck +
 				"48 MB free for each file, because data, undo and binary logs can also grow " +
-				"there while the log is resized; without that room MySQL can crash and may not start again"},
+				"there; without that room MySQL can refuse to start with the new size; " +
+				"if that happens, put the old innodb_log_file_size back in my.cnf and start it again"},
 		"reduction":  {capacity, "1024", "512", "", "512", ""},
 		"other knob": {"innodb_io_capacity", "200", "2000", "", "400", ""},
 	} {

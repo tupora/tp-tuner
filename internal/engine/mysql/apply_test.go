@@ -395,8 +395,8 @@ func TestFailedResize(t *testing.T) {
 	}
 	for name, statuses := range map[string][]string{
 		"first failure":   {"", failed},
-		"after another":   {old, old, unchanged, unchanged, unchanged, failed},
-		"seen running":    {failed, failed, unchanged, unchanged, unchanged, "Resizing hash tables.", failed},
+		"after another":   {old, old, old, unchanged, unchanged, unchanged, unchanged, failed},
+		"seen running":    {failed, failed, failed, unchanged, unchanged, unchanged, unchanged, "Resizing hash tables.", failed},
 		"after a success": {"Completed resizing buffer pool at 261230 09:00:00.", failed},
 	} {
 		_, a := server(statuses...)
@@ -523,8 +523,10 @@ func TestRefusedPoolSize(t *testing.T) {
 	// value follows only when it has.
 	resizeGrace = 5 * time.Second
 	for name, statuses := range map[string][]string{
-		"seen running":     {refused, refused, refused, refused, refused, "Resizing hash tables.", "Completed resizing buffer pool at x."},
-		"never seen at it": {refused, refused, refused, refused, refused, "Completed resizing buffer pool at x."},
+		"seen running": {refused, refused, refused, refused, refused, refused, refused,
+			"Resizing hash tables.", "Completed resizing buffer pool at x."},
+		"never seen at it": {refused, refused, refused, refused, refused, refused, refused,
+			"Completed resizing buffer pool at x."},
 	} {
 		v := vars()
 		v.stuck, v.resize = true, statuses
@@ -1070,6 +1072,43 @@ func TestPoolEndsShortByAStep(t *testing.T) {
 		v := short()
 		afterSettled(v, do)
 		err := adapter(v).Set(ctx, bufferPool, asked)
+		if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing more was set") ||
+			!slices.Equal(v.ran, []string{setPool("GLOBAL", held)}) {
+			t.Errorf("%s: Set = %v, ran %q", name, err, v.ran)
+		}
+	}
+}
+
+// Someone else's resize to one step lower that starts between the reads of the
+// check after the SET of the size held shows all that an own one would, except
+// in the status read last.
+func TestPoolResizedDuringTheCheckOfTheSizeHeld(t *testing.T) {
+	fast(t)
+	const (
+		chunk = 32 << 20
+		held  = "68719476736" // 64 GiB
+		asked = "85899345920" // 80 GiB
+	)
+	for name, status := range map[string]string{
+		"ended":   "Completed resizing buffer pool at 261231 11:00:59.",
+		"running": "Resizing also other hash tables.",
+	} {
+		v := pooled(asked, 80*gib, 64*gib)
+		v.pool.chunk, v.pool.short = chunk, true
+		v.global[poolChunkKey] = strconv.Itoa(chunk)
+		v.onSet = func() {
+			v.onSet = nil
+			reads := 0
+			v.onStatus = func(string) {
+				// Two reads find it settled, and the third begins the check.
+				if reads++; reads == 3 {
+					v.onStatus = nil
+					v.resize = []string{status}
+					v.global[bufferPool] = strconv.FormatInt(64*gib-chunk, 10)
+				}
+			}
+		}
+		err := adapter(v).Set(context.Background(), bufferPool, asked)
 		if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing more was set") ||
 			!slices.Equal(v.ran, []string{setPool("GLOBAL", held)}) {
 			t.Errorf("%s: Set = %v, ran %q", name, err, v.ran)

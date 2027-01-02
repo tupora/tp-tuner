@@ -160,6 +160,12 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		if excess <= 0 {
 			break
 		}
+		if name == poolKnob {
+			// A raise replaces the size shown, so that one does not limit it.
+			if excess = proposed[name] - room; excess <= 0 {
+				continue
+			}
+		}
 		// How many times one unit of the knob counts towards the total.
 		weight := 1.0
 		if name == "max_connections" {
@@ -221,10 +227,14 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		if size := proposed[keyBuffer]; nameKeyBuffer {
 			review = fmt.Sprintf("max_connections, innodb_buffer_pool_size, %s (%.0f MB) and", keyBuffer, size/(1<<20))
 		}
+		counting := ""
+		if pool() > proposed[poolKnob] {
+			counting = fmt.Sprintf(", counting the %.0f MB that %s shows but the pool does not hold", shown/(1<<20), poolKnob)
+		}
 		warnings = append(warnings, fmt.Sprintf(
-			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM); "+
+			"memory settings add up to %.0f MB, above the %.0f MB budget (%g of RAM)%s; "+
 				"review %s the temporary table memory (%s)",
-			total()/(1<<20), budget/(1<<20), ratio, review, strings.Join(tempKnobs, ", ")))
+			total()/(1<<20), budget/(1<<20), ratio, counting, review, strings.Join(tempKnobs, ", ")))
 	}
 	return recs, warnings
 }

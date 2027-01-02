@@ -274,7 +274,9 @@ func (p poolSize) matches(size int64) bool {
 
 // chunked is the whole chunks held, in bytes: the size the advice is for. It is
 // not rounded to the instances, which would give back up to a step that is not
-// there, at times all that the variable reads.
+// there, at times all that the variable reads. A chunk that lost no page counts
+// for a little more than one, which matters when chunks have few pages: with 1M
+// chunks the result is up to 1.6% too high with 16K pages and 6.7% with 64K.
 func (p poolSize) chunked() int64 { return p.held / (p.chunk - p.page) * p.chunk }
 
 // size is the value to set so that the server takes the pool for what it
@@ -466,7 +468,7 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 
 // poolNow is the pool as read again.
 type poolNow struct {
-	done            bool // no resize is running
+	done            bool // no resize is running, nor was one seen during the reads
 	status          string
 	live, persisted string
 	size            poolSize
@@ -484,7 +486,12 @@ func (a *Adapter) poolAgain(ctx context.Context, name string) (poolNow, error) {
 	if now.size, err = a.poolSize(ctx); err != nil {
 		return now, fmt.Errorf("%s: the size the pool holds cannot be read again: %w", name, err)
 	}
-	now.persisted, err = a.persisted(ctx, name)
+	if now.persisted, err = a.persisted(ctx, name); err != nil {
+		return now, err
+	}
+	// A resize by someone else may have run between these reads.
+	done, status, err := a.resizeDone(ctx)
+	now.done = now.done && done && status == now.status
 	return now, err
 }
 
@@ -507,7 +514,8 @@ func (a *Adapter) unchanged(ctx context.Context, name, live, persisted string, h
 // may have grown towards size, where instances differed. live is the variable
 // expected. One below it counts only while the resize status still reads as
 // settled, what settle returned for this SET: another resize writes another
-// text, unless it ends within the same second.
+// text. Not told apart is one to exactly such a size that ends within the same
+// second, or before settle has read the status, which then returns its text.
 func (a *Adapter) asLeft(ctx context.Context, name, live, settled, persisted string, held, size int64) error {
 	now, err := a.poolAgain(ctx, name)
 	if err != nil {

@@ -854,3 +854,36 @@ func TestMySQLMemoryBudgetPoolShownAboveHeld(t *testing.T) {
 		}
 	}
 }
+
+// The size shown does not limit a raise: once the pool has the new size, the
+// one shown is gone. Only what the other settings leave does.
+func TestMySQLPoolRaiseNotCutForTheSizeShown(t *testing.T) {
+	// 6144 MB budget, of which the other settings leave the pool about 4837 MB.
+	for name, c := range map[string]struct {
+		shownMB, proposed int
+		want              string // no note about the budget unless it was cut
+		cut               bool
+	}{
+		"fits":              {5500, 1024, "1024", false},
+		"does not fit":      {5500, 5120, "4736", true},
+		"nothing else said": {0, 5120, "4736", true},
+	} {
+		ctx := oneInstance(mysqlContext(t))
+		ctx.Current["innodb_buffer_pool_size"] = Setting{Value: strconv.Itoa(512 << 20), Unit: "B"}
+		ctx.Current["temptable_max_ram"] = Setting{Value: strconv.Itoa(1 << 30), Unit: "B"}
+		if c.shownMB > 0 {
+			ctx.Current[MySQLPoolShown] = Setting{Value: strconv.Itoa(c.shownMB << 20), Unit: "B"}
+		}
+		out, warnings := guardMemoryMySQL([]recommend.Recommendation{
+			rec("innodb_buffer_pool_size", "512", strconv.Itoa(c.proposed), "MB")}, ctx)
+		t.Logf("%s: %+v %q", name, out, warnings)
+		if len(out) != 1 || out[0].Recommended != c.want ||
+			contains(out[0].Notes, "reduced to keep memory") != c.cut {
+			t.Errorf("%s: %+v, %q", name, out, warnings)
+		}
+		// What is shown still counts for the rest, and the warning says so.
+		if got := contains(warnings, "counting the 5500 MB that innodb_buffer_pool_size shows"); got != (c.shownMB > 0) {
+			t.Errorf("%s: %q", name, warnings)
+		}
+	}
+}

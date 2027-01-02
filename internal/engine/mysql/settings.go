@@ -163,7 +163,31 @@ func (a *Adapter) CurrentConfig(ctx context.Context) (engine.Config, error) {
 		}
 	}
 	a.changeTimes(ctx, vars, c, uptime)
+	a.heldPool(ctx, vars, c)
 	return c, nil
+}
+
+// heldPool gives the buffer pool the size it really holds, keeping what the
+// variable reads beside it, so that the advice and the memory budget are not
+// made for a pool that is not there.
+func (a *Adapter) heldPool(ctx context.Context, vars map[string]string, c engine.Config) {
+	shown, ok := vars[bufferPool]
+	if !ok {
+		return
+	}
+	check := a.checkPool(ctx, shown)
+	bytes := func(n int64) engine.Setting { return engine.Setting{Value: strconv.FormatInt(n, 10), Unit: "B"} }
+	switch {
+	case check.held > 0:
+		c.Settings[safety.MySQLPoolShown] = c.Settings[bufferPool]
+		c.Settings[safety.MySQLPoolHeld] = bytes(check.held)
+		c.Settings[bufferPool] = bytes(check.size)
+	case check.unverified != "":
+		c.Settings[safety.MySQLPoolUnverified] = engine.Setting{Value: check.unverified}
+	default:
+		return
+	}
+	a.poolReported = true
 }
 
 // assignment matches one assignment to a system variable in the text of a SET

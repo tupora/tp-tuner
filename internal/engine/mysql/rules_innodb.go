@@ -102,6 +102,11 @@ func bufferPoolSize(in rules.Input) []recommend.Recommendation {
 		p.confidence = recommend.ConfidenceHigh
 		p.reason += "; the buffer pool hit ratio is below 99%"
 	}
+	// Its SET may name just the size shown, which would resize nothing.
+	if shown, _, _, ok := heldPool(in); ok {
+		p.notes = append(p.notes, fmt.Sprintf("the server shows %s bytes but does not hold them, so setting that "+
+			"resizes nothing: set another size with SET GLOBAL first, or restart", shown))
+	}
 	return build(in, p)
 }
 

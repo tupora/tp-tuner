@@ -117,6 +117,19 @@ func (a *Adapter) Collect(ctx context.Context) (engine.Snapshot, error) {
 		snap.Windows = map[string]time.Duration{flushSource: max(seconds(v), time.Second)}
 	}
 	snap.Collectors = append(snap.Collectors, "status")
+	// The page total follows the variable, so it repeats a size not held.
+	if shown, ok := vars[bufferPool]; ok {
+		check := a.checkPool(ctx, shown)
+		why := check.unverified
+		if check.held > 0 {
+			keep(snap.Metrics, "status.Innodb_buffer_pool_pages_total", check.pages)
+			why = poolDiffers(shown, check.held, check.size)
+		}
+		// CurrentConfig on this adapter may have said it already.
+		if why != "" && !a.poolReported {
+			snap.Warnings = append(snap.Warnings, why)
+		}
+	}
 
 	perfSchema := true
 	if row, err := a.one(ctx, performanceSchemaSQL); err != nil {

@@ -272,13 +272,18 @@ func (p poolSize) matches(size int64) bool {
 	return short <= chunks*p.page && -short <= chunks*max(p.largePage, 64<<10)
 }
 
+// chunked is the whole chunks held, in bytes: the size the advice is for. It is
+// not rounded to the instances, which would give back up to a step that is not
+// there, at times all that the variable reads.
+func (p poolSize) chunked() int64 { return p.held / (p.chunk - p.page) * p.chunk }
+
 // size is the value to set so that the server takes the pool for what it
 // holds: the whole chunks held, rounded up as the server rounds, so that
 // setting it shrinks the pool as a whole by nothing. With several instances
 // that hold unequal shares, one of them can shrink while another grows.
 func (p poolSize) size() int64 {
 	step := p.chunk * p.instances
-	return (p.held/(p.chunk-p.page)*p.chunk + step - 1) / step * step
+	return (p.chunked() + step - 1) / step * step
 }
 
 // unheld says why size, as the variable reads it, cannot be taken for what the
@@ -298,22 +303,108 @@ func (a *Adapter) unheld(ctx context.Context, size string) string {
 	return ""
 }
 
+// poolCheck is what comparing the size the variable reads with what the pool
+// holds came to. The zero value is agreement.
+type poolCheck struct {
+	// held is what the pool holds, in bytes, when that is not what is shown;
+	// pages is the same in pages, and size in whole chunks.
+	held, pages, size int64
+	// unverified says why the size shown could not be checked.
+	unverified string
+}
+
+// poolDiffers words a pool that does not hold what the variable reads.
+func poolDiffers(shown string, held, size int64) string {
+	return fmt.Sprintf("%s shows %s but the pool holds %d bytes, as after a resize that failed; tp-tuner uses "+
+		"%d, the size held in whole chunks. Setting %s again resizes nothing: first set another size with SET "+
+		"GLOBAL, or restart the server", bufferPool, shown, held, size, shown)
+}
+
+// agrees is matches, but a pool on large pages reads up to a step more than it
+// was set to, so it also takes one short by less than that.
+func (p poolSize) agrees(shown int64) bool {
+	chunks := (shown + p.chunk - 1) / p.chunk
+	short := shown - p.held
+	return p.matches(shown) ||
+		p.largePage > 0 && short > 0 && short < p.chunk*p.instances+chunks*p.page
+}
+
+// checkPool compares the size the variable reads with what the pool holds. Only
+// a resize can make them differ, so a server that has not had one since it
+// started is taken at its word: it may lay the pool out in another way. No
+// failure here fails a command.
+func (a *Adapter) checkPool(ctx context.Context, shown string) poolCheck {
+	n, err := strconv.ParseInt(shown, 10, 64)
+	if err != nil {
+		return poolCheck{}
+	}
+	unreadable := func(err error) poolCheck {
+		why := fmt.Sprintf("%s (%s) is unverified: what the pool holds cannot be read, which takes %s",
+			bufferPool, shown, grantProcess)
+		// Inspect has already named the grant.
+		if !accessDenied(err) || !a.named([]string{grantProcess}) {
+			why += ": " + firstLine(err)
+		}
+		return poolCheck{unverified: why}
+	}
+	running := poolCheck{unverified: fmt.Sprintf("a buffer pool resize is in progress, so %s (%s) is not "+
+		"verified against what the pool holds", bufferPool, shown)}
+
+	done, status, err := a.resizeDone(ctx)
+	switch {
+	case err != nil:
+		return unreadable(err)
+	case status == "":
+		return poolCheck{}
+	case !done:
+		return running
+	}
+	p, err := a.poolSize(ctx)
+	switch {
+	case err != nil:
+		return unreadable(err)
+	case p.agrees(n):
+		return poolCheck{}
+	}
+	// The variable was read before the pool, and a resize may have run since.
+	before, _, errBefore := a.resizeDone(ctx)
+	now, errNow := a.live(ctx, bufferPool)
+	p, errPool := a.poolSize(ctx)
+	after, _, errAfter := a.resizeDone(ctx)
+	switch err := cmp.Or(errBefore, errNow, errPool, errAfter); {
+	case err != nil:
+		return unreadable(err)
+	case !before || !after || now != shown:
+		return running
+	case p.agrees(n):
+		return poolCheck{}
+	}
+	return poolCheck{held: p.held, pages: p.held / p.page, size: p.chunked()}
+}
+
 // byHand is what to do about a pool that reads size and holds something else.
 func byHand(size int64) string {
-	return fmt.Sprintf("setting %d again would not resize it, so by hand set a size other than %d (during a "+
-		"rollback, one between the applied and the earlier size), or restart the server", size, size)
+	return fmt.Sprintf("setting %d again would not resize it; %s", size, handAdvice(size))
+}
+
+// handAdvice is how to get past a size that setting would not bring. SET
+// PERSIST would make a rollback take the pool for someone else's.
+func handAdvice(size int64) string {
+	return fmt.Sprintf("by hand use SET GLOBAL, not SET PERSIST, to set %s to a size other than %d, or restart "+
+		"the server; for a rollback take a size between the applied and the earlier one, and run the rollback "+
+		"again afterwards", bufferPool, size)
 }
 
 // stuck reports whether no rerun can bring the pool to size: it does not hold
-// it, and what it holds rounds up to it, so that there is nothing else to set
-// first.
+// it, and there is nothing else to set first, as what it holds rounds up to
+// size, or past it while the pool is short of it.
 func (a *Adapter) stuck(ctx context.Context, size string) (int64, bool) {
 	n, err := strconv.ParseInt(size, 10, 64)
 	if err != nil {
 		return 0, false
 	}
 	p, err := a.poolSize(ctx)
-	return n, err == nil && !p.matches(n) && p.size() == n
+	return n, err == nil && !p.matches(n) && (p.size() == n || p.size() > n && p.held < n)
 }
 
 // beforeResize returns the resize status before a SET of the pool to target,
@@ -354,8 +445,7 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 	}
 	if size < p.held {
 		return "", engine.NoRerunError{Reason: fmt.Sprintf("%s: nothing was set, as %d bytes, the size to set "+
-			"first, is less than the %d the pool holds; by hand set a size other than %d (during a rollback, one "+
-			"between the applied and the earlier size), or restart the server", name, size, p.held, want)}
+			"first, is less than the %d the pool holds; %s", name, size, p.held, handAdvice(want))}
 	}
 	if err := a.unchanged(ctx, name, live, persisted, p.held); err != nil {
 		return "", err
@@ -371,12 +461,13 @@ func (a *Adapter) beforeResize(ctx context.Context, name, target string) (string
 	if status == poolSizeRefused {
 		left = live
 	}
-	return status, a.asLeft(ctx, name, left, persisted, p.held, size)
+	return status, a.asLeft(ctx, name, left, status, persisted, p.held, size)
 }
 
 // poolNow is the pool as read again.
 type poolNow struct {
 	done            bool // no resize is running
+	status          string
 	live, persisted string
 	size            poolSize
 }
@@ -384,7 +475,7 @@ type poolNow struct {
 func (a *Adapter) poolAgain(ctx context.Context, name string) (poolNow, error) {
 	var now poolNow
 	var err error
-	if now.done, _, err = a.resizeDone(ctx); err != nil {
+	if now.done, now.status, err = a.resizeDone(ctx); err != nil {
 		return now, err
 	}
 	if now.live, err = a.live(ctx, name); err != nil {
@@ -413,17 +504,35 @@ func (a *Adapter) unchanged(ctx context.Context, name, live, persisted string, h
 // asLeft reads the pool again after the SET of the size held, so that the
 // statements that follow do not undo what someone else has set since. The
 // server writes the variable before it reports the end of a resize. The pool
-// may have grown towards size, where instances differed.
-func (a *Adapter) asLeft(ctx context.Context, name, live, persisted string, held, size int64) error {
+// may have grown towards size, where instances differed. live is the variable
+// expected. One below it counts only while the resize status still reads as
+// settled, what settle returned for this SET: another resize writes another
+// text, unless it ends within the same second.
+func (a *Adapter) asLeft(ctx context.Context, name, live, settled, persisted string, held, size int64) error {
 	now, err := a.poolAgain(ctx, name)
 	if err != nil {
 		return fmt.Errorf("nothing more was set: %w", err)
 	}
-	if !now.done || now.live != live || now.persisted != persisted ||
+	// After a size the server refused, the variable expected is the old one.
+	asSet := now.live == live ||
+		live == strconv.FormatInt(size, 10) && now.status == settled && now.size.endedShort(now.live, size, held)
+	if !now.done || !asSet || now.persisted != persisted ||
 		!now.size.matches(min(max(now.size.held, held), size)) {
 		return fmt.Errorf("%s: the pool changed meanwhile, so nothing more was set; run the command again", name)
 	}
 	return nil
+}
+
+// endedShort reports whether shown, below the size set by whole steps, is what
+// the server writes for the pool it now holds. With very many chunks the pages
+// that each one loses add up to a step, and buf_pool_resize() writes the size
+// held, rounded up, to the variable. A pool that holds about a chunk less than
+// before is someone else's doing.
+func (p poolSize) endedShort(shown string, size, before int64) bool {
+	n, err := strconv.ParseInt(shown, 10, 64)
+	step := p.chunk * p.instances
+	return err == nil && n < size && (size-n)%step == 0 && n == (p.held+step-1)/step*step &&
+		before-p.held < p.chunk-p.page
 }
 
 // persisted is the value stored by SET PERSIST, empty when there is none.

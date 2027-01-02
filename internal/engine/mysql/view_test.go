@@ -3,8 +3,10 @@
 package mysql
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -982,5 +984,287 @@ func TestPredecessors(t *testing.T) {
 	q.errs[gtidSQL] = errors.New("denied")
 	if res, err := adapter(q).Inspect(context.Background()); err != nil || res.Predecessors != nil {
 		t.Errorf("unreadable: %q, %v", res.Predecessors, err)
+	}
+}
+
+// poolServer answers for a pool that may hold something else than the variable
+// reads. statuses and held are what successive reads give, the last one stays.
+type resizedServer struct {
+	*canned
+	statuses  []string
+	held      []int64 // bytes
+	live      string  // the variable when read again
+	largePage int64
+	chunk     int64 // 128M and one instance when zero
+	instances int64
+	heldErr   error
+	heldReads int
+}
+
+func newResizedServer(shown string, held ...int64) *resizedServer {
+	q := server("8.4.3")
+	for i, row := range q.results[variablesSQL] {
+		if row["Variable_name"] == bufferPool {
+			q.results[variablesSQL][i] = variable(bufferPool, shown)
+		}
+	}
+	return &resizedServer{canned: q, held: held, live: shown,
+		statuses: []string{"Completed resizing buffer pool at 261231 10:00:00."}}
+}
+
+func (s *resizedServer) Query(ctx context.Context, q string, args ...any) ([]map[string]any, error) {
+	switch q {
+	case poolResizeStateSQL:
+		status := s.statuses[0]
+		if len(s.statuses) > 1 {
+			s.statuses = s.statuses[1:]
+		}
+		return rows{variable("Innodb_buffer_pool_resize_status", status)}, nil
+	case poolHeldSQL:
+		s.heldReads++
+		if s.heldErr != nil {
+			return nil, s.heldErr
+		}
+		held := s.held[0]
+		if len(s.held) > 1 {
+			s.held = s.held[1:]
+		}
+		return rows{{"pages": held / poolPage, "page": int64(poolPage), "chunk": cmp.Or(s.chunk, 128<<20),
+			"instances": cmp.Or(s.instances, 1), "large_page": s.largePage}}, nil
+	case fmt.Sprintf(liveSQLFormat, bufferPool):
+		return rows{variable(bufferPool, s.live)}, nil
+	}
+	return s.canned.Query(ctx, q, args...)
+}
+
+const (
+	shown512 = "536870912"
+	heldTwo  = 2 * (128*mib - poolPage) // two chunks, a page short each
+)
+
+func TestPoolSizeHeldIsUsed(t *testing.T) {
+	const running = "Resizing buffer pool from 536870912 to 1073741824 (unit=134217728)."
+	for name, c := range map[string]struct {
+		edit       func(*resizedServer)
+		value      string // the pool size of the config
+		unverified string // part of why it is not checked, empty when not said
+	}{
+		"holds what is shown":       {func(s *resizedServer) { s.held = []int64{512 * mib} }, shown512, ""},
+		"a page per chunk short":    {func(s *resizedServer) { s.held = []int64{512*mib - 4*poolPage} }, shown512, ""},
+		"no resize since the start": {func(s *resizedServer) { s.statuses = []string{""} }, shown512, ""},
+		"holds less":                {func(*resizedServer) {}, "268435456", ""},
+		"holds more":                {func(s *resizedServer) { s.held = []int64{1024 * mib} }, "1073741824", ""},
+		"resize running":            {func(s *resizedServer) { s.statuses = []string{running} }, shown512, "in progress"},
+		"a resize started between the reads": {func(s *resizedServer) {
+			s.statuses = []string{s.statuses[0], running}
+		}, shown512, "in progress"},
+		"a resize ended between the reads": {func(s *resizedServer) { s.live = "1073741824" }, shown512, "in progress"},
+		"holds it when read again":         {func(s *resizedServer) { s.held = []int64{heldTwo, 512 * mib} }, shown512, ""},
+		"large pages, under a step short": {func(s *resizedServer) {
+			s.largePage, s.held = 2*mib, []int64{385 * mib}
+		}, shown512, ""},
+		"large pages, a step and more short": {func(s *resizedServer) {
+			s.largePage, s.held = 2*mib, []int64{256 * mib}
+		}, "268435456", ""},
+		"under a step short without them": {func(s *resizedServer) { s.held = []int64{385 * mib} }, "402653184", ""},
+		"no PROCESS": {func(s *resizedServer) {
+			s.heldErr = &mysqldriver.MySQLError{Number: 1227, Message: "Access denied"}
+		}, shown512, "takes PROCESS"},
+	} {
+		s := newResizedServer(shown512, heldTwo)
+		c.edit(s)
+		conf, err := adapter(s).CurrentConfig(context.Background())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		why := conf.Settings[safety.MySQLPoolUnverified].Value
+		if got := conf.Settings[bufferPool].Value; got != c.value || (why != "") != (c.unverified != "") ||
+			!strings.Contains(why, c.unverified) {
+			t.Errorf("%s: size %s, unverified %q", name, got, why)
+		}
+		if differs := conf.Settings[safety.MySQLPoolShown].Value == shown512; differs != (c.value != shown512) {
+			t.Errorf("%s: differs %v", name, differs)
+		}
+		if name == "no resize since the start" && s.heldReads != 0 {
+			t.Errorf("%s: the pool was read %d times", name, s.heldReads)
+		}
+	}
+}
+
+// recommend reads the settings and then the statistics on one adapter, and
+// collect only the statistics. Each says it once.
+func TestPoolSizeSaidOnce(t *testing.T) {
+	ctx := context.Background()
+	denied := &mysqldriver.MySQLError{Number: 1227, Message: "Access denied"}
+	for name, c := range map[string]struct {
+		err   error
+		want  string
+		pages float64 // the page total stored, zero when it is left as it is
+	}{
+		"differs":    {nil, "shows 536870912 but the pool holds 268402688 bytes", heldTwo / poolPage},
+		"no PROCESS": {denied, "is unverified", 32768},
+	} {
+		live := func() *resizedServer {
+			s := newResizedServer(shown512, heldTwo)
+			s.heldErr = c.err
+			s.results[statusSQL] = append(s.results[statusSQL],
+				variable("Innodb_buffer_pool_pages_total", "32768"))
+			return s
+		}
+		said := func(warnings []string) int {
+			return strings.Count(strings.Join(warnings, "\n"), c.want)
+		}
+
+		snap, err := adapter(live()).Collect(ctx)
+		if err != nil || said(snap.Warnings) != 1 ||
+			snap.Metrics["status.Innodb_buffer_pool_pages_total"] != c.pages {
+			t.Errorf("%s: collect %v, %q, pages %v", name, err, snap.Warnings,
+				snap.Metrics["status.Innodb_buffer_pool_pages_total"])
+		}
+
+		a := adapter(live())
+		conf, err := a.CurrentConfig(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		snap, err = a.Collect(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		in := fixture(t)
+		in.Config, in.Snapshot = conf, snap
+		all := append(snap.Warnings, rules.Warnings(Name, in)...)
+		if said(all) != 1 {
+			t.Errorf("%s: recommend says %q", name, all)
+		}
+		// With a stored history the statistics are not read live at all.
+		old := historyInput(t, 48*time.Hour)
+		old.Config = conf
+		if got := rules.Warnings(Name, old); said(got) != 1 {
+			t.Errorf("%s: from history: %q", name, got)
+		}
+	}
+}
+
+// The grant Inspect has named is not named with the server's error again.
+func TestPoolUnverifiedAfterTheGrantWasNamed(t *testing.T) {
+	s := newResizedServer(shown512, heldTwo)
+	s.heldErr = &mysqldriver.MySQLError{Number: 1227, Message: "Access denied"}
+	a := adapter(s)
+	a.missingGrants = map[string]bool{grantProcess: true}
+	conf, err := a.CurrentConfig(context.Background())
+	why := conf.Settings[safety.MySQLPoolUnverified].Value
+	if err != nil || !strings.Contains(why, "unverified") || strings.Contains(why, "Access denied") {
+		t.Errorf("%q, %v", why, err)
+	}
+}
+
+// advised runs the rules and guardrails as recommend does, on the settings read
+// from the server laid over the fixture, on a host with ramMB of memory.
+func advised(t *testing.T, s *resizedServer, ramMB int64, over map[string]string) ([]recommend.Recommendation, []string) {
+	t.Helper()
+	conf, err := adapter(s).CurrentConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := fixture(t)
+	in.Version, in.HostInfo.RAMBytes = "8.4.3", ramMB<<20
+	for name, value := range over {
+		set(&in, name, value)
+	}
+	for key, setting := range conf.Settings {
+		if strings.HasPrefix(key, bufferPool) {
+			in.Config.Settings[key] = setting
+		}
+	}
+	current := map[string]safety.Setting{}
+	for name, setting := range in.Config.Settings {
+		current[name] = safety.Setting{Value: setting.Value, Unit: setting.Unit}
+	}
+	recs, warnings := safety.Apply(rules.Run(Name, in), safety.Context{Catalog: in.Catalog, Version: in.Version,
+		Host: in.HostInfo, Current: current, Uptime: in.Snapshot.Uptime})
+	return recs, append(rules.Warnings(Name, in), warnings...)
+}
+
+// Rounded up to the instances, 1152M held of 8 x 128M would be given as the 2
+// GiB shown, so that the warning denied itself and no raise was advised.
+func TestPoolSizeHeldWithSeveralInstances(t *testing.T) {
+	const held = 9 * (128*mib - poolPage)
+	s := newResizedServer("2147483648", held)
+	s.instances = 8
+	recs, warnings := advised(t, s, 16384, map[string]string{
+		"innodb_buffer_pool_chunk_size": "134217728", "innodb_buffer_pool_instances": "8",
+		safety.MySQLSizeSource: "DYNAMIC", safety.MySQLInstancesSource: "COMMAND_LINE",
+	})
+	pool := poolRec(recs)
+	if pool == nil || pool.Current != "1152" || pool.Recommended != "2048" ||
+		!strings.Contains(strings.Join(pool.Notes, "\n"), "shows 2147483648 bytes but does not hold them") {
+		t.Errorf("advice: %+v %q", pool, warnings)
+	}
+	if want := fmt.Sprintf("shows 2147483648 but the pool holds %d bytes, as after a resize that failed; "+
+		"tp-tuner uses 1207959552, the size held in whole chunks", held); !strings.Contains(
+		strings.Join(warnings, "\n"), want) {
+		t.Errorf("warnings: %q", warnings)
+	}
+}
+
+// Without large pages, a pool that holds less than is shown is always given
+// less than is shown.
+func TestPoolChunkedBelowShown(t *testing.T) {
+	for _, chunk := range []int64{mib, 8 * mib, 128 * mib} {
+		for _, chunks := range []int64{1, 9, 64, 2048} {
+			shown := chunks * chunk
+			p := poolSize{page: poolPage, chunk: chunk, instances: 8}
+			// The most held that does not count as what is shown, and less.
+			for _, short := range []int64{chunks*poolPage + poolPage, chunk, shown / 2} {
+				p.held = (shown - short) / poolPage * poolPage
+				if p.held <= 0 || p.matches(shown) {
+					continue
+				}
+				if got := p.chunked(); got >= shown {
+					t.Errorf("chunk %d x %d short %d: %d", chunk, chunks, short, got)
+				}
+			}
+		}
+	}
+}
+
+// recommend names no size to restart with for a pool that holds less than shown.
+func TestPoolNoRestartAdviceWhenShortOfShown(t *testing.T) {
+	s := newResizedServer("8589934592", 40*(128*mib-poolPage)) // 5 GiB of the 8 shown
+	s.instances = 8
+	recs, warnings := advised(t, s, 32768, map[string]string{
+		"innodb_buffer_pool_chunk_size": "134217728", "innodb_buffer_pool_instances": "8",
+		safety.MySQLSizeSource: "DYNAMIC", safety.MySQLChunkSource: "COMMAND_LINE",
+	})
+	all := strings.Join(warnings, "\n")
+	if poolRec(recs) != nil || strings.Contains(all, "PERSIST_ONLY") ||
+		!strings.Contains(all, "no size can be given yet: restart the server, or set another size with SET GLOBAL") {
+		t.Errorf("%+v %q", recs, warnings)
+	}
+}
+
+// The advice is for the pool that is there, live or from a history.
+func TestPoolAdviceUsesTheSizeHeld(t *testing.T) {
+	s := newResizedServer("5368709120", heldTwo) // shows 5 GiB of the 8
+	conf, err := adapter(s).CurrentConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, in := range map[string]rules.Input{"live": fixture(t), "history": historyInput(t, 48*time.Hour)} {
+		for key, setting := range conf.Settings {
+			if strings.HasPrefix(key, bufferPool) {
+				setting.Unit = in.Config.Settings[key].Unit
+				if key == bufferPool {
+					setting.Unit = "B"
+				}
+				in.Config.Settings[key] = setting
+			}
+		}
+		setMetrics(&in, map[string]float64{"status.Innodb_buffer_pool_wait_free": 3})
+		got := run(t, in)[bufferPool]
+		if got.Current != "256" || !strings.Contains(strings.Join(got.Notes, "\n"), "shows 5368709120 bytes") {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
 }

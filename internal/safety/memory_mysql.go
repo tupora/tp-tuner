@@ -86,6 +86,9 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 	for _, name := range append([]string{keyBuffer}, tempKnobs...) {
 		current[name], _ = amount(c.Current[name].Value, c.Current[name].Unit)
 	}
+	// A pool that shows more than it holds may be that large after the next
+	// resize or start, so the larger size counts, unless it is being lowered.
+	shown, _ := amount(c.Current[MySQLPoolShown].Value, "B")
 	proposed := maps.Clone(current)
 	for _, r := range recs {
 		if v, ok := amount(r.Recommended, r.Unit); ok && slices.Contains(budgetKnobs, r.Knob) {
@@ -103,8 +106,14 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 		}
 		return sum
 	}
+	pool := func() float64 {
+		if size := proposed[poolKnob]; size < current[poolKnob] {
+			return size
+		}
+		return max(proposed[poolKnob], shown)
+	}
 	total := func() float64 {
-		sum := proposed["innodb_buffer_pool_size"] + proposed["max_connections"]*perConnection() + proposed[keyBuffer]
+		sum := pool() + proposed["max_connections"]*perConnection() + proposed[keyBuffer]
 		if !memoryEngine {
 			// A cap on all TempTable tables together.
 			sum += proposed["temptable_max_ram"]
@@ -140,7 +149,7 @@ func guardMemoryMySQL(recs []recommend.Recommendation, c Context) (_ []recommend
 			}
 		}
 	}
-	room = budget - (total() - proposed[poolKnob])
+	room = budget - (total() - pool())
 	later = room
 	if memoryEngine {
 		later += proposed["max_connections"] * max(smaller(proposed)-smaller(current), 0)

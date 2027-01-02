@@ -58,6 +58,8 @@ type poolModel struct {
 	lost             int64   // pages each chunk is short of
 	fail             []int64 // what the next resizes that grow stop at, 0 for none
 	sizes            int     // SETs seen
+	refuse           int64   // a size the server refuses to resize to
+	short            bool    // the variable reads the pages held, rounded up
 }
 
 const poolPage = 16 << 10
@@ -84,6 +86,10 @@ func (v *variables) resizePool(value string) {
 	step := cmp.Or(p.chunk, 128<<20) * cmp.Or(p.instances, 1)
 	align := func(size int64) int64 { return (size + step - 1) / step * step }
 	n = align(n)
+	if n == p.refuse {
+		v.resize = []string{poolSizeRefused}
+		return
+	}
 	v.global[bufferPool] = strconv.FormatInt(n, 10)
 	p.sizes++
 	if n == p.requested {
@@ -97,6 +103,10 @@ func (v *variables) resizePool(value string) {
 	}
 	if stop == 0 {
 		p.held = n
+		if p.short {
+			chunk := cmp.Or(p.chunk, 128<<20)
+			v.global[bufferPool] = strconv.FormatInt(align(n-p.lost*(n/chunk)*poolPage), 10)
+		}
 		v.resize = []string{fmt.Sprintf("Completed resizing buffer pool at 261231 11:00:%02d.", p.sizes)}
 		return
 	}
@@ -882,7 +892,8 @@ func TestPoolShortByLessThanAStep(t *testing.T) {
 	err := adapter(v).Set(context.Background(), bufferPool, eight)
 	var final engine.NoRerunError
 	if !errors.As(err, &final) || !strings.Contains(err.Error(), "the pool holds 8052080640 bytes, not "+eight) ||
-		!strings.Contains(err.Error(), "by hand set a size other than "+eight) {
+		!strings.Contains(err.Error(), "use SET GLOBAL, not SET PERSIST, to set "+bufferPool+" to a size other than "+eight) ||
+		!strings.Contains(err.Error(), "run the rollback again afterwards") {
 		t.Errorf("Set = %v", err)
 	}
 	if want := []string{setPool("PERSIST", eight)}; !slices.Equal(v.ran, want) {
@@ -1008,6 +1019,91 @@ func TestPoolPersistedBeforeTheSizeHeldIsSet(t *testing.T) {
 	atRead(v, 1, func(v *variables) { v.persisted[bufferPool] = "3758096384" })
 	err := adapter(v).Set(context.Background(), bufferPool, pool4G)
 	if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing was set") || len(v.ran) != 0 {
+		t.Errorf("Set = %v, ran %q", err, v.ran)
+	}
+}
+
+// What a rollback that could not save its marker tells to do: set the earlier
+// size by hand, which a pool left short only shows, and run it again.
+func TestPoolRestoreAfterTheEarlierSizeSetByHand(t *testing.T) {
+	fast(t)
+	v := pooled(pool4G, 4*gib, 3*gib)
+	v.resize = []string{"Size did not change (old size = new size = " + pool4G + ". Nothing to do."}
+	res, err := rollbackOfPool(t, v)()
+	restoredPool(t, v, res, err)
+}
+
+// With 2048 chunks of 32M the page each one loses adds up to a chunk, so that
+// the variable ends a step short after the SET of the size held.
+func TestPoolEndsShortByAStep(t *testing.T) {
+	fast(t)
+	ctx := context.Background()
+	const (
+		chunk = 32 << 20
+		held  = "68719476736" // 64 GiB
+		asked = "85899345920" // 80 GiB
+	)
+	short := func() *variables {
+		v := pooled(asked, 80*gib, 64*gib)
+		v.pool.chunk, v.pool.short = chunk, true
+		v.global[poolChunkKey] = strconv.Itoa(chunk)
+		return v
+	}
+	v := short()
+	err := adapter(v).Set(ctx, bufferPool, asked)
+	if want := []string{setPool("GLOBAL", held), setPool("PERSIST", asked)}; err != nil ||
+		!slices.Equal(v.ran, want) {
+		t.Errorf("Set = %v, ran %q", err, v.ran)
+	}
+
+	step := func(n int64) string { return strconv.FormatInt(64*gib+n*chunk, 10) }
+	for name, do := range map[string]func(*variables){
+		"larger":                 func(v *variables) { v.global[bufferPool] = step(1) },
+		"further below":          func(v *variables) { v.global[bufferPool] = step(-2) },
+		"not by a whole step":    func(v *variables) { v.global[bufferPool] = strconv.FormatInt(64*gib-chunk/2, 10) },
+		"a chunk less held":      func(v *variables) { v.pool.held, v.global[bufferPool] = 64*gib-chunk, step(-1) },
+		"persisted meanwhile":    func(v *variables) { v.persisted[bufferPool] = asked },
+		"what was held is shown": func(v *variables) { v.global[bufferPool] = asked },
+		// The same values, but not the resize that this SET ended with.
+		"resized since": func(v *variables) { v.resize = []string{"Completed resizing buffer pool at 261231 11:00:59."} },
+	} {
+		v := short()
+		afterSettled(v, do)
+		err := adapter(v).Set(ctx, bufferPool, asked)
+		if err == nil || !strings.Contains(err.Error(), "changed meanwhile, so nothing more was set") ||
+			!slices.Equal(v.ran, []string{setPool("GLOBAL", held)}) {
+			t.Errorf("%s: Set = %v, ran %q", name, err, v.ran)
+		}
+	}
+}
+
+// The size held rounds up past the target, so that nothing is set first, and
+// the server takes the target for its own once it has been set.
+func TestPoolPastTheTargetIsStuck(t *testing.T) {
+	fast(t)
+	const target = "3758096384" // 3.5 GiB, no multiple of the 1 GiB step
+	v := pooled(pool3G, 3*gib, 3*gib)
+	v.pool.instances, v.pool.fail = 8, []int64{13 << 28}
+	err := adapter(v).Set(context.Background(), bufferPool, target)
+	var final engine.NoRerunError
+	if !errors.As(err, &final) || !strings.Contains(err.Error(), "setting "+target+" again would not resize it") ||
+		!slices.Equal(v.ran, []string{setPool("PERSIST", target)}) {
+		t.Errorf("Set = %v, ran %q", err, v.ran)
+	}
+}
+
+// A server that refuses the size set first leaves the variable as it was. The
+// run goes on to the target once and ends.
+func TestPoolSizeHeldRefused(t *testing.T) {
+	fast(t)
+	v := pooled(pool4G, 4*gib, 3*gib)
+	v.pool.refuse = 3 * gib
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := adapter(v).Set(ctx, bufferPool, pool4G)
+	want := []string{setPool("GLOBAL", pool3G), setPool("PERSIST", pool4G)}
+	if err == nil || !strings.Contains(err.Error(), "but the pool holds") || ctx.Err() != nil ||
+		!slices.Equal(v.ran, want) {
 		t.Errorf("Set = %v, ran %q", err, v.ran)
 	}
 }

@@ -614,7 +614,8 @@ func (p MySQLPool) unknown(current, want float64) string {
 
 // unheld says that no size can be given for a pool that does not hold what the
 // variable reads, or nothing. Every size here is worked out from the size held,
-// and persisting one would make a resize that failed permanent.
+// and persisting one would make a resize that failed permanent. An open rollback
+// comes first: it refuses a pool that has had another size persisted since.
 func (p MySQLPool) unheld() string {
 	shown := p.number(MySQLPoolShown, 0)
 	if shown == 0 {
@@ -624,8 +625,10 @@ func (p MySQLPool) unheld() string {
 	if p.number(MySQLPoolHeld, 0) < shown {
 		than = "less"
 	}
-	return "the pool holds " + than + " than the server shows, so no size can be given yet: restart the server, " +
-		"or set another size with SET GLOBAL first, then run again"
+	return "the pool holds " + than + " than the server shows, so no size can be given yet: if a rollback is " +
+		"still open, finish it first (where it cannot resize the pool, set a size between the applied and the earlier " +
+		"one, other than the one shown, with SET GLOBAL and run the rollback again); otherwise restart the server, or " +
+		"set another size with SET GLOBAL, which is temporary and not one to persist, then run again"
 }
 
 // held says why a change from current to want bytes may have no size, as far

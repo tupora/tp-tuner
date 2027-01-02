@@ -431,8 +431,10 @@ func TestMySQLPoolRestartHint(t *testing.T) {
 // holds. Persisting that size would make a failed resize permanent, so no size
 // to restart with is named for it.
 func TestMySQLPoolNoRestartSizeForAPoolNotHeld(t *testing.T) {
-	const less = "the pool holds less than the server shows, so no size can be given yet: restart the server, " +
-		"or set another size with SET GLOBAL first, then run again"
+	const less = "the pool holds less than the server shows, so no size can be given yet: if a rollback is " +
+		"still open, finish it first (where it cannot resize the pool, set a size between the applied and the earlier " +
+		"one, other than the one shown, with SET GLOBAL and run the rollback again); otherwise restart the server, or " +
+		"set another size with SET GLOBAL, which is temporary and not one to persist, then run again"
 	// shown says what the server shows, and held is the size it holds, in MB.
 	shown := func(c Context, shownMB, heldMB int) Context {
 		c.Current[MySQLPoolShown] = Setting{Value: strconv.Itoa(shownMB << 20), Unit: "B"}

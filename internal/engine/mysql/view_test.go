@@ -1239,7 +1239,7 @@ func TestPoolNoRestartAdviceWhenShortOfShown(t *testing.T) {
 	})
 	all := strings.Join(warnings, "\n")
 	if poolRec(recs) != nil || strings.Contains(all, "PERSIST_ONLY") ||
-		!strings.Contains(all, "no size can be given yet: restart the server, or set another size with SET GLOBAL") {
+		!strings.Contains(all, "no size can be given yet: if a rollback is still open, finish it first") {
 		t.Errorf("%+v %q", recs, warnings)
 	}
 }
